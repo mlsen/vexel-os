@@ -103,6 +103,19 @@
           '';
 
           postFixup = ''
+            mkdir -p $out/share/applications
+            cat > $out/share/applications/vexel-install.desktop <<EOF
+            [Desktop Entry]
+            Name=Install VEXEL OS
+            Name[de]=VEXEL OS installieren
+            Comment=Native Wayland NixOS installer for VEXEL OS
+            Comment[de]=Nativer Wayland NixOS-Installer für VEXEL OS
+            Exec=$out/bin/vexel-install
+            Icon=system-software-install
+            Type=Application
+            Categories=System;Settings;
+            EOF
+
             rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"
             for bin in vexel-install vexel-greeter; do
               patchelf --add-rpath "$rpath" "$out/bin/$bin"
@@ -133,10 +146,13 @@
       packages = forAllSystems (pkgs:
         let
           tools = mkVexelOsTools pkgs;
+          base = {
+            default = tools;
+            vexel-os-tools = tools;
+          };
         in
-        {
-          default = tools;
-          vexel-os-tools = tools;
+        base // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          iso = self.nixosConfigurations.vexel-iso.config.system.build.isoImage;
         });
 
       checks = forAllSystems (pkgs: {
@@ -198,6 +214,29 @@
         ext4 = ./disko/ext4.nix;
         ext4-luks = ./disko/ext4-luks.nix;
       };
+
+      # Bootable VEXEL OS Live-/Installer-ISO with bundled offline base closure & flake inputs
+      nixosConfigurations.vexel-iso = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          (import ./iso/default.nix {
+            inherit self nixpkgs vexel-de disko nixos-hardware;
+          })
+        ];
+      };
+
+      apps.x86_64-linux.install-vm =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          vmRunner = import ./iso/install-vm.nix {
+            inherit pkgs;
+            isoPackage = self.packages.x86_64-linux.iso;
+          };
+        in
+        {
+          type = "app";
+          program = "${vmRunner}";
+        };
 
       # Canonical verification target for nixosModules.vexel-os + disko (used in M1 checks)
       nixosConfigurations.vexel-os-test = nixpkgs.lib.nixosSystem {
