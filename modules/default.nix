@@ -1,23 +1,177 @@
 { self, vexel-de, disko, nixos-hardware }:
 { config, lib, pkgs, ... }:
-let
-  cfg = config.vexelOs;
-in
 {
   imports = [
     vexel-de.nixosModules.vexel
     disko.nixosModules.disko
+    ./base.nix
+    ./branding.nix
+    ./greeter.nix
+    ./hardware.nix
+    ./profiles/desktop.nix
+    ./profiles/dev.nix
+    ./profiles/gaming.nix
   ];
 
   options.vexelOs = {
-    enable = lib.mkEnableOption "VEXEL OS opinionated NixOS desktop distribution";
+    enable = lib.mkEnableOption "VEXEL OS — opinionated NixOS desktop distribution";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.vexel-os-tools;
+      description = "Package providing vexel-install and vexel-greeter binaries.";
+    };
+
+    hostName = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "thinkpad";
+      description = "System hostname (sets networking.hostName when non-null).";
+    };
+
+    timeZone = lib.mkOption {
+      type = lib.types.str;
+      default = "Europe/Berlin";
+      description = "Default system time zone.";
+    };
+
+    locale = lib.mkOption {
+      type = lib.types.str;
+      default = "de_DE.UTF-8";
+      description = "Primary system locale (LANG and LC_* defaults).";
+    };
+
+    keyboard = {
+      model = lib.mkOption {
+        type = lib.types.str;
+        default = "pc105";
+        description = "XKB keyboard model.";
+      };
+
+      layout = lib.mkOption {
+        type = lib.types.str;
+        default = "us,de";
+        description = "Comma-separated XKB keyboard layouts (Super+K cycles in VEXEL DE).";
+      };
+
+      variant = lib.mkOption {
+        type = lib.types.str;
+        default = "altgr-intl,";
+        description = "Comma-separated XKB variants matching keyboard.layout.";
+      };
+
+      options = lib.mkOption {
+        type = lib.types.str;
+        default = "caps:escape,terminate:ctrl_alt_bksp";
+        description = "Comma-separated XKB options.";
+      };
+    };
+
+    theme = lib.mkOption {
+      type = lib.types.str;
+      default = "slate-carbon";
+      example = "catppuccin-mocha";
+      description = "Default VEXEL theme ID used by vexel-greeter and new user sessions.";
+    };
+
+    bootloader = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Configure systemd-boot on UEFI (disable for Live-ISO or non-UEFI test VMs).";
+      };
+
+      configurationLimit = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 15;
+        description = "Maximum number of NixOS generations shown in systemd-boot.";
+      };
+    };
+
+    plymouth = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Enable graphical Plymouth boot splash and quiet kernel boot parameters.";
+      };
+    };
+
+    hardware = {
+      gpu = lib.mkOption {
+        type = lib.types.enum [ "auto" "amd" "intel" "nvidia" "nvidia-open" "none" ];
+        default = "auto";
+        description = "GPU driver and early-KMS preset.";
+      };
+
+      laptop = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable laptop power, thermal, and firmware optimizations (upower, power-profiles-daemon, thermald, fwupd).";
+      };
+    };
+
+    profiles = {
+      desktop = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Install everyday desktop apps and multimedia codecs (Firefox, mpv, pavucontrol).";
+        };
+
+        flatpak = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Enable Flatpak support for sandboxed third-party desktop applications.";
+        };
+      };
+
+      dev = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Install software development toolchains, Neovim, modern CLI suite, and containers.";
+        };
+
+        containers = lib.mkOption {
+          type = lib.types.enum [ "podman" "docker" "none" ];
+          default = "podman";
+          description = "Container runtime configured when profiles.dev.enable is true.";
+        };
+      };
+
+      gaming = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Enable Steam, GameMode, MangoHud, and 32-bit Vulkan/Mesa graphics.";
+        };
+      };
+    };
+
+    greeter = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Enable native greetd + vexel-greeter Wayland login screen.";
+      };
+
+      autoLoginUser = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional username for passwordless initial session login via greetd.";
+      };
+
+      sessionCommand = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Session command launched by vexel-greeter (defaults to vexel-wm from vexel-de).";
+      };
+    };
   };
 
-  config = lib.mkIf cfg.enable {
-    services.vexel.enable = lib.mkDefault true;
-
-    environment.systemPackages = [
-      self.packages.${pkgs.stdenv.hostPlatform.system}.vexel-os-tools
-    ];
+  config = lib.mkIf config.vexelOs.enable {
+    _module.args.vexelOsInputs = {
+      inherit self vexel-de disko nixos-hardware;
+    };
   };
 }

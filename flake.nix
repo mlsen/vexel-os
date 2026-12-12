@@ -191,5 +191,48 @@
           inherit self vexel-de disko nixos-hardware;
         };
       };
+
+      diskoLayouts = {
+        btrfs = ./disko/btrfs.nix;
+        btrfs-luks = ./disko/btrfs-luks.nix;
+        ext4 = ./disko/ext4.nix;
+        ext4-luks = ./disko/ext4-luks.nix;
+      };
+
+      # Canonical verification target for nixosModules.vexel-os + disko (used in M1 checks)
+      nixosConfigurations.vexel-os-test = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          self.nixosModules.vexel-os
+          self.diskoLayouts.btrfs-luks
+          ({ ... }: {
+            vexelOs = {
+              enable = true;
+              hostName = "vexel-test";
+              timeZone = "Europe/Berlin";
+              locale = "de_DE.UTF-8";
+              theme = "slate-carbon";
+              hardware = {
+                gpu = "intel";
+                laptop = true;
+              };
+              profiles = {
+                desktop.enable = true;
+                dev.enable = false;
+                gaming.enable = false;
+              };
+              greeter.enable = true;
+            };
+
+            users.users.vexel = {
+              isNormalUser = true;
+              extraGroups = [ "wheel" "video" "input" "audio" "networkmanager" ];
+              initialPassword = "vexel";
+            };
+
+            system.stateVersion = "26.11";
+          })
+        ];
+      };
     };
 }

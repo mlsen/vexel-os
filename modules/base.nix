@@ -1,0 +1,133 @@
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.vexelOs;
+
+  primaryLayout = builtins.head (lib.splitString "," cfg.keyboard.layout);
+  primaryVariant = builtins.head (lib.splitString "," cfg.keyboard.variant);
+
+  defaultVexelKdl = ''
+    // VEXEL OS default desktop configuration (/etc/vexel/vexel.kdl)
+    // User overrides live in ~/.config/vexel/vexel.kdl
+    theme "${cfg.theme}"
+
+    input {
+        keyboard {
+            model "${cfg.keyboard.model}"
+            layout "${cfg.keyboard.layout}"
+            variant "${cfg.keyboard.variant}"
+            options "${cfg.keyboard.options}"
+        }
+    }
+  '';
+in
+{
+  config = lib.mkIf cfg.enable {
+    # Enable VEXEL DE core module (Wayland compositor, shell, apps, Fish, PipeWire/portals integration)
+    programs.vexel.enable = lib.mkDefault true;
+
+    # Networking & hostname
+    networking.hostName = lib.mkIf (cfg.hostName != null) (lib.mkDefault cfg.hostName);
+    networking.networkmanager.enable = lib.mkDefault true;
+
+    # Time & localization
+    time.timeZone = lib.mkDefault cfg.timeZone;
+    i18n.defaultLocale = lib.mkDefault cfg.locale;
+    i18n.extraLocaleSettings = lib.mapAttrs (_: lib.mkDefault) {
+      LC_ADDRESS = cfg.locale;
+      LC_IDENTIFICATION = cfg.locale;
+      LC_MEASUREMENT = cfg.locale;
+      LC_MONETARY = cfg.locale;
+      LC_NAME = cfg.locale;
+      LC_NUMERIC = cfg.locale;
+      LC_PAPER = cfg.locale;
+      LC_TELEPHONE = cfg.locale;
+      LC_TIME = cfg.locale;
+    };
+
+    # Console & XKB keyboard defaults
+    services.xserver.xkb = {
+      model = lib.mkDefault cfg.keyboard.model;
+      layout = lib.mkDefault primaryLayout;
+      variant = lib.mkDefault primaryVariant;
+      options = lib.mkDefault cfg.keyboard.options;
+    };
+    console.useXkbConfig = lib.mkDefault true;
+
+    # UEFI systemd-boot bootloader
+    boot = lib.mkMerge [
+      {
+        tmp.cleanOnBoot = lib.mkDefault true;
+      }
+      (lib.mkIf cfg.bootloader.enable {
+        loader.systemd-boot = {
+          enable = lib.mkDefault true;
+          configurationLimit = lib.mkDefault cfg.bootloader.configurationLimit;
+          editor = lib.mkDefault false;
+        };
+        loader.efi.canTouchEfiVariables = lib.mkDefault true;
+      })
+    ];
+
+    # PipeWire + WirePlumber audio
+    security.rtkit.enable = lib.mkDefault true;
+    services.pipewire = {
+      enable = lib.mkDefault true;
+      alsa.enable = lib.mkDefault true;
+      alsa.support32Bit = lib.mkDefault true;
+      pulse.enable = lib.mkDefault true;
+      wireplumber.enable = lib.mkDefault true;
+    };
+
+    # Bluetooth & printing (CUPS + mDNS printer discovery)
+    hardware.bluetooth = {
+      enable = lib.mkDefault true;
+      powerOnBoot = lib.mkDefault true;
+    };
+    services.blueman.enable = lib.mkDefault true;
+    services.printing.enable = lib.mkDefault true;
+    services.avahi = {
+      enable = lib.mkDefault true;
+      nssmdns4 = lib.mkDefault true;
+      openFirewall = lib.mkDefault true;
+    };
+
+    # Fast in-RAM zram swap + periodic SSD TRIM
+    zramSwap.enable = lib.mkDefault true;
+    services.fstrim.enable = lib.mkDefault true;
+
+    # Flake-native Nix configuration + nh helper
+    nix.settings = {
+      experimental-features = [ "nix-command" "flakes" ];
+      auto-optimise-store = lib.mkDefault true;
+    };
+
+    programs.nh = {
+      enable = lib.mkDefault true;
+      clean = {
+        enable = lib.mkDefault true;
+        extraArgs = lib.mkDefault "--keep-since 7d --keep 5";
+      };
+      flake = lib.mkDefault "/etc/nixos";
+    };
+
+    # Default VEXEL OS config template & theme environment
+    environment.etc."vexel/vexel.kdl".text = lib.mkDefault defaultVexelKdl;
+    environment.sessionVariables.VEXEL_DEFAULT_THEME = lib.mkDefault cfg.theme;
+
+    environment.systemPackages = [
+      cfg.package
+    ] ++ (with pkgs; [
+      git
+      curl
+      wget
+      pciutils
+      usbutils
+      btrfs-progs
+      dosfstools
+      e2fsprogs
+      nvme-cli
+      htop
+      file
+    ]);
+  };
+}

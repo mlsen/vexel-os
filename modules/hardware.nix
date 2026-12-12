@@ -1,0 +1,59 @@
+{ config, lib, pkgs, ... }:
+let
+  cfg = config.vexelOs;
+  isX86 = pkgs.stdenv.hostPlatform.isx86_64;
+  gpu = cfg.hardware.gpu;
+in
+{
+  config = lib.mkIf cfg.enable (lib.mkMerge [
+    {
+      hardware.enableRedistributableFirmware = lib.mkDefault true;
+      hardware.cpu.intel.updateMicrocode = lib.mkIf isX86 (lib.mkDefault true);
+      hardware.cpu.amd.updateMicrocode = lib.mkIf isX86 (lib.mkDefault true);
+
+      hardware.graphics = {
+        enable = lib.mkDefault true;
+        enable32Bit = lib.mkIf isX86 (lib.mkDefault true);
+      };
+    }
+
+    # Intel / Auto VA-API & QSV hardware video acceleration
+    (lib.mkIf ((gpu == "intel" || gpu == "auto") && isX86) {
+      hardware.graphics.extraPackages = with pkgs; [
+        intel-media-driver
+        vpl-gpu-rt
+      ];
+    })
+
+    # AMD early KMS for flicker-free Plymouth & Wayland DRM
+    (lib.mkIf (gpu == "amd") {
+      boot.initrd.kernelModules = [ "amdgpu" ];
+      services.xserver.videoDrivers = [ "amdgpu" ];
+    })
+
+    # Intel early KMS
+    (lib.mkIf (gpu == "intel") {
+      boot.initrd.kernelModules = [ "i915" ];
+    })
+
+    # NVIDIA proprietary / open kernel modules + Wayland KMS modesetting
+    (lib.mkIf (gpu == "nvidia" || gpu == "nvidia-open") {
+      nixpkgs.config.allowUnfree = lib.mkDefault true;
+      services.xserver.videoDrivers = [ "nvidia" ];
+      hardware.nvidia = {
+        modesetting.enable = lib.mkDefault true;
+        open = lib.mkDefault (gpu == "nvidia-open");
+        powerManagement.enable = lib.mkDefault true;
+        nvidiaSettings = lib.mkDefault true;
+      };
+    })
+
+    # Laptop power, thermal, and firmware tuning
+    (lib.mkIf cfg.hardware.laptop {
+      services.upower.enable = lib.mkDefault true;
+      services.power-profiles-daemon.enable = lib.mkDefault true;
+      services.thermald.enable = lib.mkIf isX86 (lib.mkDefault true);
+      services.fwupd.enable = lib.mkDefault true;
+    })
+  ]);
+}
