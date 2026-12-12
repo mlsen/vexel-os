@@ -227,7 +227,7 @@ pub fn parse_passwd_users(content: &str) -> Vec<UserAccount> {
         let gecos = parts[4].split(',').next().unwrap_or("").trim();
         let shell = parts[6].trim();
 
-        if uid < 1000 || uid >= 60000 || username == "nobody" || username == "greeter" {
+        if !(1000..60000).contains(&uid) || username == "nobody" || username == "greeter" {
             continue;
         }
         if shell.ends_with("/nologin") || shell.ends_with("/false") || shell.is_empty() {
@@ -314,10 +314,8 @@ pub fn parse_session_desktop(content: &str) -> Option<WaylandSession> {
             match k.trim() {
                 "Name" if name.is_none() => name = Some(v.trim().to_string()),
                 "Exec" => exec = Some(v.trim().to_string()),
-                "Hidden" | "NoDisplay" => {
-                    if v.trim().eq_ignore_ascii_case("true") {
-                        hidden = true;
-                    }
+                "Hidden" | "NoDisplay" if v.trim().eq_ignore_ascii_case("true") => {
+                    hidden = true;
                 }
                 _ => {}
             }

@@ -540,16 +540,18 @@ mod tests {
 
     #[test]
     fn generates_btrfs_luks_and_ext4_layouts_cleanly() {
-        let mut plan = InstallPlan::default();
-        plan.host_name = "thinkpad".into();
-        plan.username = "ml".into();
-        plan.full_name = "M. L.".into();
-        plan.password_hash = "$y$j9T$testsalt$testhash".into();
-        plan.disk_device = "/dev/nvme0n1".into();
-        plan.filesystem = FilesystemChoice::Btrfs;
-        plan.encrypt_luks = true;
-        plan.gpu = GpuVendor::Intel;
-        plan.laptop = true;
+        let mut plan = InstallPlan {
+            host_name: "thinkpad".into(),
+            username: "ml".into(),
+            full_name: "M. L.".into(),
+            password_hash: "$y$j9T$testsalt$testhash".into(),
+            disk_device: "/dev/nvme0n1".into(),
+            filesystem: FilesystemChoice::Btrfs,
+            encrypt_luks: true,
+            gpu: GpuVendor::Intel,
+            laptop: true,
+            ..Default::default()
+        };
 
         let cfg = generate_config(&plan).unwrap();
         assert!(cfg.flake_nix.contains("nixosConfigurations.\"thinkpad\""));
@@ -579,8 +581,10 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
 
-        let mut plan = InstallPlan::default();
-        plan.password_hash = "$6$salt$hash".into();
+        let plan = InstallPlan {
+            password_hash: "$6$salt$hash".into(),
+            ..Default::default()
+        };
         let cfg = generate_config(&plan).unwrap();
         cfg.write_to_dir(&dir, None).unwrap();
 

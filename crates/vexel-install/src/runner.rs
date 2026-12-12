@@ -385,9 +385,11 @@ mod tests {
         fs::create_dir_all(fake_inputs.join("vexel-os")).unwrap();
         fs::create_dir_all(fake_inputs.join("disko")).unwrap();
 
-        let mut plan = InstallPlan::default();
-        plan.host_name = "thinkpad".into();
-        plan.offline_mode = true;
+        let plan = InstallPlan {
+            host_name: "thinkpad".into(),
+            offline_mode: true,
+            ..Default::default()
+        };
 
         let args = build_nixos_install_args(&plan, &fake_inputs);
         assert!(args.contains(&"--offline".to_string()));

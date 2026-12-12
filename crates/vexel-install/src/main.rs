@@ -818,18 +818,21 @@ fn switch_wm_keyboard_layout() -> Option<String> {
 }
 
 fn run_dry_run(cli: Cli, probe: SystemProbe, theme_id: String) {
-    let mut plan = InstallPlan::default();
-    plan.host_name = cli.hostname;
-    plan.username = cli.username;
-    plan.theme = theme_id;
-    plan.gpu = probe.gpu_vendor;
-    plan.laptop = probe.is_laptop;
-    plan.encrypt_luks = cli.encrypt;
-    plan.offline_mode = cli.offline || (probe.offline_ready && !probe.network_online);
-    plan.filesystem = if cli.fs.eq_ignore_ascii_case("ext4") {
-        FilesystemChoice::Ext4
-    } else {
-        FilesystemChoice::Btrfs
+    let mut plan = InstallPlan {
+        host_name: cli.hostname,
+        username: cli.username,
+        theme: theme_id,
+        gpu: probe.gpu_vendor,
+        laptop: probe.is_laptop,
+        encrypt_luks: cli.encrypt,
+        offline_mode: cli.offline || (probe.offline_ready && !probe.network_online),
+        filesystem: if cli.fs.eq_ignore_ascii_case("ext4") {
+            FilesystemChoice::Ext4
+        } else {
+            FilesystemChoice::Btrfs
+        },
+        password_hash: "$y$j9T$dryrunplaceholder$dryrunhash".into(),
+        ..Default::default()
     };
     if let Some(disk) = cli
         .disk
@@ -837,7 +840,6 @@ fn run_dry_run(cli: Cli, probe: SystemProbe, theme_id: String) {
     {
         plan.disk_device = disk;
     }
-    plan.password_hash = "$y$j9T$dryrunplaceholder$dryrunhash".into();
 
     let dry_dir = cli.dry_run_dir.expect("checked by caller");
     match generate_config(&plan) {

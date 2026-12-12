@@ -171,11 +171,13 @@ pub struct WizardState {
 
 impl WizardState {
     pub fn new(probe: SystemProbe, theme_id: String, show_welcome: bool, force_offline: bool) -> Self {
-        let mut plan = InstallPlan::default();
-        plan.theme = theme_id;
-        plan.gpu = probe.gpu_vendor;
-        plan.laptop = probe.is_laptop;
-        plan.offline_mode = force_offline || (probe.offline_ready && !probe.network_online);
+        let mut plan = InstallPlan {
+            theme: theme_id,
+            gpu: probe.gpu_vendor,
+            laptop: probe.is_laptop,
+            offline_mode: force_offline || (probe.offline_ready && !probe.network_online),
+            ..Default::default()
+        };
 
         let selected_disk_idx = probe
             .disks
@@ -704,7 +706,6 @@ pub fn render_installer(
                 bold: true,
                 color: mode_col,
                 align: TextAlign::Left,
-                ..Default::default()
             },
         );
     }
@@ -792,7 +793,7 @@ pub fn render_installer(
             y += 52.0 * scale;
 
             // Theme selector
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "VEXEL Theme" } else { "VEXEL Theme" });
+            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, "VEXEL Theme");
             y += 22.0 * scale;
             let th_w = ((cw - 24.0 * scale) / 4.0).max(110.0 * scale);
             for (i, &(id, lbl)) in THEME_PRESETS.iter().enumerate() {
@@ -1600,7 +1601,7 @@ pub fn render_installer(
                         (if de { "Dateisystem" } else { "Filesystem" }, fs_desc),
                         (if de { "Computer & Benutzer" } else { "Host & User" }, format!("{} @ {} (Auto-Login: {})", state.plan.username, state.plan.host_name, if state.plan.auto_login { "On" } else { "Off" })),
                         (if de { "Region & Tastatur" } else { "Region & Keyboard" }, format!("{} · {} · {}", state.plan.locale, state.plan.time_zone, state.plan.kb_layout)),
-                        (if de { "Hardware & Theme" } else { "Hardware & Theme" }, format!("GPU: {} · Laptop: {} · Theme: {}", state.plan.gpu.label(), state.plan.laptop, state.plan.theme)),
+                        ("Hardware & Theme", format!("GPU: {} · Laptop: {} · Theme: {}", state.plan.gpu.label(), state.plan.laptop, state.plan.theme)),
                         (if de { "Profile & Modus" } else { "Profiles & Mode" }, format!("{} · {}", profs.join(", "), if state.plan.offline_mode { "Offline ISO" } else { "Online" })),
                     ];
 

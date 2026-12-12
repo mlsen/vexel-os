@@ -179,11 +179,9 @@ fn parse_bool_val(val: Option<&serde_json::Value>) -> bool {
 
 fn collect_mountpoints(dev: &LsblkDevice) -> Vec<String> {
     let mut out = Vec::new();
-    for mp in &dev.mountpoints {
-        if let Some(s) = mp {
-            if !s.trim().is_empty() {
-                out.push(s.trim().to_string());
-            }
+    for s in dev.mountpoints.iter().flatten() {
+        if !s.trim().is_empty() {
+            out.push(s.trim().to_string());
         }
     }
     if let Some(ref mp) = dev.mountpoint {

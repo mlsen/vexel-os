@@ -1,6 +1,7 @@
-{ config, lib, ... }:
+{ config, lib, pkgs, ... }:
 let
   cfg = config.vexelOs;
+  vexelPlymouthTheme = import ./plymouth-theme.nix { inherit pkgs; };
 in
 {
   config = lib.mkIf cfg.enable {
@@ -16,7 +17,8 @@ in
     boot = lib.mkIf (cfg.plymouth.enable && cfg.bootloader.enable) {
       plymouth = {
         enable = lib.mkDefault true;
-        theme = lib.mkDefault "bgrt";
+        themePackages = [ vexelPlymouthTheme ];
+        theme = lib.mkDefault "vexel-slate";
       };
       consoleLogLevel = lib.mkDefault 3;
       kernelParams = [
