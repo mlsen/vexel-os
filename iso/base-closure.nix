@@ -38,8 +38,6 @@ nixpkgs.lib.nixosSystem {
         "virtio_scsi"
         "dm_mod"
         "dm_crypt"
-        "aes_x86_64"
-        "xts"
         "btrfs"
         "ext4"
         "vfat"
