@@ -1,16 +1,105 @@
 mod generator;
 mod probe;
 mod runner;
+mod ui;
 
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 use clap::Parser;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer, delegate_registry,
+    delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm, ShmHandler},
+};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use vexel_protocol::VexelConfig;
+use vexel_protocol::ipc::default_socket_path;
+use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme, VexelConfig};
+use vexel_ui::{Canvas, InputKey, KeyRepeater, TextEngine, TextInputEvent, UiRect};
+use wayland_client::{
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    Connection, QueueHandle,
+};
 
 use crate::generator::{generate_config, FilesystemChoice, InstallPlan};
 use crate::probe::SystemProbe;
+use crate::runner::{spawn_installation, RunnerEvent};
+use crate::ui::{
+    render_installer, ActiveField, HitAction, WizardState, WizardStep, KB_PRESETS, THEME_PRESETS,
+    TIMEZONE_PRESETS,
+};
+
+const BTN_LEFT: u32 = 0x110;
+
+const FALLBACK_THEME_TOML: &str = r##"
+[meta]
+id = "slate-carbon"
+name = "Slate Carbon"
+appearance = "dark"
+icon_theme = "Colloid-Dark"
+cursor_theme = "Bibata-Modern-Classic"
+
+[typography]
+ui_font = "Inter"
+mono_font = "JetBrains Mono"
+base_size = 13.0
+mono_size = 12.5
+ui_scale = 1.15
+density = "comfortable"
+
+[geometry]
+taskbar_height = 44
+titlebar_height = 31
+window_radius = 5
+popover_radius = 6
+border_width = 1
+
+[effects]
+blur_radius = 0
+shadow_strength = 0.45
+animation_ms = 140
+
+[colors]
+bg = "#14171f"
+surface = "#1a1e28"
+titlebar = "#181b24"
+titlebar_inactive = "#13161d"
+taskbar = "#111319"
+border = "#282d3b"
+border_active = "#4c8bf5"
+accent = "#4c8bf5"
+accent_text = "#ffffff"
+text_primary = "#e8ecf4"
+text_secondary = "#a4aec2"
+text_muted = "#8b95ab"
+ok = "#3fcf8e"
+warn = "#e5a043"
+err = "#e55b69"
+info = "#5ca8f6"
+"##;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,6 +145,721 @@ struct Cli {
     fs: String,
 }
 
+struct InstallerApp {
+    registry_state: RegistryState,
+    #[allow(dead_code)]
+    compositor_state: CompositorState,
+    output_state: OutputState,
+    seat_state: SeatState,
+    shm: Shm,
+    #[allow(dead_code)]
+    xdg_shell: XdgShell,
+
+    window: Window,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    buf_scale: u32,
+    configured: bool,
+    dirty: bool,
+    exit: bool,
+
+    theme: Theme,
+    wizard: WizardState,
+    hits: Vec<(UiRect, HitAction)>,
+    hovered: Option<HitAction>,
+    runner_rx: Option<Receiver<RunnerEvent>>,
+
+    text_engine: TextEngine,
+    canvas: Option<Canvas>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    modifiers: Modifiers,
+    key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
+}
+
+impl InstallerApp {
+    fn handle_action(&mut self, action: HitAction) {
+        self.wizard.validation_error = None;
+        match action {
+            HitAction::WelcomeTry | HitAction::CloseApp => {
+                self.exit = true;
+            }
+            HitAction::WelcomeInstall => {
+                self.wizard.step = WizardStep::Region;
+                self.dirty = true;
+            }
+            HitAction::SelectStep(step) => {
+                if !self.wizard.installing {
+                    self.wizard.sync_inputs_to_plan();
+                    self.wizard.step = step;
+                    self.wizard.focus_field(None);
+                    self.dirty = true;
+                }
+            }
+            HitAction::Back => {
+                if let Some(idx) = self.wizard.step.index() {
+                    if idx > 0 {
+                        self.wizard.sync_inputs_to_plan();
+                        self.wizard.step = WizardStep::ORDERED[idx - 1];
+                        self.wizard.focus_field(None);
+                        self.wizard.phase = None;
+                        self.wizard.install_error = None;
+                        self.dirty = true;
+                    }
+                }
+            }
+            HitAction::Next => {
+                if let Err(err) = self.wizard.validate_current_step() {
+                    self.wizard.validation_error = Some(err);
+                    self.dirty = true;
+                    return;
+                }
+                if let Some(idx) = self.wizard.step.index() {
+                    if idx + 1 < WizardStep::ORDERED.len() {
+                        self.wizard.step = WizardStep::ORDERED[idx + 1];
+                        if self.wizard.step == WizardStep::User {
+                            self.wizard.focus_field(Some(ActiveField::Hostname));
+                        } else {
+                            self.wizard.focus_field(None);
+                        }
+                        self.dirty = true;
+                    }
+                }
+            }
+            HitAction::StartInstall => {
+                self.wizard.sync_inputs_to_plan();
+                if let Err(err) = self.wizard.validate_current_step() {
+                    self.wizard.validation_error = Some(err);
+                    self.dirty = true;
+                    return;
+                }
+                let (tx, rx) = mpsc::channel();
+                self.runner_rx = Some(rx);
+                self.wizard.installing = true;
+                self.wizard.install_started_at = Some(Instant::now());
+                self.wizard.install_logs.clear();
+                self.wizard.install_error = None;
+                self.wizard.log_scroll = 0;
+
+                let plan = self.wizard.plan.clone();
+                let user_pw = self.wizard.user_pass_input.text().to_string();
+                let luks_pw = self.wizard.luks_pass_input.text().to_string();
+                let offline_dir = self.wizard.probe.offline_inputs_dir.clone();
+                spawn_installation(plan, user_pw, luks_pw, offline_dir, None, tx);
+                self.dirty = true;
+            }
+            HitAction::Reboot => {
+                let _ = Command::new("systemctl").arg("reboot").spawn();
+            }
+            HitAction::RescanHardware => {
+                self.wizard.probe = SystemProbe::detect();
+                if self.wizard.selected_disk_idx.is_none() {
+                    self.wizard.selected_disk_idx = self
+                        .wizard
+                        .probe
+                        .disks
+                        .iter()
+                        .position(|d| !d.is_boot_medium);
+                }
+                self.wizard.sync_inputs_to_plan();
+                self.dirty = true;
+            }
+            HitAction::SetLocaleDe => {
+                self.wizard.german = true;
+                self.wizard.plan.locale = "de_DE.UTF-8".into();
+                vexel_i18n::init_with_config(Some("de"));
+                self.dirty = true;
+            }
+            HitAction::SetLocaleEn => {
+                self.wizard.german = false;
+                self.wizard.plan.locale = "en_US.UTF-8".into();
+                vexel_i18n::init_with_config(Some("en"));
+                self.dirty = true;
+            }
+            HitAction::SetTimezone(idx) => {
+                if let Some(&tz) = TIMEZONE_PRESETS.get(idx) {
+                    self.wizard.plan.time_zone = tz.into();
+                    self.dirty = true;
+                }
+            }
+            HitAction::SetKeyboardPreset(idx) => {
+                if let Some(&(_, layout, variant)) = KB_PRESETS.get(idx) {
+                    self.wizard.selected_kb_preset = idx;
+                    self.wizard.plan.kb_layout = layout.into();
+                    self.wizard.plan.kb_variant = variant.into();
+                    self.dirty = true;
+                }
+            }
+            HitAction::SwitchLiveKbLayout => {
+                if let Some(short) = switch_wm_keyboard_layout() {
+                    self.wizard.live_kb_short = short;
+                    self.dirty = true;
+                }
+            }
+            HitAction::SetTheme(idx) => {
+                if let Some(&(id, _)) = THEME_PRESETS.get(idx) {
+                    self.wizard.plan.theme = id.into();
+                    self.theme = load_theme_by_id(id);
+                    self.dirty = true;
+                }
+            }
+            HitAction::ToggleOfflineMode => {
+                self.wizard.plan.offline_mode = !self.wizard.plan.offline_mode;
+                self.dirty = true;
+            }
+            HitAction::SelectDisk(idx) => {
+                if let Some(d) = self.wizard.probe.disks.get(idx) {
+                    if !d.is_boot_medium {
+                        self.wizard.selected_disk_idx = Some(idx);
+                        self.wizard.plan.disk_device = d.path.clone();
+                        self.dirty = true;
+                    }
+                }
+            }
+            HitAction::SetFsBtrfs => {
+                self.wizard.plan.filesystem = FilesystemChoice::Btrfs;
+                self.dirty = true;
+            }
+            HitAction::SetFsExt4 => {
+                self.wizard.plan.filesystem = FilesystemChoice::Ext4;
+                self.dirty = true;
+            }
+            HitAction::ToggleEncrypt => {
+                self.wizard.plan.encrypt_luks = !self.wizard.plan.encrypt_luks;
+                if self.wizard.plan.encrypt_luks {
+                    self.wizard.focus_field(Some(ActiveField::LuksPass));
+                } else {
+                    self.wizard.focus_field(None);
+                }
+                self.dirty = true;
+            }
+            HitAction::ToggleAutoLogin => {
+                self.wizard.plan.auto_login = !self.wizard.plan.auto_login;
+                self.dirty = true;
+            }
+            HitAction::SetGpu(gpu) => {
+                self.wizard.plan.gpu = gpu;
+                self.dirty = true;
+            }
+            HitAction::ToggleLaptop => {
+                self.wizard.plan.laptop = !self.wizard.plan.laptop;
+                self.dirty = true;
+            }
+            HitAction::ToggleProfileDev => {
+                self.wizard.plan.profile_dev = !self.wizard.plan.profile_dev;
+                self.dirty = true;
+            }
+            HitAction::ToggleProfileGaming => {
+                self.wizard.plan.profile_gaming = !self.wizard.plan.profile_gaming;
+                self.dirty = true;
+            }
+            HitAction::ToggleConfigPreview => {
+                self.wizard.sync_inputs_to_plan();
+                self.wizard.show_config_preview = !self.wizard.show_config_preview;
+                self.wizard.preview_scroll = 0;
+                self.dirty = true;
+            }
+            HitAction::ToggleLiveLog => {
+                self.wizard.show_live_log = !self.wizard.show_live_log;
+                self.dirty = true;
+            }
+            HitAction::FocusField(field) => {
+                self.wizard.focus_field(Some(field));
+                self.dirty = true;
+            }
+            HitAction::TogglePasswordEye(field) => {
+                match field {
+                    ActiveField::LuksPass => self.wizard.luks_pass_input.toggle_reveal(),
+                    ActiveField::LuksConfirm => self.wizard.luks_confirm_input.toggle_reveal(),
+                    ActiveField::UserPass => self.wizard.user_pass_input.toggle_reveal(),
+                    ActiveField::UserPassConfirm => {
+                        self.wizard.user_pass_confirm_input.toggle_reveal()
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn render(&mut self) {
+        if !self.configured || self.width < 64 || self.height < 64 {
+            return;
+        }
+        let buf_scale = self.buf_scale.clamp(1, 3);
+        let phys_w = self.width * buf_scale;
+        let phys_h = self.height * buf_scale;
+        let scale = vexel_ui::ui_layout_scale(buf_scale as f32);
+
+        let need_new = self
+            .canvas
+            .as_ref()
+            .map(|c| c.width() != phys_w || c.height() != phys_h)
+            .unwrap_or(true);
+        if need_new {
+            self.canvas = Canvas::new(phys_w, phys_h);
+        }
+        let Some(mut canvas) = self.canvas.take() else {
+            return;
+        };
+
+        let frame = render_installer(
+            &mut canvas,
+            &mut self.text_engine,
+            &self.theme,
+            &mut self.wizard,
+            self.hovered,
+            scale,
+        );
+        self.hits = frame.hits;
+
+        let stride = (phys_w * 4) as i32;
+        if let Ok((buffer, shm_slice)) = self.pool.create_buffer(
+            phys_w as i32,
+            phys_h as i32,
+            stride,
+            wl_shm::Format::Xrgb8888,
+        ) {
+            canvas.write_wl_shm_argb8888(shm_slice);
+            let surf = self.window.wl_surface();
+            surf.set_buffer_scale(buf_scale as i32);
+            let _ = buffer.attach_to(surf);
+            surf.damage_buffer(0, 0, phys_w as i32, phys_h as i32);
+            surf.commit();
+        }
+        self.canvas = Some(canvas);
+        self.dirty = false;
+    }
+
+    fn hit_test(&self, px: f32, py: f32) -> Option<HitAction> {
+        for &(rect, action) in self.hits.iter().rev() {
+            if rect.contains(px, py) {
+                return Some(action);
+            }
+        }
+        None
+    }
+}
+
+impl CompositorHandler for InstallerApp {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        new_factor: i32,
+    ) {
+        let s = new_factor.clamp(1, 3) as u32;
+        if self.buf_scale != s {
+            self.buf_scale = s;
+            self.dirty = true;
+        }
+    }
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for InstallerApp {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl WindowHandler for InstallerApp {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        if !self.wizard.installing {
+            self.exit = true;
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        configure: WindowConfigure,
+        _: u32,
+    ) {
+        if let Some(w) = configure.new_size.0 {
+            self.width = w.get();
+        }
+        if let Some(h) = configure.new_size.1 {
+            self.height = h.get();
+        }
+        self.configured = true;
+        self.dirty = true;
+    }
+}
+
+impl SeatHandler for InstallerApp {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            if let Ok(kb) = self.seat_state.get_keyboard(qh, &seat, None) {
+                self.keyboard = Some(kb);
+            }
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            if let Ok(ptr) = self.seat_state.get_pointer(qh, &seat) {
+                self.pointer = Some(ptr);
+            }
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard {
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
+        }
+        if capability == Capability::Pointer {
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for InstallerApp {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.key_repeater.clear();
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        if event.keysym == Keysym::Tab {
+            self.wizard.cycle_focus_in_step(self.modifiers.shift);
+            self.dirty = true;
+            return;
+        }
+        if self.wizard.step == WizardStep::Summary && self.wizard.show_config_preview {
+            match event.keysym {
+                Keysym::Down | Keysym::j => {
+                    self.wizard.preview_scroll = self.wizard.preview_scroll.saturating_add(3);
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::Up | Keysym::k => {
+                    self.wizard.preview_scroll = self.wizard.preview_scroll.saturating_sub(3);
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::Page_Down => {
+                    self.wizard.preview_scroll = self.wizard.preview_scroll.saturating_add(15);
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::Page_Up => {
+                    self.wizard.preview_scroll = self.wizard.preview_scroll.saturating_sub(15);
+                    self.dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let key = match event.keysym {
+            Keysym::Return | Keysym::KP_Enter => InputKey::Return,
+            Keysym::Escape => InputKey::Escape,
+            Keysym::BackSpace => InputKey::BackSpace,
+            Keysym::Delete => InputKey::Delete,
+            Keysym::Left => InputKey::Left,
+            Keysym::Right => InputKey::Right,
+            Keysym::Home => InputKey::Home,
+            Keysym::End => InputKey::End,
+            _ => event
+                .keysym
+                .key_char()
+                .map(InputKey::Char)
+                .unwrap_or(InputKey::Other),
+        };
+
+        if let Some(input) = self.wizard.active_input_mut() {
+            match input.handle_key(
+                key,
+                event.utf8.as_deref(),
+                self.modifiers.ctrl,
+                self.modifiers.shift,
+                self.modifiers.alt,
+            ) {
+                TextInputEvent::Changed => {
+                    self.wizard.validation_error = None;
+                    self.dirty = true;
+                    if matches!(event.keysym, Keysym::BackSpace | Keysym::Delete)
+                        || event.utf8.is_some()
+                    {
+                        self.key_repeater
+                            .on_press((event.raw_code, event.keysym, event.utf8));
+                    }
+                }
+                TextInputEvent::Moved => {
+                    self.dirty = true;
+                }
+                TextInputEvent::Submitted => {
+                    self.wizard.cycle_focus_in_step(false);
+                    self.dirty = true;
+                }
+                TextInputEvent::Cancelled => {
+                    self.wizard.focus_field(None);
+                    self.dirty = true;
+                }
+                TextInputEvent::Ignored => {}
+            }
+        }
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.key_repeater
+            .on_release_if(|(code, _, _)| *code == event.raw_code);
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
+        self.modifiers = modifiers;
+    }
+}
+
+impl PointerHandler for InstallerApp {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        let buf_scale = self.buf_scale.clamp(1, 3) as f64;
+        for ev in events {
+            let px = (ev.position.0 * buf_scale) as f32;
+            let py = (ev.position.1 * buf_scale) as f32;
+            match ev.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    let hit = self.hit_test(px, py);
+                    if hit != self.hovered {
+                        self.hovered = hit;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Leave { .. } => {
+                    if self.hovered.is_some() {
+                        self.hovered = None;
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    if let Some(action) = self.hit_test(px, py) {
+                        self.handle_action(action);
+                    } else if self.wizard.active_field.is_some() {
+                        self.wizard.focus_field(None);
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    let delta = if vertical.discrete != 0 {
+                        vertical.discrete * 3
+                    } else if vertical.absolute > 0.0 {
+                        3
+                    } else if vertical.absolute < 0.0 {
+                        -3
+                    } else {
+                        0
+                    };
+                    if delta != 0 && self.wizard.step == WizardStep::Summary {
+                        if self.wizard.show_config_preview {
+                            if delta > 0 {
+                                self.wizard.preview_scroll =
+                                    self.wizard.preview_scroll.saturating_add(delta as usize);
+                            } else {
+                                self.wizard.preview_scroll = self
+                                    .wizard
+                                    .preview_scroll
+                                    .saturating_sub((-delta) as usize);
+                            }
+                            self.dirty = true;
+                        } else if self.wizard.show_live_log {
+                            if delta < 0 {
+                                self.wizard.log_scroll =
+                                    self.wizard.log_scroll.saturating_add((-delta) as usize);
+                            } else {
+                                self.wizard.log_scroll =
+                                    self.wizard.log_scroll.saturating_sub(delta as usize);
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ShmHandler for InstallerApp {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_compositor!(InstallerApp);
+delegate_output!(InstallerApp);
+delegate_shm!(InstallerApp);
+delegate_seat!(InstallerApp);
+delegate_keyboard!(InstallerApp);
+delegate_pointer!(InstallerApp);
+delegate_xdg_shell!(InstallerApp);
+delegate_xdg_window!(InstallerApp);
+delegate_registry!(InstallerApp);
+
+impl ProvidesRegistryState for InstallerApp {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+fn load_theme_by_id(id: &str) -> Theme {
+    if let Ok(dir) = std::env::var("VEXEL_THEMES_DIR") {
+        let p = PathBuf::from(dir).join(format!("{id}.toml"));
+        if let Ok(t) = Theme::from_file(&p) {
+            return t;
+        }
+    }
+    Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme")
+}
+
+fn query_wm_theme() -> Option<Theme> {
+    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let req = IpcRequest::new(1, IpcMethod::GetTheme);
+    let line = serde_json::to_string(&req).ok()?;
+    writeln!(stream, "{line}").ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).ok()?;
+    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
+    resp.result.and_then(|v| serde_json::from_value(v).ok())
+}
+
+fn query_wm_keyboard_layout() -> Option<String> {
+    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let req = IpcRequest::new(2, IpcMethod::GetKeyboardLayout);
+    let mut line = serde_json::to_string(&req).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).ok()?;
+    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
+    let info: vexel_protocol::KeyboardLayoutInfo = serde_json::from_value(resp.result?).ok()?;
+    Some(info.active_short)
+}
+
+fn switch_wm_keyboard_layout() -> Option<String> {
+    let mut stream = UnixStream::connect(default_socket_path()).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(120)));
+    let req = IpcRequest::new(3, IpcMethod::SwitchKeyboardLayout);
+    let mut line = serde_json::to_string(&req).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).ok()?;
+    let resp: IpcResponse = serde_json::from_str(&resp_line).ok()?;
+    let info: vexel_protocol::KeyboardLayoutInfo = serde_json::from_value(resp.result?).ok()?;
+    Some(info.active_short)
+}
+
+fn run_dry_run(cli: Cli, probe: SystemProbe, theme_id: String) {
+    let mut plan = InstallPlan::default();
+    plan.host_name = cli.hostname;
+    plan.username = cli.username;
+    plan.theme = theme_id;
+    plan.gpu = probe.gpu_vendor;
+    plan.laptop = probe.is_laptop;
+    plan.encrypt_luks = cli.encrypt;
+    plan.offline_mode = cli.offline || (probe.offline_ready && !probe.network_online);
+    plan.filesystem = if cli.fs.eq_ignore_ascii_case("ext4") {
+        FilesystemChoice::Ext4
+    } else {
+        FilesystemChoice::Btrfs
+    };
+    if let Some(disk) = cli
+        .disk
+        .or_else(|| probe.first_installable_disk().map(|d| d.path.clone()))
+    {
+        plan.disk_device = disk;
+    }
+    plan.password_hash = "$y$j9T$dryrunplaceholder$dryrunhash".into();
+
+    let dry_dir = cli.dry_run_dir.expect("checked by caller");
+    match generate_config(&plan) {
+        Ok(generated) => {
+            let lock_src = probe.offline_inputs_dir.join("flake.lock");
+            if let Err(err) =
+                generated.write_to_dir(&dry_dir, lock_src.is_file().then_some(lock_src.as_path()))
+            {
+                error!(error = %err, "dry-run failed to write config");
+                std::process::exit(1);
+            }
+            let args = runner::build_nixos_install_args(&plan, &probe.offline_inputs_dir);
+            println!("Generated VEXEL OS flake in {}", dry_dir.display());
+            println!("Planned nixos-install args: {}", args.join(" "));
+        }
+        Err(err) => {
+            error!(error = %err, "invalid install plan");
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -66,7 +870,7 @@ fn main() {
     let cli = Cli::parse();
     let cfg = VexelConfig::default();
     vexel_i18n::init_with_config(cfg.locale.as_deref());
-    let theme = cli.theme.unwrap_or(cfg.theme);
+    let theme_id = cli.theme.clone().unwrap_or(cfg.theme);
 
     let probe = SystemProbe::detect();
     info!(
@@ -79,53 +883,170 @@ fn main() {
         "system probe completed"
     );
 
-    if let Some(ref dry_dir) = cli.dry_run_dir {
-        let mut plan = InstallPlan::default();
-        plan.host_name = cli.hostname;
-        plan.username = cli.username;
-        plan.theme = theme;
-        plan.gpu = probe.gpu_vendor;
-        plan.laptop = probe.is_laptop;
-        plan.encrypt_luks = cli.encrypt;
-        plan.offline_mode = cli.offline || (probe.offline_ready && !probe.network_online);
-        plan.filesystem = if cli.fs.eq_ignore_ascii_case("ext4") {
-            FilesystemChoice::Ext4
-        } else {
-            FilesystemChoice::Btrfs
-        };
-        if let Some(disk) = cli
-            .disk
-            .or_else(|| probe.first_installable_disk().map(|d| d.path.clone()))
-        {
-            plan.disk_device = disk;
-        }
-        plan.password_hash = "$y$j9T$dryrunplaceholder$dryrunhash".into();
-
-        match generate_config(&plan) {
-            Ok(generated) => {
-                let lock_src = probe.offline_inputs_dir.join("flake.lock");
-                if let Err(err) = generated.write_to_dir(
-                    dry_dir,
-                    lock_src.is_file().then_some(lock_src.as_path()),
-                ) {
-                    error!(error = %err, "dry-run failed to write config");
-                    std::process::exit(1);
-                }
-                let args = runner::build_nixos_install_args(&plan, &probe.offline_inputs_dir);
-                println!("Generated VEXEL OS flake in {}", dry_dir.display());
-                println!("Planned nixos-install args: {}", args.join(" "));
-            }
-            Err(err) => {
-                error!(error = %err, "invalid install plan");
-                std::process::exit(1);
-            }
-        }
+    if cli.dry_run_dir.is_some() {
+        run_dry_run(cli, probe, theme_id);
         return;
     }
 
-    info!(
-        theme = %theme,
-        welcome = cli.welcome,
-        "vexel-install backend ready (GUI wizard arrives in M5)"
-    );
+    let conn = match Connection::connect_to_env() {
+        Ok(c) => c,
+        Err(e) => {
+            error!("Failed to connect to Wayland display: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let (globals, mut event_queue) =
+        registry_queue_init(&conn).expect("failed to init wayland registry");
+    let qh = event_queue.handle();
+
+    let compositor_state =
+        CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
+    let xdg_shell = XdgShell::bind(&globals, &qh).expect("xdg_wm_base unavailable");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
+
+    let surface = compositor_state.create_surface(&qh);
+    let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
+    window.set_title("Install VEXEL OS");
+    window.set_app_id("vexel-install");
+    window.set_min_size(Some((820, 580)));
+    window.commit();
+
+    let pool = SlotPool::new(1024 * 720 * 4, &shm).expect("failed to create wl_shm pool");
+    let theme = query_wm_theme().unwrap_or_else(|| load_theme_by_id(&theme_id));
+    let mut wizard = WizardState::new(probe, theme.meta.id.clone(), cli.welcome, cli.offline);
+    if let Some(short) = query_wm_keyboard_layout() {
+        wizard.live_kb_short = short;
+    }
+
+    let mut app = InstallerApp {
+        registry_state: RegistryState::new(&globals),
+        compositor_state,
+        output_state: OutputState::new(&globals, &qh),
+        seat_state: SeatState::new(&globals, &qh),
+        shm,
+        xdg_shell,
+
+        window,
+        pool,
+        width: 980,
+        height: 680,
+        buf_scale: 1,
+        configured: false,
+        dirty: true,
+        exit: false,
+
+        theme,
+        wizard,
+        hits: Vec::new(),
+        hovered: None,
+        runner_rx: None,
+
+        text_engine: TextEngine::new(),
+        canvas: None,
+        pointer: None,
+        keyboard: None,
+        modifiers: Modifiers::default(),
+        key_repeater: KeyRepeater::desktop_default(),
+    };
+
+    while !app.exit {
+        if let Err(e) = event_queue.dispatch_pending(&mut app) {
+            error!("Wayland dispatch error: {e}");
+            break;
+        }
+
+        // Drain streaming runner events
+        let mut runner_done = false;
+        if let Some(ref rx) = app.runner_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    RunnerEvent::Phase(p) => {
+                        app.wizard.phase = Some(p);
+                        app.dirty = true;
+                    }
+                    RunnerEvent::Log(line) => {
+                        app.wizard.install_logs.push(line);
+                        if app.wizard.install_logs.len() > 2000 {
+                            app.wizard.install_logs.drain(..400);
+                        }
+                        app.dirty = true;
+                    }
+                    RunnerEvent::Finished(res) => {
+                        app.wizard.installing = false;
+                        if let Err(err) = res {
+                            app.wizard.install_error = Some(err);
+                        }
+                        runner_done = true;
+                        app.dirty = true;
+                    }
+                }
+            }
+        }
+        if runner_done {
+            app.runner_rx = None;
+        }
+
+        if app.wizard.installing {
+            app.dirty = true;
+        }
+
+        if let Some((_, sym, utf8)) = app.key_repeater.poll() {
+            let key = match sym {
+                Keysym::BackSpace => InputKey::BackSpace,
+                Keysym::Delete => InputKey::Delete,
+                _ => InputKey::Other,
+            };
+            if let Some(input) = app.wizard.active_input_mut() {
+                if matches!(
+                    input.handle_key(key, utf8.as_deref(), false, false, false),
+                    TextInputEvent::Changed
+                ) {
+                    app.dirty = true;
+                }
+            }
+        }
+
+        if app.dirty && app.configured {
+            app.render();
+        }
+        let _ = conn.flush();
+
+        if let Some(guard) = event_queue.prepare_read() {
+            let mut pfd = libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let idle_ms = if app.wizard.installing { 32 } else { 250 };
+            let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
+            let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
+            if ret > 0 {
+                if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if (pfd.revents & libc::POLLIN) != 0 {
+                    if guard.read().is_err() {
+                        break;
+                    }
+                } else {
+                    drop(guard);
+                }
+            } else {
+                drop(guard);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_fallback_theme_parses() {
+        let t = Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid fallback theme");
+        assert_eq!(t.meta.id, "slate-carbon");
+    }
 }
