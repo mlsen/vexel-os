@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/vexel-install",
+  "crates/vexel-greeter",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["VEXEL OS Contributors"]
+
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smithay-client-toolkit = { version = "0.19", default-features = false, features = ["xkbcommon"] }
+thiserror = "2"
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wayland-client = "0.31"
+vexel-protocol = { path = "../vexel-de/crates/vexel-protocol" }
+vexel-i18n = { path = "../vexel-de/crates/vexel-i18n" }
+vexel-ui = { path = "../vexel-de/crates/vexel-ui" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+# Keep app crates fast to compile in dev while running CPU rasterizers at full speed.
+[profile.dev.package.vexel-ui]
+opt-level = 3
+[profile.dev.package.tiny-skia]
+opt-level = 3
+[profile.dev.package.tiny-skia-path]
+opt-level = 3
+[profile.dev.package.cosmic-text]
+opt-level = 3
+[profile.dev.package.swash]
+opt-level = 3
+[profile.dev.package.rustybuzz]
+opt-level = 3
+[profile.dev.package.smithay-client-toolkit]
+opt-level = 2
+[profile.dev.package.wayland-client]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2

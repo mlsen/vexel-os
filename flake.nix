@@ -1,0 +1,195 @@
+{
+  description = "VEXEL OS — Opinionated NixOS Desktop Distribution powered by VEXEL DE";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    # Use SSH while vexel-de is private; switch to "github:mlsen/vexel-de" once public.
+    # For local uncommitted vexel-de edits, pass `--override-input vexel-de path:../vexel-de`.
+    vexel-de = {
+      url = "git+ssh://git@github.com/mlsen/vexel-de.git";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    disko = {
+      url = "github:nix-community/disko";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    nixos-hardware = {
+      url = "github:NixOS/nixos-hardware";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = { self, nixpkgs, vexel-de, disko, nixos-hardware }:
+    let
+      systems = [ "x86_64-linux" "aarch64-linux" ];
+      forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
+
+      mkRuntimeLibs = pkgs: with pkgs; [
+        wayland
+        libxkbcommon
+        fontconfig
+        freetype
+        dbus
+        pixman
+      ];
+
+      mkFontsConf = pkgs: pkgs.writeText "vexel-os-fonts.conf" ''
+        <?xml version="1.0"?>
+        <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+        <fontconfig>
+          <cachedir prefix="xdg">vexel-fontconfig</cachedir>
+          <dir>${pkgs.jetbrains-mono}/share/fonts</dir>
+          <dir>${pkgs.nerd-fonts.jetbrains-mono}/share/fonts</dir>
+          <dir>${pkgs.inter}/share/fonts</dir>
+          <dir>${pkgs.noto-fonts}/share/fonts</dir>
+          <dir>${pkgs.noto-fonts-color-emoji}/share/fonts</dir>
+          <alias>
+            <family>monospace</family>
+            <prefer>
+              <family>JetBrainsMono Nerd Font</family>
+              <family>JetBrains Mono</family>
+              <family>Noto Color Emoji</family>
+            </prefer>
+          </alias>
+          <alias>
+            <family>sans-serif</family>
+            <prefer>
+              <family>Inter</family>
+              <family>Noto Sans</family>
+              <family>Noto Color Emoji</family>
+            </prefer>
+          </alias>
+        </fontconfig>
+      '';
+
+      mkVexelOsTools = pkgs:
+        let
+          runtimeLibs = mkRuntimeLibs pkgs;
+          fontsConf = mkFontsConf pkgs;
+          vexelDePkg = vexel-de.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
+          vexelOsSrc = pkgs.runCommand "vexel-os-src" { } ''
+            mkdir -p $out/vexel-os $out/vexel-de
+            cp -r ${self}/. $out/vexel-os/
+            cp -r ${vexel-de}/. $out/vexel-de/
+          '';
+        in
+        pkgs.rustPlatform.buildRustPackage {
+          pname = "vexel-os-tools";
+          version = "0.1.0";
+          src = vexelOsSrc;
+          sourceRoot = "vexel-os-src/vexel-os";
+
+          cargoLock = {
+            lockFile = ./Cargo.lock;
+          };
+
+          FONTCONFIG_FILE = "${fontsConf}";
+          XDG_CACHE_HOME = "/tmp/vexel-os-build-cache";
+
+          nativeBuildInputs = with pkgs; [
+            pkg-config
+            clang
+            wayland-scanner
+            makeWrapper
+          ];
+
+          buildInputs = runtimeLibs ++ (with pkgs; [
+            wayland-protocols
+          ]);
+
+          preCheck = ''
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}"
+            export XKB_CONFIG_ROOT="${pkgs.xkeyboard_config}/share/X11/xkb"
+          '';
+
+          postFixup = ''
+            rpath="${pkgs.lib.makeLibraryPath runtimeLibs}"
+            for bin in vexel-install vexel-greeter; do
+              patchelf --add-rpath "$rpath" "$out/bin/$bin"
+              wrapProgram "$out/bin/$bin" \
+                --set-default VEXEL_THEMES_DIR "${vexelDePkg}/share/vexel/themes" \
+                --set-default VEXEL_LOCALES_DIR "${vexelDePkg}/share/vexel/locales"
+            done
+          '';
+
+          meta = with pkgs.lib; {
+            description = "Native Wayland installer and greetd greeter for VEXEL OS";
+            license = licenses.mit;
+            platforms = platforms.linux;
+            mainProgram = "vexel-install";
+          };
+        };
+    in
+    {
+      overlays = {
+        default = final: _prev: {
+          vexel-os-tools = mkVexelOsTools final;
+        };
+        vexel-os = final: _prev: {
+          vexel-os-tools = mkVexelOsTools final;
+        };
+      };
+
+      packages = forAllSystems (pkgs:
+        let
+          tools = mkVexelOsTools pkgs;
+        in
+        {
+          default = tools;
+          vexel-os-tools = tools;
+        });
+
+      checks = forAllSystems (pkgs: {
+        vexel-os-tools = self.packages.${pkgs.stdenv.hostPlatform.system}.vexel-os-tools;
+      });
+
+      devShells = forAllSystems (pkgs:
+        let
+          runtimeLibs = mkRuntimeLibs pkgs;
+          fontsConf = mkFontsConf pkgs;
+        in
+        {
+          default = pkgs.mkShell {
+            name = "vexel-os-dev";
+
+            nativeBuildInputs = with pkgs; [
+              rustc
+              cargo
+              rustfmt
+              clippy
+              rust-analyzer
+              pkg-config
+              clang
+              wayland-scanner
+            ];
+
+            buildInputs = runtimeLibs ++ (with pkgs; [
+              wayland-protocols
+            ]);
+
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;
+            FONTCONFIG_FILE = "${fontsConf}";
+            RUST_BACKTRACE = "1";
+
+            shellHook = ''
+              echo ""
+              echo "  VEXEL OS Dev-Shell aktiv (Rust $(rustc --version | cut -d' ' -f2))"
+              echo "  Befehle:"
+              echo "    cargo check                      # Workspace prüfen (vexel-install, vexel-greeter)"
+              echo "    cargo test                       # Unit-Tests"
+              echo "    nix flake check                  # Flake-Evaluation & Build-Checks"
+              echo ""
+            '';
+          };
+        });
+
+      nixosModules = {
+        default = import ./modules/default.nix {
+          inherit self vexel-de disko nixos-hardware;
+        };
+        vexel-os = import ./modules/default.nix {
+          inherit self vexel-de disko nixos-hardware;
+        };
+      };
+    };
+}

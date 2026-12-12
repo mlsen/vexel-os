@@ -1,0 +1,9 @@
+/target
+/result
+/result-*
+.cargo/config.toml
+*.qcow2
+*.raw
+*.iso
+*.log
+.direnv/
