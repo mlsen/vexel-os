@@ -1,0 +1,416 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::thread;
+
+use crate::generator::{
+    generate_config, hash_password_for_nixos, InstallPlan, DEFAULT_LUKS_KEYFILE,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallPhase {
+    Preparing,
+    Partitioning,
+    GeneratingHardwareConfig,
+    WritingNixConfig,
+    InstallingSystem,
+    Finishing,
+    Completed,
+    Failed,
+}
+
+impl InstallPhase {
+    pub fn progress_fraction(self) -> f32 {
+        match self {
+            InstallPhase::Preparing => 0.08,
+            InstallPhase::Partitioning => 0.24,
+            InstallPhase::GeneratingHardwareConfig => 0.40,
+            InstallPhase::WritingNixConfig => 0.52,
+            InstallPhase::InstallingSystem => 0.82,
+            InstallPhase::Finishing => 0.95,
+            InstallPhase::Completed => 1.0,
+            InstallPhase::Failed => 1.0,
+        }
+    }
+
+    pub fn label(self, german: bool) -> &'static str {
+        match (self, german) {
+            (InstallPhase::Preparing, true) => "Vorbereitung & Passwort-Hash…",
+            (InstallPhase::Preparing, false) => "Preparing & hashing credentials…",
+            (InstallPhase::Partitioning, true) => "Datenträger partitionieren & formatieren (disko)…",
+            (InstallPhase::Partitioning, false) => "Partitioning & formatting target disk (disko)…",
+            (InstallPhase::GeneratingHardwareConfig, true) => "Hardware-Konfiguration erzeugen…",
+            (InstallPhase::GeneratingHardwareConfig, false) => "Generating hardware-configuration.nix…",
+            (InstallPhase::WritingNixConfig, true) => "VEXEL OS Flake nach /mnt/etc/nixos schreiben…",
+            (InstallPhase::WritingNixConfig, false) => "Writing VEXEL OS flake to /mnt/etc/nixos…",
+            (InstallPhase::InstallingSystem, true) => "VEXEL OS installieren (nixos-install)…",
+            (InstallPhase::InstallingSystem, false) => "Installing VEXEL OS (nixos-install)…",
+            (InstallPhase::Finishing, true) => "Abschließen & aufräumen…",
+            (InstallPhase::Finishing, false) => "Finalizing installation…",
+            (InstallPhase::Completed, true) => "Installation erfolgreich abgeschlossen!",
+            (InstallPhase::Completed, false) => "Installation completed successfully!",
+            (InstallPhase::Failed, true) => "Installation fehlgeschlagen",
+            (InstallPhase::Failed, false) => "Installation failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum RunnerEvent {
+    Phase(InstallPhase),
+    Log(String),
+    Finished(Result<(), String>),
+}
+
+/// RAII guard for temporary LUKS passphrase keyfile: written mode 0600, overwritten with zeros
+/// and unlinked automatically on drop (whether install succeeds or fails).
+pub struct SecretKeyFile {
+    path: PathBuf,
+    len: usize,
+}
+
+impl SecretKeyFile {
+    pub fn write_secure(path: impl Into<PathBuf>, secret: &str) -> Result<Self, String> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::remove_file(&path);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
+        file.write_all(secret.as_bytes())
+            .map_err(|e| format!("failed to write LUKS keyfile: {e}"))?;
+        file.flush()
+            .map_err(|e| format!("failed to flush LUKS keyfile: {e}"))?;
+        Ok(Self {
+            path,
+            len: secret.len().max(64),
+        })
+    }
+}
+
+impl Drop for SecretKeyFile {
+    fn drop(&mut self) {
+        if let Ok(mut file) = fs::OpenOptions::new().write(true).open(&self.path) {
+            let zeros = vec![0u8; self.len];
+            let _ = file.write_all(&zeros);
+            let _ = file.flush();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--root".to_string(),
+        "/mnt".to_string(),
+        "--no-root-passwd".to_string(),
+        "--flake".to_string(),
+        format!("/mnt/etc/nixos#{}", plan.host_name.trim()),
+    ];
+
+    if plan.offline_mode {
+        args.push("--offline".to_string());
+        args.push("--option".to_string());
+        args.push("substituters".to_string());
+        args.push(String::new());
+
+        for input_name in ["nixpkgs", "vexel-os", "disko", "vexel-de", "nixos-hardware"] {
+            let p = offline_inputs_dir.join(input_name);
+            if p.exists() {
+                args.push("--override-input".to_string());
+                args.push(input_name.to_string());
+                args.push(format!("path:{}", p.display()));
+            }
+        }
+    }
+
+    args
+}
+
+fn running_as_root() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+fn stream_command(
+    tx: &Sender<RunnerEvent>,
+    program: &str,
+    args: &[String],
+    privileged: bool,
+) -> Result<(), String> {
+    let (actual_prog, actual_args): (&str, Vec<String>) = if privileged && !running_as_root() {
+        let mut full = Vec::with_capacity(args.len() + 1);
+        full.push(program.to_string());
+        full.extend(args.iter().cloned());
+        ("pkexec", full)
+    } else {
+        (program, args.to_vec())
+    };
+
+    let _ = tx.send(RunnerEvent::Log(format!(
+        "$ {} {}",
+        actual_prog,
+        actual_args.join(" ")
+    )));
+
+    let mut child = Command::new(actual_prog)
+        .args(&actual_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to launch {actual_prog}: {e}"))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let tx_out = tx.clone();
+    let t_out = thread::spawn(move || {
+        if let Some(out) = stdout {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx_out.send(RunnerEvent::Log(line));
+            }
+        }
+    });
+
+    let tx_err = tx.clone();
+    let t_err = thread::spawn(move || {
+        if let Some(err) = stderr {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                let _ = tx_err.send(RunnerEvent::Log(line));
+            }
+        }
+    });
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for {actual_prog}: {e}"))?;
+    let _ = t_out.join();
+    let _ = t_err.join();
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("{program} exited with {status}"))
+    }
+}
+
+pub fn spawn_installation(
+    mut plan: InstallPlan,
+    user_password: String,
+    luks_passphrase: String,
+    offline_inputs_dir: PathBuf,
+    dry_run_dir: Option<PathBuf>,
+    tx: Sender<RunnerEvent>,
+) {
+    let _ = thread::Builder::new()
+        .name("vexel-install-runner".into())
+        .spawn(move || {
+            let res = run_installation_blocking(
+                &mut plan,
+                user_password,
+                luks_passphrase,
+                &offline_inputs_dir,
+                dry_run_dir.as_deref(),
+                &tx,
+            );
+            match res {
+                Ok(()) => {
+                    let _ = tx.send(RunnerEvent::Phase(InstallPhase::Completed));
+                    let _ = tx.send(RunnerEvent::Finished(Ok(())));
+                }
+                Err(err) => {
+                    let _ = tx.send(RunnerEvent::Log(format!("ERROR: {err}")));
+                    let _ = tx.send(RunnerEvent::Phase(InstallPhase::Failed));
+                    let _ = tx.send(RunnerEvent::Finished(Err(err)));
+                }
+            }
+        });
+}
+
+fn zeroize_string(mut s: String) {
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    drop(s);
+}
+
+fn run_installation_blocking(
+    plan: &mut InstallPlan,
+    user_password: String,
+    luks_passphrase: String,
+    offline_inputs_dir: &Path,
+    dry_run_dir: Option<&Path>,
+    tx: &Sender<RunnerEvent>,
+) -> Result<(), String> {
+    let _ = tx.send(RunnerEvent::Phase(InstallPhase::Preparing));
+
+    if plan.password_hash.trim().is_empty() && !user_password.is_empty() {
+        let _ = tx.send(RunnerEvent::Log(
+            "Hashing user password locally (yescrypt/SHA-512)…".into(),
+        ));
+        plan.password_hash = hash_password_for_nixos(&user_password)?;
+    }
+    zeroize_string(user_password);
+
+    let generated = generate_config(plan)?;
+
+    // Dry-run mode: emit flake + config + disko into dry_run_dir without touching block devices
+    if let Some(dir) = dry_run_dir {
+        zeroize_string(luks_passphrase);
+        let _ = tx.send(RunnerEvent::Phase(InstallPhase::WritingNixConfig));
+        let _ = tx.send(RunnerEvent::Log(format!(
+            "Dry-run mode: writing generated NixOS flake to {}",
+            dir.display()
+        )));
+        let lock_src = offline_inputs_dir.join("flake.lock");
+        generated.write_to_dir(dir, lock_src.is_file().then_some(lock_src.as_path()))?;
+        let install_args = build_nixos_install_args(plan, offline_inputs_dir);
+        let _ = tx.send(RunnerEvent::Log(format!(
+            "Planned command: nixos-install {}",
+            install_args.join(" ")
+        )));
+        let _ = tx.send(RunnerEvent::Phase(InstallPhase::Finishing));
+        return Ok(());
+    }
+
+    // Real installation path
+    let staging_dir = PathBuf::from("/tmp/vexel-install");
+    fs::create_dir_all(&staging_dir)
+        .map_err(|e| format!("failed to create {}: {e}", staging_dir.display()))?;
+    let staging_disko = staging_dir.join("disko.nix");
+    fs::write(&staging_disko, &generated.disko_nix)
+        .map_err(|e| format!("failed to write {}: {e}", staging_disko.display()))?;
+
+    let _luks_guard = if plan.encrypt_luks {
+        let guard = SecretKeyFile::write_secure(DEFAULT_LUKS_KEYFILE, &luks_passphrase)?;
+        zeroize_string(luks_passphrase);
+        Some(guard)
+    } else {
+        zeroize_string(luks_passphrase);
+        None
+    };
+
+    // Step 1: Partition, format & mount target disk with disko
+    let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
+    stream_command(
+        tx,
+        "disko",
+        &[
+            "--mode".into(),
+            "destroy,format,mount".into(),
+            staging_disko.display().to_string(),
+        ],
+        true,
+    )?;
+
+    // Step 2: Generate hardware-configuration.nix without filesystems (disko owns mounts)
+    let _ = tx.send(RunnerEvent::Phase(InstallPhase::GeneratingHardwareConfig));
+    stream_command(
+        tx,
+        "nixos-generate-config",
+        &[
+            "--no-filesystems".into(),
+            "--root".into(),
+            "/mnt".into(),
+        ],
+        true,
+    )?;
+
+    // Step 3: Stage /mnt/etc/nixos/{flake.nix,flake.lock,configuration.nix,disko.nix,vexel-managed.nix}
+    let _ = tx.send(RunnerEvent::Phase(InstallPhase::WritingNixConfig));
+    let lock_src = offline_inputs_dir.join("flake.lock");
+    generated.write_to_dir(
+        &staging_dir,
+        lock_src.is_file().then_some(lock_src.as_path()),
+    )?;
+
+    let mut install_files = vec![
+        "flake.nix",
+        "configuration.nix",
+        "disko.nix",
+        "vexel-managed.nix",
+    ];
+    if staging_dir.join("flake.lock").is_file() {
+        install_files.push("flake.lock");
+    }
+    for name in install_files {
+        stream_command(
+            tx,
+            "install",
+            &[
+                "-m".into(),
+                "0644".into(),
+                staging_dir.join(name).display().to_string(),
+                format!("/mnt/etc/nixos/{name}"),
+            ],
+            true,
+        )?;
+    }
+
+    // Step 4: Run nixos-install (with --offline + local store overrides when offline_mode is active)
+    let _ = tx.send(RunnerEvent::Phase(InstallPhase::InstallingSystem));
+    let nixos_install_args = build_nixos_install_args(plan, offline_inputs_dir);
+    stream_command(tx, "nixos-install", &nixos_install_args, true)?;
+
+    // Step 5: Sync filesystems & clean up keyfile via drop guard
+    let _ = tx.send(RunnerEvent::Phase(InstallPhase::Finishing));
+    let _ = tx.send(RunnerEvent::Log("Syncing mounted filesystems…".into()));
+    let _ = Command::new("sync").status();
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_install_args_include_all_present_override_inputs() {
+        let fake_inputs = std::env::temp_dir().join(format!(
+            "vexel-offline-inputs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&fake_inputs);
+        fs::create_dir_all(fake_inputs.join("nixpkgs")).unwrap();
+        fs::create_dir_all(fake_inputs.join("vexel-os")).unwrap();
+        fs::create_dir_all(fake_inputs.join("disko")).unwrap();
+
+        let mut plan = InstallPlan::default();
+        plan.host_name = "thinkpad".into();
+        plan.offline_mode = true;
+
+        let args = build_nixos_install_args(&plan, &fake_inputs);
+        assert!(args.contains(&"--offline".to_string()));
+        assert!(args.contains(&"/mnt/etc/nixos#thinkpad".to_string()));
+        assert!(args.contains(&"nixpkgs".to_string()));
+        assert!(args.contains(&"vexel-os".to_string()));
+        assert!(args.contains(&"disko".to_string()));
+        assert!(!args.contains(&"nixos-hardware".to_string()));
+
+        let _ = fs::remove_dir_all(&fake_inputs);
+    }
+
+    #[test]
+    fn secret_key_file_is_removed_on_drop() {
+        let key_path = std::env::temp_dir().join(format!(
+            "vexel-luks-key-test-{}",
+            std::process::id()
+        ));
+        {
+            let _guard = SecretKeyFile::write_secure(&key_path, "super-secret").unwrap();
+            assert!(key_path.exists());
+            assert_eq!(fs::read_to_string(&key_path).unwrap(), "super-secret");
+        }
+        assert!(!key_path.exists());
+    }
+}
