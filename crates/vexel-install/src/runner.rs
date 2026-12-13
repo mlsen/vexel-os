@@ -228,6 +228,7 @@ fn stream_command(
 
     let mut child = Command::new(&actual_prog)
         .args(&actual_args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -368,16 +369,23 @@ fn run_installation_blocking(
 
     // Step 1: Partition, format & mount target disk with disko
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
-    stream_command(
-        tx,
-        "disko",
-        &[
-            "--mode".into(),
-            "destroy,format,mount".into(),
-            staging_disko.display().to_string(),
-        ],
-        true,
-    )?;
+    let mut disko_args = vec![
+        "--mode".to_string(),
+        "destroy,format,mount".to_string(),
+        "--yes-wipe-all-disks".to_string(),
+    ];
+    if plan.offline_mode {
+        disko_args.push("--nix-config".to_string());
+        disko_args.push("offline = true\nsubstituters = ".to_string());
+    }
+    disko_args.push(staging_disko.display().to_string());
+    if offline_inputs_dir.join("nixpkgs").exists() {
+        std::env::set_var(
+            "NIX_PATH",
+            format!("nixpkgs={}", offline_inputs_dir.join("nixpkgs").display()),
+        );
+    }
+    stream_command(tx, "disko", &disko_args, true)?;
 
     // Step 2: Generate hardware-configuration.nix without filesystems (disko owns mounts)
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::GeneratingHardwareConfig));

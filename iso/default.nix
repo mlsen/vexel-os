@@ -77,6 +77,7 @@ in
     # Bundle canonical base closure + disko + installer tools + flake inputs for 100% offline installs
     storeContents = [
       baseClosure.config.system.build.toplevel
+      baseClosure.config.system.build.destroyFormatMount
       diskoPkg
       pkgs.nixos-install-tools
       nixpkgs
