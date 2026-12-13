@@ -18,6 +18,7 @@ pkgs.writeShellScript "vexel-install-vm" ''
   SSH_PORT="2222"
   VM_RES=""
   HOST_DPI=""
+  QMP_SOCK=""
   EXTRA_QEMU_ARGS=()
 
   while [ "$#" -gt 0 ]; do
@@ -67,6 +68,10 @@ pkgs.writeShellScript "vexel-install-vm" ''
         STATE_DIR="$2"
         shift
         ;;
+      --qmp-socket)
+        QMP_SOCK="$2"
+        shift
+        ;;
       -h|--help)
         cat <<'HELP'
 Usage: nix run .#install-vm -- [OPTIONS] [-- EXTRA_QEMU_ARGS...]
@@ -85,6 +90,7 @@ Options:
   --cores <N>          vCPU cores (default: 4)
   --disk-size <SIZE>   Virtual NVMe disk size (default: 32G)
   --state-dir <DIR>    Directory storing nvme.qcow2 and OVMF_VARS.fd
+  --qmp-socket <PATH>  QMP Unix socket path for automated debugging (default: <state-dir>/qmp.sock)
 HELP
         exit 0
         ;;
@@ -103,6 +109,8 @@ HELP
   mkdir -p "$STATE_DIR"
   DISK_IMG="$STATE_DIR/nvme.qcow2"
   VARS_IMG="$STATE_DIR/OVMF_VARS.fd"
+  QMP_SOCK="''${QMP_SOCK:-''${VEXEL_VM_QMP_SOCKET:-$STATE_DIR/qmp.sock}}"
+  rm -f "$QMP_SOCK"
 
   if [ "$KEEP_DISK" -eq 0 ] || [ ! -f "$DISK_IMG" ]; then
     echo "Creating fresh $DISK_SIZE virtual NVMe disk at $DISK_IMG..."
@@ -231,6 +239,7 @@ HELP
     -device "nvme-ns,drive=nvme0,bus=nvme-ctrl0,bootindex=1"
     -device virtio-tablet-pci
     -serial "file:$STATE_DIR/serial.log"
+    -qmp "unix:$QMP_SOCK,server=on,wait=off"
   )
 
   if [ -n "$HOST_DPI" ]; then
@@ -288,5 +297,6 @@ HELP
     echo "Booting installed VEXEL OS disk ($DISK_IMG) via UEFI..."
   fi
 
+  echo "Debug bridge: QMP=$QMP_SOCK  Serial=$STATE_DIR/serial.log"
   exec ${pkgs.qemu}/bin/qemu-system-x86_64 "''${QEMU_ARGS[@]}" "''${EXTRA_QEMU_ARGS[@]}"
 ''
