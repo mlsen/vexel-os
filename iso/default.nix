@@ -120,6 +120,9 @@ in
     };
   };
 
+  # Disable background system update checks on the ephemeral Live-ISO
+  programs.vexel.enableUpdateChecks = false;
+
   # Required by installation-cd-minimal.nix on newer kernels
   boot.zfs.forceImportRoot = false;
   boot.loader.timeout = lib.mkForce 0;

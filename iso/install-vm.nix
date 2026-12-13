@@ -227,9 +227,15 @@ HELP
     export LD_LIBRARY_PATH="${pkgs.mesa}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   fi
 
+  if [ -r /dev/kvm ]; then
+    QEMU_CPU="host"
+  else
+    QEMU_CPU="max"
+  fi
+
   QEMU_ARGS=(
     -machine q35,accel=kvm:tcg
-    -cpu host
+    -cpu "$QEMU_CPU"
     -smp "$CORES"
     -m "$MEMORY_MB"
     -drive "if=pflash,format=raw,readonly=on,file=${ovmfCode}"

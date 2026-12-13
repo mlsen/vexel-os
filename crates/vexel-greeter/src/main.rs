@@ -344,7 +344,7 @@ impl GreeterApp {
         let (tx, rx) = mpsc::channel();
         self.auth_rx = Some(rx);
 
-        let _ = thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("vexel-greeter-auth".into())
             .spawn(move || {
                 let res = if let Some(sock_path) = sock {
@@ -378,7 +378,16 @@ impl GreeterApp {
                     save_last_username(&username);
                 }
                 let _ = tx.send(res);
-            });
+            })
+        {
+            self.checking = false;
+            self.checking_since = None;
+            self.auth_rx = None;
+            self.error_msg = format!("Authentication worker error: {e}");
+            self.error_until = Some(Instant::now() + Duration::from_secs(5));
+            self.error_shake_start = Some(Instant::now());
+            self.mark_primary_dirty();
+        }
     }
 
     fn render_surface(&mut self, idx: usize) {
@@ -801,7 +810,7 @@ impl GreeterApp {
                     inp_w,
                     inp_h,
                     8.0 * scale,
-                    Color::rgba(0, 0, 0, 88),
+                    c_surface_alt.with_alpha(230),
                 );
                 canvas.stroke_rounded_rect(
                     inp_x,
@@ -1142,13 +1151,24 @@ impl OutputHandler for GreeterApp {
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
     fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.surfaces.retain(|s| s.wl_output != output);
-        self.mark_primary_dirty();
+        if self.active_surface_idx >= self.surfaces.len() {
+            self.active_surface_idx = self.surfaces.len().saturating_sub(1);
+        }
+        self.mark_all_dirty();
     }
 }
 
 impl LayerShellHandler for GreeterApp {
-    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &LayerSurface) {
-        self.logged_in = true;
+    fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
+        self.surfaces.retain(|s| &s.layer != layer);
+        if self.active_surface_idx >= self.surfaces.len() {
+            self.active_surface_idx = self.surfaces.len().saturating_sub(1);
+        }
+        if self.surfaces.is_empty() {
+            self.logged_in = true;
+        } else {
+            self.mark_all_dirty();
+        }
     }
 
     fn configure(
@@ -1236,8 +1256,9 @@ impl KeyboardHandler for GreeterApp {
         if self.checking {
             return;
         }
-        if event.keysym == Keysym::Tab {
-            self.cycle_user(if self.modifiers.shift { -1 } else { 1 });
+        if matches!(event.keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
+            let reverse = self.modifiers.shift || event.keysym == Keysym::ISO_Left_Tab;
+            self.cycle_user(if reverse { -1 } else { 1 });
             return;
         }
         let key = match event.keysym {
@@ -1428,6 +1449,14 @@ impl ProvidesRegistryState for GreeterApp {
 }
 
 fn load_theme(cli_theme: Option<&str>) -> Theme {
+    if let Some(name) = cli_theme {
+        if let Ok(dir) = std::env::var("VEXEL_THEMES_DIR") {
+            let p = PathBuf::from(dir).join(format!("{name}.toml"));
+            if let Ok(t) = Theme::from_file(&p) {
+                return t;
+            }
+        }
+    }
     if let Some(t) = query_wm_theme() {
         return t;
     }
@@ -1680,22 +1709,38 @@ fn main() {
         }
 
         if let Some(rx) = &app.auth_rx {
-            if let Ok(res) = rx.try_recv() {
-                app.checking = false;
-                app.checking_since = None;
-                app.auth_rx = None;
-                match res {
-                    AuthOutcome::Started => {
-                        info!("greetd session started — exiting vexel-greeter");
-                        app.logged_in = true;
-                        break;
+            match rx.try_recv() {
+                Ok(res) => {
+                    app.checking = false;
+                    app.checking_since = None;
+                    app.auth_rx = None;
+                    match res {
+                        AuthOutcome::Started => {
+                            info!("greetd session started — exiting vexel-greeter");
+                            app.logged_in = true;
+                            break;
+                        }
+                        AuthOutcome::Failed(msg) => {
+                            app.error_msg = msg;
+                            app.error_until = Some(Instant::now() + Duration::from_secs(5));
+                            app.error_shake_start = Some(Instant::now());
+                            app.mark_primary_dirty();
+                        }
                     }
-                    AuthOutcome::Failed(msg) => {
-                        app.error_msg = msg;
-                        app.error_until = Some(Instant::now() + Duration::from_secs(5));
-                        app.error_shake_start = Some(Instant::now());
-                        app.mark_primary_dirty();
-                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    app.checking = false;
+                    app.checking_since = None;
+                    app.auth_rx = None;
+                    app.error_msg = if app.is_german() {
+                        "Anmelde-Thread unerwartet beendet".into()
+                    } else {
+                        "Authentication worker exited unexpectedly".into()
+                    };
+                    app.error_until = Some(Instant::now() + Duration::from_secs(5));
+                    app.error_shake_start = Some(Instant::now());
+                    app.mark_primary_dirty();
                 }
             }
         }

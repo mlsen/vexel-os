@@ -1,8 +1,10 @@
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{compiler_fence, Ordering};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -57,17 +59,30 @@ pub enum GreetdResponse {
     },
 }
 
+fn zeroize_bytes(bytes: &mut [u8]) {
+    unsafe {
+        for b in bytes {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 /// Writes one length-prefixed greetd JSON frame (native-endian `u32` length + UTF-8 JSON).
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), String> {
-    let payload = serde_json::to_vec(msg).map_err(|e| format!("JSON encode error: {e}"))?;
-    let len = u32::try_from(payload.len()).map_err(|_| "IPC payload too large".to_string())?;
-    writer
-        .write_all(&len.to_ne_bytes())
-        .map_err(|e| format!("IPC write length failed: {e}"))?;
-    writer
-        .write_all(&payload)
-        .map_err(|e| format!("IPC write payload failed: {e}"))?;
-    writer.flush().map_err(|e| format!("IPC flush failed: {e}"))
+    let mut payload = serde_json::to_vec(msg).map_err(|e| format!("JSON encode error: {e}"))?;
+    let res = (|| {
+        let len = u32::try_from(payload.len()).map_err(|_| "IPC payload too large".to_string())?;
+        writer
+            .write_all(&len.to_ne_bytes())
+            .map_err(|e| format!("IPC write length failed: {e}"))?;
+        writer
+            .write_all(&payload)
+            .map_err(|e| format!("IPC write payload failed: {e}"))?;
+        writer.flush().map_err(|e| format!("IPC flush failed: {e}"))
+    })();
+    zeroize_bytes(&mut payload);
+    res
 }
 
 /// Reads one length-prefixed greetd JSON frame.
@@ -130,6 +145,7 @@ pub fn authenticate_and_start(
     };
 
     let mut sent_secret = false;
+    let mut last_pam_msg: Option<String> = None;
     for _ in 0..8 {
         match resp {
             GreetdResponse::Success => {
@@ -159,10 +175,10 @@ pub fn authenticate_and_start(
                 auth_message,
             } => {
                 let answer = match auth_message_type {
-                    AuthMessageType::Secret | AuthMessageType::Visible => {
+                    AuthMessageType::Secret => {
                         if sent_secret {
                             let _ = roundtrip(&mut stream, &GreetdRequest::CancelSession);
-                            return AuthOutcome::Failed(if auth_message.is_empty() {
+                            return AuthOutcome::Failed(if auth_message.trim().is_empty() {
                                 "Authentication failed".into()
                             } else {
                                 auth_message
@@ -171,12 +187,33 @@ pub fn authenticate_and_start(
                         sent_secret = true;
                         Some(password.to_string())
                     }
-                    AuthMessageType::Info | AuthMessageType::Error => None,
+                    AuthMessageType::Visible => {
+                        // Never transmit a password in response to a non-secret visible PAM prompt
+                        let _ = roundtrip(&mut stream, &GreetdRequest::CancelSession);
+                        return AuthOutcome::Failed(if auth_message.trim().is_empty() {
+                            "Interactive PAM prompt is not supported".into()
+                        } else {
+                            auth_message
+                        });
+                    }
+                    AuthMessageType::Info | AuthMessageType::Error => {
+                        if !auth_message.trim().is_empty() {
+                            last_pam_msg = Some(auth_message.trim().to_string());
+                        }
+                        None
+                    }
                 };
-                resp = match roundtrip(
-                    &mut stream,
-                    &GreetdRequest::PostAuthMessageResponse { response: answer },
-                ) {
+                let mut post_req = GreetdRequest::PostAuthMessageResponse { response: answer };
+                let reply = roundtrip(&mut stream, &post_req);
+                if let GreetdRequest::PostAuthMessageResponse {
+                    response: Some(ref mut secret_buf),
+                } = post_req
+                {
+                    unsafe {
+                        zeroize_bytes(secret_buf.as_bytes_mut());
+                    }
+                }
+                resp = match reply {
                     Ok(r) => r,
                     Err(e) => return AuthOutcome::Failed(e),
                 };
@@ -188,6 +225,8 @@ pub fn authenticate_and_start(
                 let _ = roundtrip(&mut stream, &GreetdRequest::CancelSession);
                 let msg = if !description.trim().is_empty() {
                     description
+                } else if let Some(pam_msg) = last_pam_msg.take() {
+                    pam_msg
                 } else if error_type == ErrorType::AuthError {
                     "Incorrect password".into()
                 } else {
@@ -261,25 +300,38 @@ pub fn discover_users() -> Vec<UserAccount> {
     users
 }
 
-fn last_user_cache_path() -> PathBuf {
+fn last_user_cache_path() -> Option<PathBuf> {
+    let var_dir = Path::new("/var/lib/vexel-greeter");
+    if var_dir.is_dir() {
+        return Some(var_dir.join("last-user"));
+    }
     if let Ok(home) = std::env::var("HOME") {
         let trimmed = home.trim();
         if !trimmed.is_empty() && trimmed != "/var/empty" {
-            return PathBuf::from(trimmed).join(".cache/vexel-greeter/last-user");
+            return Some(PathBuf::from(trimmed).join(".cache/vexel-greeter/last-user"));
         }
     }
-    PathBuf::from("/tmp/vexel-greeter-last-user")
+    if let Ok(xdg_runtime) = std::env::var("XDG_RUNTIME_DIR") {
+        let trimmed = xdg_runtime.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("vexel-greeter-last-user"));
+        }
+    }
+    None
 }
 
 pub fn load_last_username() -> Option<String> {
-    fs::read_to_string(last_user_cache_path())
+    let path = last_user_cache_path()?;
+    fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
 pub fn save_last_username(username: &str) {
-    let path = last_user_cache_path();
+    let Some(path) = last_user_cache_path() else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -292,10 +344,32 @@ pub struct WaylandSession {
     pub cmd: Vec<String>,
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn try_exec_available(program: &str) -> bool {
+    let p = Path::new(program);
+    if p.is_absolute() || program.contains('/') {
+        return is_executable_file(p);
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if is_executable_file(&dir.join(program)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn parse_session_desktop(content: &str) -> Option<WaylandSession> {
     let mut in_entry = false;
     let mut name: Option<String> = None;
     let mut exec: Option<String> = None;
+    let mut try_exec: Option<String> = None;
     let mut hidden = false;
 
     for line in content.lines() {
@@ -314,6 +388,7 @@ pub fn parse_session_desktop(content: &str) -> Option<WaylandSession> {
             match k.trim() {
                 "Name" if name.is_none() => name = Some(v.trim().to_string()),
                 "Exec" => exec = Some(v.trim().to_string()),
+                "TryExec" => try_exec = Some(v.trim().to_string()),
                 "Hidden" | "NoDisplay" if v.trim().eq_ignore_ascii_case("true") => {
                     hidden = true;
                 }
@@ -324,6 +399,11 @@ pub fn parse_session_desktop(content: &str) -> Option<WaylandSession> {
 
     if hidden {
         return None;
+    }
+    if let Some(te) = try_exec.filter(|s| !s.is_empty()) {
+        if !try_exec_available(&te) {
+            return None;
+        }
     }
     let name = name?;
     let exec_raw = exec?;
@@ -363,9 +443,20 @@ pub fn split_exec_command(raw: &str) -> Vec<String> {
         out.push(cur);
     }
 
-    // Strip Freedesktop Exec field codes (%f, %F, %u, %U, etc.)
-    out.retain(|tok| !(tok.starts_with('%') && tok.len() == 2));
-    out
+    // Strip Freedesktop Exec field codes (%f, %F, %u, %U, etc.) and unescape `%%` -> `%`
+    let mut cleaned = Vec::with_capacity(out.len());
+    for tok in out {
+        if tok == "%%" {
+            cleaned.push("%".to_string());
+        } else if tok.starts_with('%') && tok.len() == 2 {
+            continue;
+        } else if tok.contains("%%") {
+            cleaned.push(tok.replace("%%", "%"));
+        } else {
+            cleaned.push(tok);
+        }
+    }
+    cleaned
 }
 
 pub fn discover_wayland_sessions(default_cmd: &str) -> Vec<WaylandSession> {
@@ -377,13 +468,27 @@ pub fn discover_wayland_sessions(default_cmd: &str) -> Vec<WaylandSession> {
         default_parts
     };
 
-    let dirs = [
-        Path::new("/run/current-system/sw/share/wayland-sessions"),
-        Path::new("/usr/share/wayland-sessions"),
-    ];
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(env_dirs) = std::env::var("VEXEL_SESSIONS_DIRS") {
+        for part in env_dirs.split(':') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                dirs.push(PathBuf::from(trimmed));
+            }
+        }
+    }
+    for default_dir in [
+        "/run/current-system/sw/share/wayland-sessions",
+        "/usr/share/wayland-sessions",
+    ] {
+        let p = PathBuf::from(default_dir);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
 
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(dir) else {
+        let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
         let mut paths: Vec<PathBuf> = entries
@@ -446,11 +551,21 @@ impl PowerAction {
             PowerAction::Reboot => "reboot",
             PowerAction::PowerOff => "poweroff",
         };
-        Command::new("systemctl")
-            .arg(arg)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("systemctl {arg} failed: {e}"))
+        let out = Command::new("systemctl")
+            .args(["--no-ask-password", arg])
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("systemctl {arg} failed: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if stderr.is_empty() {
+                Err(format!("systemctl {arg} exited with {}", out.status))
+            } else {
+                Err(format!("systemctl {arg}: {stderr}"))
+            }
+        }
     }
 }
 
@@ -609,5 +724,57 @@ Type=Application
                 "slate-carbon"
             ]
         );
+    }
+
+    #[test]
+    fn split_exec_unescapes_double_percent_and_try_exec_filters_missing() {
+        assert_eq!(
+            split_exec_command("my-wm --fmt 100%% %% %F"),
+            vec!["my-wm", "--fmt", "100%", "%"]
+        );
+        let missing = "\
+[Desktop Entry]
+Name=Missing
+TryExec=/nonexistent/vexel-missing-bin-xyz
+Exec=/nonexistent/vexel-missing-bin-xyz
+";
+        assert!(parse_session_desktop(missing).is_none());
+    }
+
+    #[test]
+    fn greetd_does_not_send_password_to_visible_prompt() {
+        let sock_path = std::env::temp_dir().join(format!(
+            "vexel-greetd-visible-{}.sock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _: GreetdRequest = read_frame(&mut conn).unwrap();
+            write_frame(
+                &mut conn,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Visible,
+                    auth_message: "OTP code:".into(),
+                },
+            )
+            .unwrap();
+            let cancel: GreetdRequest = read_frame(&mut conn).unwrap();
+            assert_eq!(cancel, GreetdRequest::CancelSession);
+            write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+        });
+
+        let outcome = authenticate_and_start(
+            &sock_path,
+            "alice",
+            "top-secret",
+            &["vexel-wm".into()],
+            &[],
+        );
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+        assert_eq!(outcome, AuthOutcome::Failed("OTP code:".into()));
     }
 }

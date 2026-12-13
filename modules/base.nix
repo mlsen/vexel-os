@@ -8,14 +8,14 @@ let
   defaultVexelKdl = ''
     // VEXEL OS default desktop configuration (/etc/vexel/vexel.kdl)
     // User overrides live in ~/.config/vexel/vexel.kdl
-    theme "${cfg.theme}"
+    theme ${builtins.toJSON cfg.theme}
 
     input {
         keyboard {
-            model "${cfg.keyboard.model}"
-            layout "${cfg.keyboard.layout}"
-            variant "${cfg.keyboard.variant}"
-            options "${cfg.keyboard.options}"
+            model ${builtins.toJSON cfg.keyboard.model}
+            layout ${builtins.toJSON cfg.keyboard.layout}
+            variant ${builtins.toJSON cfg.keyboard.variant}
+            options ${builtins.toJSON cfg.keyboard.options}
         }
     }
   '';
