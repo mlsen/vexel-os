@@ -61,6 +61,7 @@ in
         tmp.cleanOnBoot = lib.mkDefault true;
       }
       (lib.mkIf cfg.bootloader.enable {
+        loader.timeout = lib.mkDefault 0;
         loader.systemd-boot = {
           enable = lib.mkDefault true;
           configurationLimit = lib.mkDefault cfg.bootloader.configurationLimit;

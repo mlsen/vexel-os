@@ -49,6 +49,17 @@ let
     }
   '';
 
+  liveSessionWrapper = pkgs.writeShellScript "vexel-live-session" ''
+    export XDG_CURRENT_DESKTOP=VEXEL
+    export XDG_SESSION_TYPE=wayland
+    if [ ! -f "$HOME/.config/vexel/vexel.kdl" ]; then
+      mkdir -p "$HOME/.config/vexel"
+      cp ${liveVexelKdl} "$HOME/.config/vexel/vexel.kdl"
+      chmod 644 "$HOME/.config/vexel/vexel.kdl"
+    fi
+    exec ${config.programs.vexel.package}/bin/vexel-wm >/tmp/vexel-wm.log 2>&1
+  '';
+
   offlineManifest = pkgs.writeText "vexel-os-offline-manifest.json" (builtins.toJSON {
     distro = "VEXEL OS";
     stateVersion = "26.11";
@@ -96,7 +107,7 @@ in
     locale = "de_DE.UTF-8";
     theme = "catppuccin-frappe";
     bootloader.enable = false;
-    plymouth.enable = false;
+    plymouth.enable = true;
     greeter.enable = false;
     hardware = {
       gpu = "auto";
@@ -111,6 +122,7 @@ in
 
   # Required by installation-cd-minimal.nix on newer kernels
   boot.zfs.forceImportRoot = false;
+  boot.loader.timeout = lib.mkForce 0;
   # installation-cd-minimal.nix disables fontconfig; cosmic-text requires /etc/fonts/fonts.conf
   fonts.fontconfig.enable = lib.mkForce true;
 
@@ -138,7 +150,7 @@ in
   users.users.nixos = {
     initialHashedPassword = lib.mkForce null;
     password = "vexel";
-    extraGroups = [ "wheel" "video" "input" "audio" "networkmanager" ];
+    extraGroups = [ "wheel" "video" "render" "input" "audio" "networkmanager" ];
     openssh.authorizedKeys.keys = [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID/mqA86HcC6TkuUJUd+53IJFt9IYka6WgtI7LIuUsrU ml@mlsn.me"
     ];
@@ -164,30 +176,35 @@ in
     };
   };
 
-  # Autologin on TTY1 -> launch VEXEL DE Live Session
-  services.getty.autologinUser = lib.mkForce "nixos";
-
-  programs.bash.loginShellInit = ''
-    if [ ! -f "$HOME/.config/vexel/vexel.kdl" ]; then
-      mkdir -p "$HOME/.config/vexel"
-      cp ${liveVexelKdl} "$HOME/.config/vexel/vexel.kdl"
-      chmod 644 "$HOME/.config/vexel/vexel.kdl"
-    fi
-    if [ -z "$WAYLAND_DISPLAY" ] && [ "$(tty)" = "/dev/tty1" ]; then
-      exec vexel-wm >/tmp/vexel-wm.log 2>&1
-    fi
-  '';
-
-  programs.fish.loginShellInit = ''
-    if not test -f "$HOME/.config/vexel/vexel.kdl"
-      mkdir -p "$HOME/.config/vexel"
-      cp ${liveVexelKdl} "$HOME/.config/vexel/vexel.kdl"
-      chmod 644 "$HOME/.config/vexel/vexel.kdl"
-    end
-    if test -z "$WAYLAND_DISPLAY"; and test (tty 2>/dev/null; or echo none) = "/dev/tty1"
-      exec vexel-wm >/tmp/vexel-wm.log 2>&1
-    end
-  '';
+  # Launch VEXEL DE Live Session silently via greetd (zero tty1 login/shell banner flash)
+  systemd.services."getty@tty1".enable = lib.mkForce false;
+  services.greetd = {
+    enable = true;
+    useTextGreeter = false;
+    settings = {
+      default_session = {
+        command = "${liveSessionWrapper}";
+        user = "nixos";
+      };
+      initial_session = {
+        command = "${liveSessionWrapper}";
+        user = "nixos";
+      };
+    };
+  };
+  systemd.services.greetd = {
+    conflicts = [ "getty@tty1.service" ];
+    after = [ "plymouth-quit.service" "systemd-user-sessions.service" ];
+    serviceConfig = {
+      Type = "simple";
+      StandardInput = "tty";
+      StandardOutput = "null";
+      StandardError = "journal";
+      TTYReset = true;
+      TTYVHangup = true;
+      TTYVTDisallocate = true;
+    };
+  };
 
   environment.systemPackages = [
     vexelTools

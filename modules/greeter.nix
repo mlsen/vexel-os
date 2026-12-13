@@ -45,15 +45,22 @@ in
     # Unlock GNOME Keyring & GCR SSH agent seamlessly on login
     security.pam.services.greetd.enableGnomeKeyring = lib.mkDefault true;
 
-    # Keep tty1 clean so kernel messages don't bleed through the Wayland greeter
-    systemd.services.greetd.serviceConfig = {
-      Type = "idle";
-      StandardInput = "tty";
-      StandardOutput = "tty";
-      StandardError = "journal";
-      TTYReset = true;
-      TTYVHangup = true;
-      TTYVTDisallocate = true;
+    # Prevent getty@tty1 from racing greetd or flashing a login prompt on tty1
+    systemd.services."getty@tty1".enable = lib.mkDefault false;
+
+    # Keep tty1 completely silent so no kernel/systemd/login text bleeds into the Wayland greeter
+    systemd.services.greetd = {
+      conflicts = [ "getty@tty1.service" ];
+      after = [ "plymouth-quit.service" "systemd-user-sessions.service" ];
+      serviceConfig = {
+        Type = "simple";
+        StandardInput = "tty";
+        StandardOutput = "null";
+        StandardError = "journal";
+        TTYReset = true;
+        TTYVHangup = true;
+        TTYVTDisallocate = true;
+      };
     };
   };
 }

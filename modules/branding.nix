@@ -13,20 +13,32 @@ in
       tags = [ "VEXEL-OS" ];
     };
 
-    # Flicker-free graphical boot splash via Plymouth when bootloader is active
-    boot = lib.mkIf (cfg.plymouth.enable && cfg.bootloader.enable) {
+    # Flicker-free silent graphical boot splash via Plymouth (installed OS & Live-ISO)
+    boot = lib.mkIf cfg.plymouth.enable {
       plymouth = {
         enable = lib.mkDefault true;
         themePackages = [ vexelPlymouthTheme ];
         theme = lib.mkDefault "vexel-frappe";
       };
-      consoleLogLevel = lib.mkDefault 3;
+      consoleLogLevel = lib.mkDefault 0;
       kernelParams = [
         "quiet"
         "splash"
+        "loglevel=0"
         "boot.shell_on_fail"
-        "udev.log_priority=3"
-        "rd.systemd.show_status=auto"
+        "rd.systemd.show_status=false"
+        "systemd.show_status=false"
+        "rd.udev.log_level=3"
+        "udev.log_level=3"
+        "vt.global_cursor_default=0"
+      ];
+    };
+
+    # Retain the final Plymouth splash frame in the framebuffer until vexel-wm paints its first frame
+    systemd.services.plymouth-quit = lib.mkIf cfg.plymouth.enable {
+      serviceConfig.ExecStart = [
+        ""
+        "${pkgs.plymouth}/bin/plymouth quit --retain-splash"
       ];
     };
   };
