@@ -56,7 +56,15 @@ impl WizardStep {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropdownKind {
+    Locale,
+    Timezone,
+    Keyboard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveField {
+    DropdownFilter,
     KbTest,
     LuksPass,
     LuksConfirm,
@@ -79,11 +87,10 @@ pub enum HitAction {
     CloseApp,
     RescanHardware,
 
-    // Step 1: Region & Keyboard
-    SetLocaleDe,
-    SetLocaleEn,
-    SetTimezone(usize),
-    SetKeyboardPreset(usize),
+    // Step 1: Region & Keyboard (searchable dropdowns + theme preview cards)
+    ToggleDropdown(DropdownKind),
+    SelectDropdownItem(DropdownKind, usize),
+    CloseDropdown,
     SwitchLiveKbLayout,
     SetTheme(usize),
 
@@ -115,26 +122,157 @@ pub enum HitAction {
     TogglePasswordEye(ActiveField),
 }
 
-pub const TIMEZONE_PRESETS: &[&str] = &[
+/// Extensible locale list: (NixOS locale code, native display label, UI uses German).
+pub const LOCALE_OPTIONS: &[(&str, &str, bool)] = &[
+    ("de_DE.UTF-8", "Deutsch (Deutschland)", true),
+    ("de_AT.UTF-8", "Deutsch (Österreich)", true),
+    ("de_CH.UTF-8", "Deutsch (Schweiz)", true),
+    ("en_US.UTF-8", "English (United States)", false),
+    ("en_GB.UTF-8", "English (United Kingdom)", false),
+    ("fr_FR.UTF-8", "Français (France)", false),
+    ("es_ES.UTF-8", "Español (España)", false),
+    ("nl_NL.UTF-8", "Nederlands (Nederland)", false),
+    ("it_IT.UTF-8", "Italiano (Italia)", false),
+    ("pl_PL.UTF-8", "Polski (Polska)", false),
+    ("pt_PT.UTF-8", "Português (Portugal)", false),
+    ("sv_SE.UTF-8", "Svenska (Sverige)", false),
+];
+
+const FALLBACK_TIMEZONES: &[&str] = &[
     "Europe/Berlin",
     "Europe/Vienna",
     "Europe/Zurich",
+    "Europe/London",
+    "Europe/Paris",
+    "Europe/Amsterdam",
+    "Europe/Brussels",
+    "Europe/Madrid",
+    "Europe/Rome",
+    "Europe/Warsaw",
+    "Europe/Prague",
+    "Europe/Stockholm",
+    "Europe/Oslo",
+    "Europe/Copenhagen",
+    "Europe/Helsinki",
+    "Europe/Dublin",
+    "Europe/Lisbon",
+    "Europe/Athens",
     "UTC",
     "America/New_York",
+    "America/Chicago",
+    "America/Denver",
+    "America/Los_Angeles",
+    "America/Toronto",
+    "America/Sao_Paulo",
+    "Asia/Tokyo",
+    "Asia/Seoul",
+    "Asia/Shanghai",
+    "Asia/Singapore",
+    "Asia/Dubai",
+    "Asia/Kolkata",
+    "Australia/Sydney",
+    "Pacific/Auckland",
 ];
+
+pub fn load_system_timezones() -> Vec<String> {
+    let mut zones: Vec<String> = Vec::new();
+    for path in ["/usr/share/zoneinfo/zone1970.tab", "/etc/zoneinfo/zone1970.tab"] {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let mut cols = line.split('\t');
+                let _cc = cols.next();
+                let _coords = cols.next();
+                if let Some(tz) = cols.next() {
+                    let tz = tz.trim();
+                    if !tz.is_empty() {
+                        zones.push(tz.to_string());
+                    }
+                }
+            }
+            if !zones.is_empty() {
+                break;
+            }
+        }
+    }
+    if zones.is_empty() {
+        zones.extend(FALLBACK_TIMEZONES.iter().map(|s| (*s).to_string()));
+    } else if !zones.iter().any(|z| z == "UTC") {
+        zones.push("UTC".to_string());
+    }
+    zones.sort();
+    zones.dedup();
+    zones
+}
 
 pub const KB_PRESETS: &[(&str, &str, &str)] = &[
-    ("US AltGr-Intl + DE", "us,de", "altgr-intl,"),
-    ("Deutsch (DE)", "de,us", ",altgr-intl"),
-    ("US Standard", "us", ""),
-    ("Schweiz (CH-DE)", "ch", "de_nodeadkeys"),
+    ("US AltGr-Intl + DE (Super+K)", "us,de", "altgr-intl,"),
+    ("Deutsch (DE) + US", "de,us", ",altgr-intl"),
+    ("Deutsch (DE — QWERTZ)", "de", ""),
+    ("Deutsch (Österreich)", "at", ""),
+    ("Deutsch (Schweiz — CH)", "ch", "de_nodeadkeys"),
+    ("English (US)", "us", ""),
+    ("English (US International)", "us", "altgr-intl"),
+    ("English (UK)", "gb", ""),
+    ("Français (AZERTY)", "fr", ""),
+    ("Español (ES)", "es", ""),
+    ("Italiano (IT)", "it", ""),
+    ("Nederlands (NL)", "nl", ""),
+    ("Polski (PL)", "pl", ""),
+    ("US Colemak", "us", "colemak"),
+    ("US Dvorak", "us", "dvorak"),
 ];
 
-pub const THEME_PRESETS: &[(&str, &str)] = &[
-    ("catppuccin-frappe", "Catppuccin Frappé"),
-    ("catppuccin-macchiato", "Catppuccin Macchiato"),
-    ("catppuccin-mocha", "Catppuccin Mocha"),
-    ("catppuccin-latte", "Catppuccin Latte"),
+pub struct ThemeSwatch {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub base: &'static str,
+    pub mantle: &'static str,
+    pub surface: &'static str,
+    pub accent: &'static str,
+    pub text: &'static str,
+}
+
+pub const THEME_PRESETS: &[ThemeSwatch] = &[
+    ThemeSwatch {
+        id: "catppuccin-frappe",
+        label: "Frappé",
+        base: "#303446",
+        mantle: "#292c3c",
+        surface: "#414559",
+        accent: "#ca9ee6",
+        text: "#c6d0f5",
+    },
+    ThemeSwatch {
+        id: "catppuccin-macchiato",
+        label: "Macchiato",
+        base: "#24273a",
+        mantle: "#1e2030",
+        surface: "#363a4f",
+        accent: "#c6a0f6",
+        text: "#cad3f5",
+    },
+    ThemeSwatch {
+        id: "catppuccin-mocha",
+        label: "Mocha",
+        base: "#1e1e2e",
+        mantle: "#181825",
+        surface: "#313244",
+        accent: "#cba6f7",
+        text: "#cdd6f4",
+    },
+    ThemeSwatch {
+        id: "catppuccin-latte",
+        label: "Latte",
+        base: "#eff1f5",
+        mantle: "#e6e9ef",
+        surface: "#ccd0da",
+        accent: "#8839ef",
+        text: "#4c4f69",
+    },
 ];
 
 pub struct WizardState {
@@ -143,9 +281,15 @@ pub struct WizardState {
     pub probe: SystemProbe,
     pub plan: InstallPlan,
 
+    pub timezones: Vec<String>,
     pub selected_disk_idx: Option<usize>,
     pub selected_kb_preset: usize,
     pub live_kb_short: String,
+
+    pub open_dropdown: Option<DropdownKind>,
+    pub dropdown_filter: TextInput,
+    pub dropdown_scroll: usize,
+    pub dropdown_highlight: usize,
 
     pub active_field: Option<ActiveField>,
     pub kb_test_input: TextInput,
@@ -214,6 +358,8 @@ impl WizardState {
         user_pass_confirm.focused = false;
         let mut kb_test = TextInput::new();
         kb_test.focused = false;
+        let mut dropdown_filter = TextInput::new();
+        dropdown_filter.focused = false;
 
         Self {
             step: if show_welcome {
@@ -224,9 +370,14 @@ impl WizardState {
             german,
             probe,
             plan,
+            timezones: load_system_timezones(),
             selected_disk_idx,
             selected_kb_preset: 0,
             live_kb_short: "US".into(),
+            open_dropdown: None,
+            dropdown_filter,
+            dropdown_scroll: 0,
+            dropdown_highlight: 0,
             active_field: None,
             kb_test_input: kb_test,
             luks_pass_input: luks_pass,
@@ -263,6 +414,7 @@ impl WizardState {
 
     pub fn focus_field(&mut self, target: Option<ActiveField>) {
         self.active_field = target;
+        self.dropdown_filter.focused = target == Some(ActiveField::DropdownFilter);
         self.kb_test_input.focused = target == Some(ActiveField::KbTest);
         self.luks_pass_input.focused = target == Some(ActiveField::LuksPass);
         self.luks_confirm_input.focused = target == Some(ActiveField::LuksConfirm);
@@ -275,6 +427,7 @@ impl WizardState {
 
     pub fn active_input_mut(&mut self) -> Option<&mut TextInput> {
         match self.active_field? {
+            ActiveField::DropdownFilter => Some(&mut self.dropdown_filter),
             ActiveField::KbTest => Some(&mut self.kb_test_input),
             ActiveField::LuksPass => Some(&mut self.luks_pass_input),
             ActiveField::LuksConfirm => Some(&mut self.luks_confirm_input),
@@ -284,6 +437,77 @@ impl WizardState {
             ActiveField::UserPass => Some(&mut self.user_pass_input),
             ActiveField::UserPassConfirm => Some(&mut self.user_pass_confirm_input),
         }
+    }
+
+    pub fn open_dropdown_menu(&mut self, kind: DropdownKind) {
+        if self.open_dropdown == Some(kind) {
+            self.close_dropdown();
+            return;
+        }
+        self.open_dropdown = Some(kind);
+        self.dropdown_filter.set_text("");
+        self.dropdown_scroll = 0;
+        self.dropdown_highlight = 0;
+        self.focus_field(Some(ActiveField::DropdownFilter));
+    }
+
+    pub fn close_dropdown(&mut self) {
+        self.open_dropdown = None;
+        self.dropdown_filter.set_text("");
+        self.dropdown_scroll = 0;
+        self.dropdown_highlight = 0;
+        if self.active_field == Some(ActiveField::DropdownFilter) {
+            self.focus_field(None);
+        }
+    }
+
+    pub fn filtered_dropdown_items(&self, kind: DropdownKind) -> Vec<(usize, String)> {
+        let q = self.dropdown_filter.text().trim().to_ascii_lowercase();
+        match kind {
+            DropdownKind::Locale => LOCALE_OPTIONS
+                .iter()
+                .enumerate()
+                .filter(|(_, (code, label, _))| {
+                    q.is_empty()
+                        || label.to_ascii_lowercase().contains(&q)
+                        || code.to_ascii_lowercase().contains(&q)
+                })
+                .map(|(i, (code, label, _))| (i, format!("{label}  ({code})")))
+                .collect(),
+            DropdownKind::Timezone => self
+                .timezones
+                .iter()
+                .enumerate()
+                .filter(|(_, tz)| q.is_empty() || tz.to_ascii_lowercase().contains(&q))
+                .map(|(i, tz)| (i, tz.clone()))
+                .collect(),
+            DropdownKind::Keyboard => KB_PRESETS
+                .iter()
+                .enumerate()
+                .filter(|(_, (label, layout, variant))| {
+                    q.is_empty()
+                        || label.to_ascii_lowercase().contains(&q)
+                        || layout.to_ascii_lowercase().contains(&q)
+                        || variant.to_ascii_lowercase().contains(&q)
+                })
+                .map(|(i, (label, _, _))| (i, (*label).to_string()))
+                .collect(),
+        }
+    }
+
+    pub fn current_locale_label(&self) -> String {
+        LOCALE_OPTIONS
+            .iter()
+            .find(|(code, _, _)| *code == self.plan.locale)
+            .map(|(_, label, _)| (*label).to_string())
+            .unwrap_or_else(|| self.plan.locale.clone())
+    }
+
+    pub fn current_kb_label(&self) -> &'static str {
+        KB_PRESETS
+            .get(self.selected_kb_preset)
+            .map(|(lbl, _, _)| *lbl)
+            .unwrap_or("US AltGr-Intl + DE")
     }
 
     pub fn cycle_focus_in_step(&mut self, reverse: bool) {
@@ -720,6 +944,8 @@ pub fn render_installer(
     let cy_top = 24.0 * scale;
     let content_bottom = h - foot_h - 10.0 * scale;
 
+    let mut dropdown_anchor: Option<(DropdownKind, UiRect)> = None;
+
     match state.step {
         WizardStep::Welcome => {}
         WizardStep::Region => {
@@ -733,76 +959,187 @@ pub fn render_installer(
                 ui_font,
                 c_text,
                 c_text_sec,
-                if de { "Willkommen & Region" } else { "Welcome & Region" },
+                if de { "Region, Tastatur & Design" } else { "Region, Keyboard & Theme" },
                 if de {
-                    "Sprache, Zeitzone, Tastaturlayout und Erscheinungsbild festlegen."
+                    "Sprache, Zeitzone, Tastaturlayout und Catppuccin-Erscheinungsbild wählen."
                 } else {
-                    "Choose language, time zone, keyboard layout, and desktop theme."
+                    "Choose language, time zone, keyboard layout, and Catppuccin theme."
                 },
             );
 
-            let mut y = cy_top + 66.0 * scale;
-            // Language pills
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Sprache" } else { "Language" });
-            y += 22.0 * scale;
-            let lang_w = 180.0 * scale;
-            let lang_h = 34.0 * scale;
-            draw_choice_pill(canvas, text_engine, UiRect::new(cx, y, lang_w, lang_h), "Deutsch (de_DE)", de, hovered == Some(HitAction::SetLocaleDe), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
-            hits.push((UiRect::new(cx, y, lang_w, lang_h), HitAction::SetLocaleDe));
+            let mut y = cy_top + 64.0 * scale;
 
-            let en_r = UiRect::new(cx + lang_w + 10.0 * scale, y, lang_w, lang_h);
-            draw_choice_pill(canvas, text_engine, en_r, "English (en_US)", !de, hovered == Some(HitAction::SetLocaleEn), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
-            hits.push((en_r, HitAction::SetLocaleEn));
-            y += lang_h + 18.0 * scale;
+            // Row 1: Language & Timezone dropdown selects side by side
+            let col_gap = 14.0 * scale;
+            let half_w = (cw - col_gap) * 0.5;
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                half_w,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Sprache & Region" } else { "Language & Locale" },
+            );
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx + half_w + col_gap,
+                y,
+                half_w,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Zeitzone" } else { "Time Zone" },
+            );
+            y += 20.0 * scale;
 
-            // Timezone pills
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Zeitzone" } else { "Time Zone" });
-            y += 22.0 * scale;
-            let mut tx = cx;
-            for (i, &tz) in TIMEZONE_PRESETS.iter().enumerate() {
-                let tw = (tz.len() as f32 * 7.6 + 22.0) * scale;
-                let r = UiRect::new(tx, y, tw, 30.0 * scale);
-                let active = state.plan.time_zone == tz;
-                draw_choice_pill(canvas, text_engine, r, tz, active, hovered == Some(HitAction::SetTimezone(i)), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
-                hits.push((r, HitAction::SetTimezone(i)));
-                tx += tw + 8.0 * scale;
+            let select_h = 36.0 * scale;
+            let loc_r = UiRect::new(cx, y, half_w, select_h);
+            let tz_r = UiRect::new(cx + half_w + col_gap, y, half_w, select_h);
+            let loc_label = state.current_locale_label();
+            draw_select_field(
+                canvas,
+                text_engine,
+                loc_r,
+                &loc_label,
+                state.open_dropdown == Some(DropdownKind::Locale),
+                hovered == Some(HitAction::ToggleDropdown(DropdownKind::Locale)),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_muted,
+            );
+            hits.push((loc_r, HitAction::ToggleDropdown(DropdownKind::Locale)));
+            if state.open_dropdown == Some(DropdownKind::Locale) {
+                dropdown_anchor = Some((DropdownKind::Locale, loc_r));
             }
-            y += 46.0 * scale;
 
-            // Keyboard presets + live switch + test input
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Tastaturlayout" } else { "Keyboard Layout" });
-            y += 22.0 * scale;
-            let mut kx = cx;
-            for (i, &(lbl, _, _)) in KB_PRESETS.iter().enumerate() {
-                let kw = (lbl.len() as f32 * 7.4 + 22.0) * scale;
-                let r = UiRect::new(kx, y, kw, 30.0 * scale);
-                draw_choice_pill(canvas, text_engine, r, lbl, state.selected_kb_preset == i, hovered == Some(HitAction::SetKeyboardPreset(i)), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
-                hits.push((r, HitAction::SetKeyboardPreset(i)));
-                kx += kw + 8.0 * scale;
+            draw_select_field(
+                canvas,
+                text_engine,
+                tz_r,
+                &state.plan.time_zone,
+                state.open_dropdown == Some(DropdownKind::Timezone),
+                hovered == Some(HitAction::ToggleDropdown(DropdownKind::Timezone)),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_muted,
+            );
+            hits.push((tz_r, HitAction::ToggleDropdown(DropdownKind::Timezone)));
+            if state.open_dropdown == Some(DropdownKind::Timezone) {
+                dropdown_anchor = Some((DropdownKind::Timezone, tz_r));
             }
-            y += 40.0 * scale;
+            y += select_h + 18.0 * scale;
 
-            // Live layout switch pill + test text field
+            // Row 2: Keyboard Layout dropdown + Live switch + Test input
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                cw,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Tastaturlayout" } else { "Keyboard Layout" },
+            );
+            y += 20.0 * scale;
+
             let live_btn_w = 148.0 * scale;
-            let live_r = UiRect::new(cx, y, live_btn_w, 34.0 * scale);
-            let live_lbl = format!("Live: {}  ↻", state.live_kb_short);
-            draw_choice_pill(canvas, text_engine, live_r, &live_lbl, false, hovered == Some(HitAction::SwitchLiveKbLayout), scale, mono_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
-            hits.push((live_r, HitAction::SwitchLiveKbLayout));
+            let kb_r = UiRect::new(cx, y, (cw - live_btn_w - 10.0 * scale).max(200.0 * scale), select_h);
+            draw_select_field(
+                canvas,
+                text_engine,
+                kb_r,
+                state.current_kb_label(),
+                state.open_dropdown == Some(DropdownKind::Keyboard),
+                hovered == Some(HitAction::ToggleDropdown(DropdownKind::Keyboard)),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_muted,
+            );
+            hits.push((kb_r, HitAction::ToggleDropdown(DropdownKind::Keyboard)));
+            if state.open_dropdown == Some(DropdownKind::Keyboard) {
+                dropdown_anchor = Some((DropdownKind::Keyboard, kb_r));
+            }
 
-            let test_r = UiRect::new(cx + live_btn_w + 10.0 * scale, y, (cw - live_btn_w - 10.0 * scale).max(160.0), 34.0 * scale);
-            let test_ph = if de { "Hier Tastatur testen (z. B. äöüß @ €)…" } else { "Type here to test keyboard layout…" };
+            let live_r = UiRect::new(kb_r.x + kb_r.w + 10.0 * scale, y, live_btn_w, select_h);
+            let live_lbl = format!("Live: {}  ↻", state.live_kb_short);
+            draw_secondary_btn(
+                canvas,
+                text_engine,
+                live_r,
+                &live_lbl,
+                hovered == Some(HitAction::SwitchLiveKbLayout),
+                scale,
+                mono_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_text,
+            );
+            hits.push((live_r, HitAction::SwitchLiveKbLayout));
+            y += select_h + 10.0 * scale;
+
+            let test_r = UiRect::new(cx, y, cw, 34.0 * scale);
+            let test_ph = if de { "Tastatur testen (z. B. äöüß @ € / \\)…" } else { "Type here to test keyboard layout…" };
             let _ = state.kb_test_input.render(canvas, text_engine, test_r.x, test_r.y, test_r.w, test_r.h, scale, theme, test_ph, 13.0 * scale, None);
             hits.push((test_r, HitAction::FocusField(ActiveField::KbTest)));
-            y += 52.0 * scale;
+            y += 50.0 * scale;
 
-            // Theme selector
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, "VEXEL Theme");
+            // Row 3: Catppuccin Mini-Desktop Preview Swatch Cards
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                cw,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Erscheinungsbild (Catppuccin)" } else { "Appearance (Catppuccin)" },
+            );
             y += 22.0 * scale;
-            let th_w = ((cw - 24.0 * scale) / 4.0).max(110.0 * scale);
-            for (i, &(id, lbl)) in THEME_PRESETS.iter().enumerate() {
-                let r = UiRect::new(cx + i as f32 * (th_w + 8.0 * scale), y, th_w, 48.0 * scale);
-                let active = state.plan.theme == id;
-                draw_choice_pill(canvas, text_engine, r, lbl, active, hovered == Some(HitAction::SetTheme(i)), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
+
+            let th_gap = 10.0 * scale;
+            let th_w = (cw - th_gap * 3.0) / 4.0;
+            let th_h = 106.0 * scale;
+            for (i, swatch) in THEME_PRESETS.iter().enumerate() {
+                let r = UiRect::new(cx + i as f32 * (th_w + th_gap), y, th_w, th_h);
+                let active = state.plan.theme == swatch.id;
+                let is_hov = hovered == Some(HitAction::SetTheme(i));
+                draw_theme_preview_card(
+                    canvas,
+                    text_engine,
+                    r,
+                    swatch,
+                    active,
+                    is_hov,
+                    scale,
+                    ui_font,
+                    c_surface,
+                    c_surface_alt,
+                    c_border,
+                    c_accent,
+                    c_text,
+                );
                 hits.push((r, HitAction::SetTheme(i)));
             }
         }
@@ -827,7 +1164,7 @@ pub fn render_installer(
             );
 
             let rescan_r = UiRect::new(cx + cw - 120.0 * scale, cy_top + 4.0 * scale, 120.0 * scale, 30.0 * scale);
-            draw_choice_pill(canvas, text_engine, rescan_r, if de { "↻ Neu prüfen" } else { "↻ Re-scan" }, false, hovered == Some(HitAction::RescanHardware), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
+            draw_secondary_btn(canvas, text_engine, rescan_r, if de { "↻ Neu prüfen" } else { "↻ Re-scan" }, hovered == Some(HitAction::RescanHardware), scale, ui_font, c_surface, c_surface_alt, c_border, c_text);
             hits.push((rescan_r, HitAction::RescanHardware));
 
             let mut y = cy_top + 72.0 * scale;
@@ -1068,15 +1405,48 @@ pub fn render_installer(
 
             y += 6.0 * scale;
             draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Dateisystem" } else { "Filesystem" });
-            y += 22.0 * scale;
+            y += 20.0 * scale;
             let fs_w = (cw - 12.0 * scale) * 0.5;
-            let btrfs_r = UiRect::new(cx, y, fs_w, 36.0 * scale);
-            let ext4_r = UiRect::new(cx + fs_w + 12.0 * scale, y, fs_w, 36.0 * scale);
-            draw_choice_pill(canvas, text_engine, btrfs_r, FilesystemChoice::Btrfs.label(), state.plan.filesystem == FilesystemChoice::Btrfs, hovered == Some(HitAction::SetFsBtrfs), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
-            draw_choice_pill(canvas, text_engine, ext4_r, FilesystemChoice::Ext4.label(), state.plan.filesystem == FilesystemChoice::Ext4, hovered == Some(HitAction::SetFsExt4), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
+            let fs_h = 54.0 * scale;
+            let btrfs_r = UiRect::new(cx, y, fs_w, fs_h);
+            let ext4_r = UiRect::new(cx + fs_w + 12.0 * scale, y, fs_w, fs_h);
+            draw_radio_card(
+                canvas,
+                text_engine,
+                btrfs_r,
+                "Btrfs",
+                if de { "zstd-Kompression, Subvolumes & Snapshots" } else { "zstd compression, subvolumes & snapshots" },
+                state.plan.filesystem == FilesystemChoice::Btrfs,
+                hovered == Some(HitAction::SetFsBtrfs),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_text_sec,
+            );
+            draw_radio_card(
+                canvas,
+                text_engine,
+                ext4_r,
+                "ext4",
+                if de { "Klassisch, einfach & bewährt" } else { "Classic, simple & battle-tested" },
+                state.plan.filesystem == FilesystemChoice::Ext4,
+                hovered == Some(HitAction::SetFsExt4),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_text_sec,
+            );
             hits.push((btrfs_r, HitAction::SetFsBtrfs));
             hits.push((ext4_r, HitAction::SetFsExt4));
-            y += 48.0 * scale;
+            y += fs_h + 12.0 * scale;
 
             let enc_r = UiRect::new(cx, y, cw, 38.0 * scale);
             draw_checkbox_row(
@@ -1246,34 +1616,31 @@ pub fn render_installer(
             );
             y += 18.0 * scale;
 
-            let gpu_gap = 6.0 * scale;
-            let gpu_w = (gpu_area_w - gpu_gap * 3.0) / 4.0;
-            for (i, g) in [GpuVendor::Auto, GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Nvidia].iter().enumerate() {
-                let r = UiRect::new(cx + i as f32 * (gpu_w + gpu_gap), y, gpu_w, 32.0 * scale);
-                let short = match g {
-                    GpuVendor::Auto => "Auto",
-                    GpuVendor::Amd => "AMD",
-                    GpuVendor::Intel => "Intel",
-                    GpuVendor::Nvidia => "NVIDIA",
-                };
-                draw_choice_pill(
-                    canvas,
-                    text_engine,
-                    r,
-                    short,
-                    state.plan.gpu == *g,
-                    hovered == Some(HitAction::SetGpu(*g)),
-                    scale,
-                    ui_font,
-                    c_surface,
-                    c_surface_alt,
-                    c_border,
-                    c_accent,
-                    c_text,
-                    c_accent_txt,
-                );
-                hits.push((r, HitAction::SetGpu(*g)));
-            }
+            // Unified Segmented Control for GPU preset
+            let seg_r = UiRect::new(cx, y, gpu_area_w, 32.0 * scale);
+            let gpu_items = [
+                ("Auto", GpuVendor::Auto),
+                ("AMD", GpuVendor::Amd),
+                ("Intel", GpuVendor::Intel),
+                ("NVIDIA", GpuVendor::Nvidia),
+            ];
+            draw_segmented_control(
+                canvas,
+                text_engine,
+                seg_r,
+                &gpu_items,
+                state.plan.gpu,
+                hovered,
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_accent_txt,
+                &mut hits,
+            );
 
             let lap_r = UiRect::new(lap_area_x, y, lap_area_w, 32.0 * scale);
             draw_checkbox_row(
@@ -1751,7 +2118,7 @@ pub fn render_installer(
 
                 // Live-Log toggle & scrollable monospace terminal box
                 let log_toggle_r = UiRect::new(cx, y, 210.0 * scale, 26.0 * scale);
-                draw_choice_pill(
+                draw_secondary_btn(
                     canvas,
                     text_engine,
                     log_toggle_r,
@@ -1762,16 +2129,13 @@ pub fn render_installer(
                     } else {
                         "▸ Show Live Log"
                     },
-                    false,
                     hovered == Some(HitAction::ToggleLiveLog),
                     scale,
                     mono_font,
                     c_surface,
                     c_surface_alt,
                     c_border,
-                    c_accent,
                     c_text_sec,
-                    c_accent_txt,
                 );
                 hits.push((log_toggle_r, HitAction::ToggleLiveLog));
                 y += 34.0 * scale;
@@ -1825,7 +2189,7 @@ pub fn render_installer(
                 );
 
                 let prev_btn_r = UiRect::new(cx + cw - 190.0 * scale, cy_top + 4.0 * scale, 190.0 * scale, 32.0 * scale);
-                draw_choice_pill(
+                draw_secondary_btn(
                     canvas,
                     text_engine,
                     prev_btn_r,
@@ -1836,16 +2200,13 @@ pub fn render_installer(
                     } else {
                         "Preview NixOS Config"
                     },
-                    state.show_config_preview,
                     hovered == Some(HitAction::ToggleConfigPreview),
                     scale,
                     ui_font,
-                    c_surface,
+                    if state.show_config_preview { c_surface_alt } else { c_surface },
                     c_surface_alt,
-                    c_border,
-                    c_accent,
+                    if state.show_config_preview { c_accent } else { c_border },
                     c_text,
-                    c_accent_txt,
                 );
                 hits.push((prev_btn_r, HitAction::ToggleConfigPreview));
 
@@ -2031,7 +2392,7 @@ pub fn render_installer(
 
         let cl_w = 110.0 * scale;
         let cl_r = UiRect::new(rb_r.x - cl_w - 10.0 * scale, by, cl_w, btn_h);
-        draw_choice_pill(canvas, text_engine, cl_r, if de { "Schließen" } else { "Close" }, false, hovered == Some(HitAction::CloseApp), scale, ui_font, c_bg, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
+        draw_secondary_btn(canvas, text_engine, cl_r, if de { "Schließen" } else { "Close" }, hovered == Some(HitAction::CloseApp), scale, ui_font, c_bg, c_surface_alt, c_border, c_text);
         hits.push((cl_r, HitAction::CloseApp));
     } else if !state.installing {
         let primary_w = 160.0 * scale;
@@ -2068,23 +2429,150 @@ pub fn render_installer(
         if current_step_idx > 0 {
             let back_w = 112.0 * scale;
             let back_r = UiRect::new(primary_r.x - back_w - 10.0 * scale, by, back_w, btn_h);
-            draw_choice_pill(
+            draw_secondary_btn(
                 canvas,
                 text_engine,
                 back_r,
                 if de { "← Zurück" } else { "← Back" },
-                false,
                 hovered == Some(HitAction::Back),
                 scale,
                 ui_font,
                 c_bg,
                 c_surface_alt,
                 c_border,
-                c_accent,
                 c_text,
-                c_accent_txt,
             );
             hits.push((back_r, HitAction::Back));
+        }
+    }
+
+    // Floating searchable dropdown overlay (rendered last on top of all widgets)
+    if let Some((kind, anchor)) = dropdown_anchor {
+        // Click anywhere outside closes the dropdown without hitting widgets underneath
+        hits.push((UiRect::new(0.0, 0.0, w, h), HitAction::CloseDropdown));
+
+        let items = state.filtered_dropdown_items(kind);
+        let row_h = 30.0 * scale;
+        let search_h = 32.0 * scale;
+        let pad_d = 8.0 * scale;
+        let max_vis = 6usize;
+        let vis_rows = items.len().clamp(1, max_vis);
+        let pop_w = anchor.w.max(260.0 * scale);
+        let pop_h = pad_d * 2.0 + search_h + 6.0 * scale + vis_rows as f32 * row_h;
+        let pop_x = anchor.x.min(w - pop_w - 12.0 * scale).max(12.0 * scale);
+        let below_y = anchor.y + anchor.h + 4.0 * scale;
+        let pop_y = if below_y + pop_h <= h - 10.0 * scale {
+            below_y
+        } else {
+            (anchor.y - pop_h - 4.0 * scale).max(10.0 * scale)
+        };
+
+        // Subtle drop shadow + elevated panel
+        canvas.fill_rounded_rect(pop_x + 2.0 * scale, pop_y + 4.0 * scale, pop_w, pop_h, 8.0 * scale, Color::rgba(0, 0, 0, 120));
+        canvas.fill_rounded_rect(pop_x, pop_y, pop_w, pop_h, 8.0 * scale, c_surface);
+        canvas.stroke_rounded_rect(pop_x, pop_y, pop_w, pop_h, 8.0 * scale, 1.4 * scale, c_accent);
+
+        // Search input
+        let sr = UiRect::new(pop_x + pad_d, pop_y + pad_d, pop_w - pad_d * 2.0, search_h);
+        let ph = if de { "Tippen zum Filtern…" } else { "Type to filter…" };
+        let _ = state.dropdown_filter.render(canvas, text_engine, sr.x, sr.y, sr.w, sr.h, scale, theme, ph, 12.0 * scale, None);
+        hits.push((sr, HitAction::FocusField(ActiveField::DropdownFilter)));
+
+        let list_y = sr.y + sr.h + 6.0 * scale;
+        let total = items.len();
+        let max_scroll = total.saturating_sub(max_vis);
+        if state.dropdown_scroll > max_scroll {
+            state.dropdown_scroll = max_scroll;
+        }
+        if total > 0 && state.dropdown_highlight >= total {
+            state.dropdown_highlight = total - 1;
+        }
+        if total == 0 {
+            text_engine.draw_text(
+                canvas,
+                if de { "Keine Treffer" } else { "No matches" },
+                (pop_x + pad_d + 6.0 * scale) as i32,
+                list_y as i32,
+                (pop_w - pad_d * 2.0) as i32,
+                row_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * scale,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
+        } else {
+            let has_sb = total > max_vis;
+            let sb_w = if has_sb { 6.0 * scale } else { 0.0 };
+            let item_w = pop_w - pad_d * 2.0 - if has_sb { sb_w + 6.0 * scale } else { 0.0 };
+            let start = state.dropdown_scroll;
+            let end = (start + max_vis).min(total);
+            for (vis_i, filt_idx) in (start..end).enumerate() {
+                let (orig_idx, ref label) = items[filt_idx];
+                let ir = UiRect::new(pop_x + pad_d, list_y + vis_i as f32 * row_h, item_w, row_h - 2.0 * scale);
+                let act = HitAction::SelectDropdownItem(kind, orig_idx);
+                let is_hov = hovered == Some(act);
+                let is_hl = filt_idx == state.dropdown_highlight;
+                let is_curr = match kind {
+                    DropdownKind::Locale => LOCALE_OPTIONS.get(orig_idx).is_some_and(|(c, _, _)| *c == state.plan.locale),
+                    DropdownKind::Timezone => state.timezones.get(orig_idx).is_some_and(|tz| tz == &state.plan.time_zone),
+                    DropdownKind::Keyboard => orig_idx == state.selected_kb_preset,
+                };
+                if is_hov || is_hl {
+                    canvas.fill_rounded_rect(ir.x, ir.y, ir.w, ir.h, 5.0 * scale, c_accent.with_alpha(55));
+                } else if is_curr {
+                    canvas.fill_rounded_rect(ir.x, ir.y, ir.w, ir.h, 5.0 * scale, c_surface_alt);
+                }
+                text_engine.draw_text_ellipsized(
+                    canvas,
+                    label,
+                    (ir.x + 8.0 * scale) as i32,
+                    ir.y as i32,
+                    (ir.w - 28.0 * scale) as i32,
+                    ir.h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.0 * scale,
+                        bold: is_curr,
+                        color: c_text,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                if is_curr {
+                    text_engine.draw_text(
+                        canvas,
+                        "✓",
+                        (ir.x + ir.w - 22.0 * scale) as i32,
+                        ir.y as i32,
+                        (18.0 * scale) as i32,
+                        ir.h as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 12.0 * scale,
+                            bold: true,
+                            color: c_accent,
+                            align: TextAlign::Center,
+                            ..Default::default()
+                        },
+                    );
+                }
+                hits.push((ir, act));
+            }
+            if has_sb {
+                let track_x = pop_x + pop_w - pad_d - sb_w;
+                let track_h = (vis_rows as f32 * row_h - 2.0 * scale).max(20.0 * scale);
+                canvas.fill_rounded_rect(track_x, list_y, sb_w, track_h, sb_w * 0.5, c_bg.with_alpha(140));
+                let thumb_h = (track_h * (max_vis as f32 / total as f32)).max(22.0 * scale);
+                let frac = if max_scroll > 0 {
+                    state.dropdown_scroll as f32 / max_scroll as f32
+                } else {
+                    0.0
+                };
+                canvas.fill_rounded_rect(track_x, list_y + (track_h - thumb_h) * frac, sb_w, thumb_h, sb_w * 0.5, c_accent.with_alpha(180));
+            }
         }
     }
 
@@ -2169,39 +2657,22 @@ fn draw_section_label(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_choice_pill(
+fn draw_secondary_btn(
     canvas: &mut Canvas,
     text_engine: &mut TextEngine,
     r: UiRect,
     label: &str,
-    active: bool,
     hovered: bool,
     scale: f32,
     font: Option<&str>,
     c_surface: Color,
     c_surface_alt: Color,
     c_border: Color,
-    c_accent: Color,
     c_text: Color,
-    c_accent_txt: Color,
 ) {
-    let bg = if active {
-        c_accent
-    } else if hovered {
-        c_surface_alt
-    } else {
-        c_surface
-    };
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, bg);
-    canvas.stroke_rounded_rect(
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        8.0 * scale,
-        1.0 * scale,
-        if active { c_accent } else { c_border },
-    );
+    let bg = if hovered { c_surface_alt } else { c_surface };
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
+    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, 1.0 * scale, c_border);
     text_engine.draw_text_ellipsized(
         canvas,
         label,
@@ -2211,14 +2682,288 @@ fn draw_choice_pill(
         r.h as i32,
         TextStyle {
             font_family: font,
-            size: 12.5 * scale,
-            bold: active,
-            color: if active { c_accent_txt } else { c_text },
+            size: 12.0 * scale,
+            color: c_text,
             align: TextAlign::Center,
             ..Default::default()
         },
     );
 }
+
+#[allow(clippy::too_many_arguments)]
+fn draw_select_field(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    r: UiRect,
+    value: &str,
+    is_open: bool,
+    hovered: bool,
+    scale: f32,
+    font: Option<&str>,
+    c_surface: Color,
+    c_surface_alt: Color,
+    c_border: Color,
+    c_accent: Color,
+    c_text: Color,
+    c_muted: Color,
+) {
+    let bg = if is_open || hovered { c_surface_alt } else { c_surface };
+    let border = if is_open { c_accent } else { c_border };
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
+    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, if is_open { 1.5 * scale } else { 1.0 * scale }, border);
+    text_engine.draw_text_ellipsized(
+        canvas,
+        value,
+        (r.x + 12.0 * scale) as i32,
+        r.y as i32,
+        (r.w - 36.0 * scale) as i32,
+        r.h as i32,
+        TextStyle {
+            font_family: font,
+            size: 12.5 * scale,
+            color: c_text,
+            align: TextAlign::Left,
+            ..Default::default()
+        },
+    );
+    text_engine.draw_text(
+        canvas,
+        if is_open { "▴" } else { "▾" },
+        (r.x + r.w - 26.0 * scale) as i32,
+        r.y as i32,
+        (20.0 * scale) as i32,
+        r.h as i32,
+        TextStyle {
+            font_family: font,
+            size: 12.0 * scale,
+            color: if is_open { c_accent } else { c_muted },
+            align: TextAlign::Center,
+            ..Default::default()
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_radio_card(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    r: UiRect,
+    title: &str,
+    subtitle: &str,
+    selected: bool,
+    hovered: bool,
+    scale: f32,
+    font: Option<&str>,
+    c_surface: Color,
+    c_surface_alt: Color,
+    c_border: Color,
+    c_accent: Color,
+    c_text: Color,
+    c_text_sec: Color,
+) {
+    let bg = if selected {
+        c_accent.with_alpha(26)
+    } else if hovered {
+        c_surface_alt
+    } else {
+        c_surface
+    };
+    let border = if selected { c_accent } else { c_border };
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, bg);
+    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, if selected { 1.6 * scale } else { 1.0 * scale }, border);
+
+    let rad_sz = 16.0 * scale;
+    let rx = r.x + 12.0 * scale;
+    let ry = r.y + (r.h - rad_sz) * 0.5;
+    canvas.fill_rounded_rect(rx, ry, rad_sz, rad_sz, rad_sz * 0.5, Color::rgba(0, 0, 0, 40));
+    canvas.stroke_rounded_rect(rx, ry, rad_sz, rad_sz, rad_sz * 0.5, 1.5 * scale, if selected { c_accent } else { c_border });
+    if selected {
+        let dot = 8.0 * scale;
+        canvas.fill_rounded_rect(rx + (rad_sz - dot) * 0.5, ry + (rad_sz - dot) * 0.5, dot, dot, dot * 0.5, c_accent);
+    }
+
+    let tx = rx + rad_sz + 10.0 * scale;
+    let tw = (r.w - (tx - r.x) - 10.0 * scale).max(60.0 * scale);
+    text_engine.draw_text_ellipsized(
+        canvas,
+        title,
+        tx as i32,
+        (r.y + 8.0 * scale) as i32,
+        tw as i32,
+        (19.0 * scale) as i32,
+        TextStyle {
+            font_family: font,
+            size: 13.0 * scale,
+            bold: true,
+            color: c_text,
+            align: TextAlign::Left,
+            ..Default::default()
+        },
+    );
+    text_engine.draw_text_ellipsized(
+        canvas,
+        subtitle,
+        tx as i32,
+        (r.y + 28.0 * scale) as i32,
+        tw as i32,
+        (18.0 * scale) as i32,
+        TextStyle {
+            font_family: font,
+            size: 10.5 * scale,
+            color: c_text_sec,
+            align: TextAlign::Left,
+            ..Default::default()
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_segmented_control(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    r: UiRect,
+    items: &[(&str, GpuVendor)],
+    selected: GpuVendor,
+    hovered: Option<HitAction>,
+    scale: f32,
+    font: Option<&str>,
+    c_surface: Color,
+    c_surface_alt: Color,
+    c_border: Color,
+    c_accent: Color,
+    c_text: Color,
+    c_accent_txt: Color,
+    hits: &mut Vec<(UiRect, HitAction)>,
+) {
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, c_surface);
+    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, 1.0 * scale, c_border);
+
+    let pad = 2.5 * scale;
+    let seg_w = (r.w - pad * 2.0) / items.len().max(1) as f32;
+    let seg_h = r.h - pad * 2.0;
+
+    for (i, &(label, gpu)) in items.iter().enumerate() {
+        let sx = r.x + pad + i as f32 * seg_w;
+        let sr = UiRect::new(sx, r.y + pad, seg_w, seg_h);
+        let active = selected == gpu;
+        let is_hov = hovered == Some(HitAction::SetGpu(gpu));
+        if active {
+            canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, 4.5 * scale, c_accent);
+        } else if is_hov {
+            canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, 4.5 * scale, c_surface_alt);
+        }
+        if i > 0 && !active && selected != items[i - 1].1 {
+            canvas.fill_rect(sx, r.y + 6.0 * scale, 1.0, r.h - 12.0 * scale, c_border.with_alpha(140));
+        }
+        text_engine.draw_text(
+            canvas,
+            label,
+            sr.x as i32,
+            sr.y as i32,
+            sr.w as i32,
+            sr.h as i32,
+            TextStyle {
+                font_family: font,
+                size: 12.0 * scale,
+                bold: active,
+                color: if active { c_accent_txt } else { c_text },
+                align: TextAlign::Center,
+                ..Default::default()
+            },
+        );
+        hits.push((sr, HitAction::SetGpu(gpu)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_theme_preview_card(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    r: UiRect,
+    swatch: &ThemeSwatch,
+    active: bool,
+    hovered: bool,
+    scale: f32,
+    font: Option<&str>,
+    c_surface: Color,
+    c_surface_alt: Color,
+    c_border: Color,
+    c_accent: Color,
+    c_text: Color,
+) {
+    let card_bg = if active {
+        c_accent.with_alpha(26)
+    } else if hovered {
+        c_surface_alt
+    } else {
+        c_surface
+    };
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, card_bg);
+    canvas.stroke_rounded_rect(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        8.0 * scale,
+        if active { 1.8 * scale } else { 1.0 * scale },
+        if active { c_accent } else { c_border },
+    );
+
+    // Miniature desktop preview inside the top portion of the card
+    let pad = 7.0 * scale;
+    let pv_x = r.x + pad;
+    let pv_y = r.y + pad;
+    let pv_w = r.w - pad * 2.0;
+    let pv_h = r.h - 34.0 * scale;
+    let sw_base = Color::from_hex_or(swatch.base, c_surface);
+    let sw_mantle = Color::from_hex_or(swatch.mantle, c_surface);
+    let sw_surf = Color::from_hex_or(swatch.surface, c_surface_alt);
+    let sw_acc = Color::from_hex_or(swatch.accent, c_accent);
+    let sw_txt = Color::from_hex_or(swatch.text, c_text);
+
+    canvas.fill_rounded_rect(pv_x, pv_y, pv_w, pv_h, 5.0 * scale, sw_base);
+    // Mini taskbar at bottom of preview
+    let tb_h = 10.0 * scale;
+    canvas.fill_rounded_rect(pv_x, pv_y + pv_h - tb_h, pv_w, tb_h, 3.0 * scale, sw_mantle);
+    canvas.fill_rounded_rect(pv_x + 4.0 * scale, pv_y + pv_h - tb_h + 2.5 * scale, 10.0 * scale, 5.0 * scale, 2.0 * scale, sw_acc);
+    // Mini window inside preview
+    let wx = pv_x + 12.0 * scale;
+    let wy = pv_y + 8.0 * scale;
+    let ww = (pv_w - 24.0 * scale).max(32.0 * scale);
+    let wh = (pv_h - tb_h - 14.0 * scale).max(18.0 * scale);
+    canvas.fill_rounded_rect(wx, wy, ww, wh, 4.0 * scale, sw_surf);
+    canvas.fill_rounded_rect(wx + 5.0 * scale, wy + 5.0 * scale, ww * 0.48, 4.0 * scale, 2.0 * scale, sw_txt.with_alpha(180));
+    canvas.fill_rounded_rect(wx + 5.0 * scale, wy + 13.0 * scale, ww * 0.34, 6.0 * scale, 2.5 * scale, sw_acc);
+    canvas.stroke_rounded_rect(pv_x, pv_y, pv_w, pv_h, 5.0 * scale, 0.8 * scale, c_border.with_alpha(140));
+
+    // Bottom label row with radio circle
+    let foot_y = pv_y + pv_h + 6.0 * scale;
+    let rad = 12.0 * scale;
+    let rx = r.x + 10.0 * scale;
+    let ry = foot_y + 3.0 * scale;
+    canvas.stroke_rounded_rect(rx, ry, rad, rad, rad * 0.5, 1.4 * scale, if active { c_accent } else { c_border });
+    if active {
+        let dot = 6.0 * scale;
+        canvas.fill_rounded_rect(rx + (rad - dot) * 0.5, ry + (rad - dot) * 0.5, dot, dot, dot * 0.5, c_accent);
+    }
+    text_engine.draw_text_ellipsized(
+        canvas,
+        swatch.label,
+        (rx + rad + 6.0 * scale) as i32,
+        foot_y as i32,
+        (r.w - rad - 22.0 * scale) as i32,
+        (18.0 * scale) as i32,
+        TextStyle {
+            font_family: font,
+            size: 12.0 * scale,
+            bold: active,
+            color: c_text,
+            align: TextAlign::Left,
+            ..Default::default()
+        },
+    );
+}
+
 
 #[allow(clippy::too_many_arguments)]
 fn draw_primary_btn(
@@ -2424,5 +3169,20 @@ mod tests {
             .hits
             .iter()
             .any(|(_, a)| *a == HitAction::ToggleLiveLog));
+
+        // Searchable dropdown overlay renders backdrop + filtered item hits
+        state.installing = false;
+        state.phase = None;
+        state.step = WizardStep::Region;
+        state.open_dropdown_menu(DropdownKind::Timezone);
+        state.dropdown_filter.set_text("berlin");
+        let filtered = state.filtered_dropdown_items(DropdownKind::Timezone);
+        assert!(filtered.iter().any(|(_, z)| z == "Europe/Berlin"));
+        let dd_frame = render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
+        assert!(dd_frame.hits.iter().any(|(_, a)| *a == HitAction::CloseDropdown));
+        assert!(dd_frame
+            .hits
+            .iter()
+            .any(|(_, a)| matches!(a, HitAction::SelectDropdownItem(DropdownKind::Timezone, _))));
     }
 }

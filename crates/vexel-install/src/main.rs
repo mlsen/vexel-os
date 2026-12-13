@@ -49,8 +49,8 @@ use crate::generator::OPTIONAL_APPS;
 use crate::probe::SystemProbe;
 use crate::runner::{spawn_installation, RunnerEvent};
 use crate::ui::{
-    render_installer, ActiveField, HitAction, WizardState, WizardStep, KB_PRESETS, THEME_PRESETS,
-    TIMEZONE_PRESETS,
+    render_installer, ActiveField, DropdownKind, HitAction, WizardState, WizardStep, KB_PRESETS,
+    LOCALE_OPTIONS, THEME_PRESETS,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -192,6 +192,7 @@ impl InstallerApp {
             }
             HitAction::SelectStep(step) => {
                 if !self.wizard.installing {
+                    self.wizard.close_dropdown();
                     self.wizard.sync_inputs_to_plan();
                     self.wizard.step = step;
                     self.wizard.focus_field(None);
@@ -199,6 +200,7 @@ impl InstallerApp {
                 }
             }
             HitAction::Back => {
+                self.wizard.close_dropdown();
                 if let Some(idx) = self.wizard.step.index() {
                     if idx > 0 {
                         self.wizard.sync_inputs_to_plan();
@@ -211,6 +213,7 @@ impl InstallerApp {
                 }
             }
             HitAction::Next => {
+                self.wizard.close_dropdown();
                 if let Err(err) = self.wizard.validate_current_step() {
                     self.wizard.validation_error = Some(err);
                     self.dirty = true;
@@ -266,43 +269,52 @@ impl InstallerApp {
                 self.wizard.sync_inputs_to_plan();
                 self.dirty = true;
             }
-            HitAction::SetLocaleDe => {
-                self.wizard.german = true;
-                self.wizard.plan.locale = "de_DE.UTF-8".into();
-                vexel_i18n::init_with_config(Some("de"));
+            HitAction::ToggleDropdown(kind) => {
+                self.wizard.open_dropdown_menu(kind);
                 self.dirty = true;
             }
-            HitAction::SetLocaleEn => {
-                self.wizard.german = false;
-                self.wizard.plan.locale = "en_US.UTF-8".into();
-                vexel_i18n::init_with_config(Some("en"));
+            HitAction::CloseDropdown => {
+                self.wizard.close_dropdown();
                 self.dirty = true;
             }
-            HitAction::SetTimezone(idx) => {
-                if let Some(&tz) = TIMEZONE_PRESETS.get(idx) {
-                    self.wizard.plan.time_zone = tz.into();
-                    self.dirty = true;
+            HitAction::SelectDropdownItem(kind, idx) => {
+                match kind {
+                    DropdownKind::Locale => {
+                        if let Some(&(code, _, is_de)) = LOCALE_OPTIONS.get(idx) {
+                            self.wizard.german = is_de;
+                            self.wizard.plan.locale = code.into();
+                            vexel_i18n::init_with_config(Some(if is_de { "de" } else { "en" }));
+                        }
+                    }
+                    DropdownKind::Timezone => {
+                        if let Some(tz) = self.wizard.timezones.get(idx) {
+                            self.wizard.plan.time_zone = tz.clone();
+                        }
+                    }
+                    DropdownKind::Keyboard => {
+                        if let Some(&(_, layout, variant)) = KB_PRESETS.get(idx) {
+                            self.wizard.selected_kb_preset = idx;
+                            self.wizard.plan.kb_layout = layout.into();
+                            self.wizard.plan.kb_variant = variant.into();
+                        }
+                    }
                 }
-            }
-            HitAction::SetKeyboardPreset(idx) => {
-                if let Some(&(_, layout, variant)) = KB_PRESETS.get(idx) {
-                    self.wizard.selected_kb_preset = idx;
-                    self.wizard.plan.kb_layout = layout.into();
-                    self.wizard.plan.kb_variant = variant.into();
-                    self.dirty = true;
-                }
+                self.wizard.close_dropdown();
+                self.dirty = true;
             }
             HitAction::SwitchLiveKbLayout => {
+                self.wizard.close_dropdown();
                 if let Some(short) = switch_wm_keyboard_layout() {
                     self.wizard.live_kb_short = short;
                     self.dirty = true;
                 }
             }
             HitAction::SetTheme(idx) => {
-                if let Some(&(id, _)) = THEME_PRESETS.get(idx) {
-                    self.wizard.plan.theme = id.into();
-                    self.theme = load_theme_by_id(id);
-                    set_wm_theme(id);
+                self.wizard.close_dropdown();
+                if let Some(swatch) = THEME_PRESETS.get(idx) {
+                    self.wizard.plan.theme = swatch.id.into();
+                    self.theme = load_theme_by_id(swatch.id);
+                    set_wm_theme(swatch.id);
                     self.dirty = true;
                 }
             }
@@ -576,10 +588,75 @@ impl KeyboardHandler for InstallerApp {
         _: u32,
         event: KeyEvent,
     ) {
+        if let Some(kind) = self.wizard.open_dropdown {
+            match event.keysym {
+                Keysym::Escape => {
+                    self.wizard.close_dropdown();
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::Down => {
+                    let count = self.wizard.filtered_dropdown_items(kind).len();
+                    if count > 0 {
+                        self.wizard.dropdown_highlight =
+                            (self.wizard.dropdown_highlight + 1).min(count - 1);
+                        let max_vis = 6usize;
+                        if self.wizard.dropdown_highlight >= self.wizard.dropdown_scroll + max_vis {
+                            self.wizard.dropdown_scroll =
+                                self.wizard.dropdown_highlight + 1 - max_vis;
+                        }
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                Keysym::Up => {
+                    self.wizard.dropdown_highlight =
+                        self.wizard.dropdown_highlight.saturating_sub(1);
+                    if self.wizard.dropdown_highlight < self.wizard.dropdown_scroll {
+                        self.wizard.dropdown_scroll = self.wizard.dropdown_highlight;
+                    }
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    let items = self.wizard.filtered_dropdown_items(kind);
+                    if let Some(&(orig_idx, _)) = items.get(self.wizard.dropdown_highlight) {
+                        self.handle_action(HitAction::SelectDropdownItem(kind, orig_idx));
+                    } else {
+                        self.wizard.close_dropdown();
+                        self.dirty = true;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         if event.keysym == Keysym::Tab {
             self.wizard.cycle_focus_in_step(self.modifiers.shift);
             self.dirty = true;
             return;
+        }
+
+        if matches!(event.keysym, Keysym::Return | Keysym::KP_Enter) && !self.wizard.installing {
+            match self.wizard.step {
+                WizardStep::Welcome => {
+                    self.handle_action(HitAction::WelcomeInstall);
+                    return;
+                }
+                WizardStep::Region
+                | WizardStep::SystemCheck
+                | WizardStep::Disk
+                | WizardStep::User
+                | WizardStep::HardwareProfiles => {
+                    self.handle_action(HitAction::Next);
+                    return;
+                }
+                WizardStep::Summary => {
+                    // Never trigger destructive disk formatting on stray Enter
+                    return;
+                }
+            }
         }
         if self.wizard.step == WizardStep::Summary && self.wizard.show_config_preview {
             match event.keysym {
@@ -633,6 +710,10 @@ impl KeyboardHandler for InstallerApp {
             ) {
                 TextInputEvent::Changed => {
                     self.wizard.validation_error = None;
+                    if self.wizard.open_dropdown.is_some() {
+                        self.wizard.dropdown_highlight = 0;
+                        self.wizard.dropdown_scroll = 0;
+                    }
                     self.dirty = true;
                     if matches!(event.keysym, Keysym::BackSpace | Keysym::Delete)
                         || event.utf8.is_some()
@@ -645,8 +726,9 @@ impl KeyboardHandler for InstallerApp {
                     self.dirty = true;
                 }
                 TextInputEvent::Submitted => {
-                    self.wizard.cycle_focus_in_step(false);
-                    self.dirty = true;
+                    if self.wizard.step != WizardStep::Summary && !self.wizard.installing {
+                        self.handle_action(HitAction::Next);
+                    }
                 }
                 TextInputEvent::Cancelled => {
                     self.wizard.focus_field(None);
@@ -726,7 +808,16 @@ impl PointerHandler for InstallerApp {
                     } else {
                         0
                     };
-                    if delta != 0 && self.wizard.step == WizardStep::HardwareProfiles {
+                    if delta != 0 && self.wizard.open_dropdown.is_some() {
+                        if delta > 0 {
+                            self.wizard.dropdown_scroll =
+                                self.wizard.dropdown_scroll.saturating_add(1);
+                        } else {
+                            self.wizard.dropdown_scroll =
+                                self.wizard.dropdown_scroll.saturating_sub(1);
+                        }
+                        self.dirty = true;
+                    } else if delta != 0 && self.wizard.step == WizardStep::HardwareProfiles {
                         if delta > 0 {
                             self.wizard.app_list_scroll = self
                                 .wizard
