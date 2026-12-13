@@ -71,17 +71,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1797150091,
-        "narHash": "sha256-K4tpFw++inZEjiyzTX7DotxW0rhISFvaFQGmhK/krO8=",
-        "ref": "refs/heads/main",
-        "rev": "b162a2882893827223469f46d2e5da6124134671",
-        "revCount": 95,
-        "type": "git",
-        "url": "ssh://git@github.com/mlsen/vexel-de.git"
+        "lastModified": 1797158394,
+        "narHash": "sha256-ormEPTtmA2Kxfgm5I9BvxOccK9JUuNscm02wY/wvXeg=",
+        "owner": "mlsen",
+        "repo": "vexel-de",
+        "rev": "e2ebf393a1f337b6c14335aa4952aca80420c416",
+        "type": "github"
       },
       "original": {
-        "type": "git",
-        "url": "ssh://git@github.com/mlsen/vexel-de.git"
+        "owner": "mlsen",
+        "repo": "vexel-de",
+        "type": "github"
       }
     }
   },

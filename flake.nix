@@ -3,10 +3,9 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-    # Use SSH while vexel-de is private; switch to "github:mlsen/vexel-de" once public.
     # For local uncommitted vexel-de edits, pass `--override-input vexel-de path:../vexel-de`.
     vexel-de = {
-      url = "git+ssh://git@github.com/mlsen/vexel-de.git";
+      url = "github:mlsen/vexel-de";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     disko = {
