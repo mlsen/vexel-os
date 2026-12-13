@@ -123,7 +123,8 @@ HELP
     -drive "if=pflash,format=raw,readonly=on,file=${ovmfCode}"
     -drive "if=pflash,format=raw,file=$VARS_IMG"
     -drive "file=$DISK_IMG,if=none,id=nvme0,format=qcow2,discard=unmap"
-    -device "nvme,serial=VEXELNVME0,drive=nvme0"
+    -device "nvme,id=nvme-ctrl0,serial=VEXELNVME0"
+    -device "nvme-ns,drive=nvme0,bus=nvme-ctrl0,bootindex=1"
     -device virtio-tablet-pci
     -serial "file:$STATE_DIR/serial.log"
   )
@@ -172,7 +173,7 @@ HELP
     echo "Booting VEXEL OS Live-ISO ($ISO_FILE) + NVMe ($DISK_IMG)..."
     QEMU_ARGS+=(
       -drive "file=$ISO_FILE,media=cdrom,readonly=on,if=none,id=cd0"
-      -device "ide-cd,drive=cd0,bootindex=1"
+      -device "ide-cd,drive=cd0,bootindex=2"
     )
   else
     echo "Booting installed VEXEL OS disk ($DISK_IMG) via UEFI..."
