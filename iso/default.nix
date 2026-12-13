@@ -196,10 +196,10 @@ in
     conflicts = [ "getty@tty1.service" ];
     after = [ "plymouth-quit.service" "systemd-user-sessions.service" ];
     serviceConfig = {
-      Type = "simple";
+      Type = lib.mkForce "simple";
       StandardInput = "tty";
-      StandardOutput = "null";
-      StandardError = "journal";
+      StandardOutput = lib.mkForce "null";
+      StandardError = lib.mkForce "journal";
       TTYReset = true;
       TTYVHangup = true;
       TTYVTDisallocate = true;
