@@ -465,7 +465,8 @@ fn run_hasher(program: &str, args: &[&str], secret: &str) -> Result<String, Stri
 
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(format!("{secret}\n").as_bytes())
+            .write_all(secret.as_bytes())
+            .and_then(|()| stdin.write_all(b"\n"))
             .map_err(|e| format!("{program} stdin write failed: {e}"))?;
     }
 
@@ -495,6 +496,12 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         plan.full_name.trim()
     };
 
+    let target_system = if cfg!(target_arch = "aarch64") {
+        "aarch64-linux"
+    } else {
+        "x86_64-linux"
+    };
+
     let flake_nix = format!(
         r#"{{
   description = "VEXEL OS system configuration for {host}";
@@ -509,7 +516,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
 
   outputs = {{ self, nixpkgs, vexel-os, disko, ... }}: {{
     nixosConfigurations."{host_esc}" = nixpkgs.lib.nixosSystem {{
-      system = "x86_64-linux";
+      system = "{target_system}";
       modules = [
         vexel-os.nixosModules.vexel-os
         disko.nixosModules.disko
@@ -521,6 +528,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
 "#,
         host = host,
         host_esc = escape_nix_str(host),
+        target_system = target_system,
     );
 
     let auto_login_nix = if plan.auto_login {
@@ -626,7 +634,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
   users.users."{user}" = {{
     isNormalUser = true;
     description = "{full_name}";
-    extraGroups = [ "wheel" "video" "input" "audio" "networkmanager" ];
+    extraGroups = [ "wheel" "video" "render" "input" "audio" "networkmanager" ];
 {pw_line}
   }};
 
@@ -678,7 +686,17 @@ pub fn render_disko_nix(
     fs_choice: FilesystemChoice,
     encrypt_luks: bool,
 ) -> String {
+    render_disko_nix_with_keyfile(device, fs_choice, encrypt_luks, DEFAULT_LUKS_KEYFILE)
+}
+
+pub fn render_disko_nix_with_keyfile(
+    device: &str,
+    fs_choice: FilesystemChoice,
+    encrypt_luks: bool,
+    keyfile_path: &str,
+) -> String {
     let dev = escape_nix_str(device.trim());
+    let keyfile = escape_nix_str(keyfile_path.trim());
     let fs_block = match fs_choice {
         FilesystemChoice::Btrfs => r#"{
               type = "btrfs";
@@ -717,7 +735,7 @@ pub fn render_disko_nix(
             content = {{
               type = "luks";
               name = "cryptroot";
-              passwordFile = "{DEFAULT_LUKS_KEYFILE}";
+              passwordFile = "{keyfile}";
               settings = {{
                 allowDiscards = true;
               }};

@@ -148,6 +148,8 @@ struct LsblkDevice {
     tran: Option<String>,
     #[serde(default)]
     rm: Option<serde_json::Value>,
+    #[serde(default)]
+    ro: Option<serde_json::Value>,
     #[serde(rename = "type")]
     dev_type: Option<String>,
     fstype: Option<String>,
@@ -253,11 +255,14 @@ pub fn parse_lsblk_json(json: &str) -> Result<Vec<DiskInfo>, String> {
             || dev.name.starts_with("zram")
             || dev.name.starts_with("ram")
             || dev.name.starts_with("sr")
+            || (dev.name.starts_with("mmcblk")
+                && (dev.name.contains("boot") || dev.name.ends_with("rpmb")))
         {
             continue;
         }
         let size_bytes = parse_u64_val(dev.size.as_ref());
-        if size_bytes == 0 {
+        let read_only = parse_bool_val(dev.ro.as_ref());
+        if size_bytes == 0 || (read_only && size_bytes < 1024 * 1024 * 1024) {
             continue;
         }
 
@@ -300,7 +305,7 @@ pub fn detect_disks() -> Result<Vec<DiskInfo>, String> {
             "--json",
             "--bytes",
             "--output",
-            "NAME,PATH,SIZE,MODEL,TRAN,RM,TYPE,MOUNTPOINTS,FSTYPE,LABEL",
+            "NAME,PATH,SIZE,MODEL,TRAN,RM,RO,TYPE,MOUNTPOINTS,FSTYPE,LABEL",
         ])
         .output()
         .map_err(|e| format!("failed to run lsblk: {e}"))?;
@@ -382,6 +387,8 @@ fn detect_power_and_laptop() -> (bool, bool, Option<u8>) {
     if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
         let mut saw_mains = false;
         let mut mains_online = false;
+        let mut bat_pct_sum: u32 = 0;
+        let mut bat_pct_count: u32 = 0;
 
         for entry in entries.flatten() {
             let p = entry.path();
@@ -394,10 +401,16 @@ fn detect_power_and_laptop() -> (bool, bool, Option<u8>) {
                 if scope.trim().eq_ignore_ascii_case("Device") {
                     continue;
                 }
+                if let Ok(present) = fs::read_to_string(p.join("present")) {
+                    if present.trim() == "0" {
+                        continue;
+                    }
+                }
                 has_battery = true;
                 if let Ok(cap) = fs::read_to_string(p.join("capacity")) {
                     if let Ok(pct) = cap.trim().parse::<u8>() {
-                        battery_pct = Some(pct);
+                        bat_pct_sum += pct.min(100) as u32;
+                        bat_pct_count += 1;
                     }
                 }
             } else if kind == "Mains" || kind == "USB" {
@@ -408,6 +421,9 @@ fn detect_power_and_laptop() -> (bool, bool, Option<u8>) {
                     }
                 }
             }
+        }
+        if let Some(avg) = bat_pct_sum.checked_div(bat_pct_count) {
+            battery_pct = Some(avg.min(100) as u8);
         }
         if has_battery && saw_mains {
             on_ac = mains_online;
@@ -424,26 +440,39 @@ fn detect_power_and_laptop() -> (bool, bool, Option<u8>) {
     (has_battery || dmi_laptop, on_ac, battery_pct)
 }
 
-fn detect_network_online() -> bool {
-    let Ok(routes) = fs::read_to_string("/proc/net/route") else {
+fn iface_is_up(iface: &str) -> bool {
+    if iface == "lo" || iface.contains('/') || iface.is_empty() {
         return false;
-    };
-    let mut has_default_route = false;
-    for line in routes.lines().skip(1) {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 4 && cols[1] == "00000000" {
-            let iface = cols[0];
-            if iface != "lo" {
-                let state_path = format!("/sys/class/net/{iface}/operstate");
-                let state = fs::read_to_string(state_path).unwrap_or_default();
-                if matches!(state.trim(), "up" | "unknown") {
-                    has_default_route = true;
-                    break;
-                }
+    }
+    let state_path = format!("/sys/class/net/{iface}/operstate");
+    let state = fs::read_to_string(state_path).unwrap_or_default();
+    matches!(state.trim(), "up" | "unknown")
+}
+
+fn detect_network_online() -> bool {
+    if let Ok(routes) = fs::read_to_string("/proc/net/route") {
+        for line in routes.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 4 && cols[1] == "00000000" && iface_is_up(cols[0]) {
+                return true;
             }
         }
     }
-    has_default_route
+    // IPv6-only networks have default routes in /proc/net/ipv6_route:
+    // col 0 = dest (32 zeros), col 1 = prefix len ("00"), col 9 = iface.
+    if let Ok(routes6) = fs::read_to_string("/proc/net/ipv6_route") {
+        for line in routes6.lines() {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 10
+                && cols[0] == "00000000000000000000000000000000"
+                && cols[1] == "00"
+                && iface_is_up(cols[9])
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn detect_memory_gib() -> f32 {

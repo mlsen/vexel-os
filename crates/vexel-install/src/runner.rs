@@ -1,14 +1,82 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
 
 use crate::generator::{
-    generate_config, hash_password_for_nixos, InstallPlan, DEFAULT_LUKS_KEYFILE,
+    generate_config, hash_password_for_nixos, render_disko_nix_with_keyfile, InstallPlan,
 };
+
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// RAII wrapper that wipes a secret string with volatile writes on drop, even on early `?` returns.
+struct ZeroizingString(String);
+
+impl ZeroizingString {
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        unsafe {
+            for b in self.0.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
+}
+
+/// Private 0700 per-run staging directory removed automatically on drop.
+struct PrivateStagingDir {
+    path: PathBuf,
+}
+
+impl PrivateStagingDir {
+    fn create() -> Result<Self, String> {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let pid = std::process::id();
+        for _ in 0..32 {
+            let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = base.join(format!("vexel-install-{pid}-{nonce}-{ts:x}"));
+            match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+                Ok(()) => return Ok(Self { path: candidate }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!(
+                        "failed to create private staging dir {}: {e}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate unique private staging directory".into())
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateStagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallPhase {
@@ -83,6 +151,7 @@ impl SecretKeyFile {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
         file.write_all(secret.as_bytes())
@@ -98,7 +167,11 @@ impl SecretKeyFile {
 
 impl Drop for SecretKeyFile {
     fn drop(&mut self) {
-        if let Ok(mut file) = fs::OpenOptions::new().write(true).open(&self.path) {
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)
+        {
             let zeros = vec![0u8; self.len];
             let _ = file.write_all(&zeros);
             let _ = file.flush();
@@ -156,6 +229,29 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
     args
 }
 
+pub fn build_disko_args_and_env(
+    plan: &InstallPlan,
+    disko_nix_path: &Path,
+    offline_inputs_dir: &Path,
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let args = vec![
+        "--mode".to_string(),
+        "destroy,format,mount".to_string(),
+        "--yes-wipe-all-disks".to_string(),
+        disko_nix_path.display().to_string(),
+    ];
+    let mut extra_env: Vec<(&'static str, String)> = Vec::new();
+    let offline_nixpkgs = offline_inputs_dir.join("nixpkgs");
+    if offline_nixpkgs.exists() {
+        let resolved = fs::canonicalize(&offline_nixpkgs).unwrap_or(offline_nixpkgs);
+        extra_env.push(("NIX_PATH", format!("nixpkgs={}", resolved.display())));
+    }
+    if plan.offline_mode {
+        extra_env.push(("NIX_CONFIG", "offline = true\nsubstituters = ".to_string()));
+    }
+    (args, extra_env)
+}
+
 fn running_as_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
@@ -180,12 +276,27 @@ fn can_passwordless_sudo(sudo_bin: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn build_privileged_invocation(program: &str, args: &[String]) -> (String, Vec<String>) {
+fn build_privileged_invocation(
+    program: &str,
+    args: &[String],
+    extra_env: &[(&str, String)],
+) -> (String, Vec<String>) {
     let sudo_bin = find_wrapper_bin("sudo");
     if can_passwordless_sudo(&sudo_bin) {
+        let mut preserve = vec![
+            "PATH".to_string(),
+            "NIX_PATH".to_string(),
+            "NIX_REMOTE".to_string(),
+            "NIX_CONFIG".to_string(),
+        ];
+        for (k, _) in extra_env {
+            if !preserve.iter().any(|p| p == k) {
+                preserve.push((*k).to_string());
+            }
+        }
         let mut full = Vec::with_capacity(args.len() + 3);
         full.push("-n".to_string());
-        full.push("--preserve-env=PATH,NIX_PATH,NIX_REMOTE".to_string());
+        full.push(format!("--preserve-env={}", preserve.join(",")));
         full.push(program.to_string());
         full.extend(args.iter().cloned());
         return (sudo_bin, full);
@@ -200,9 +311,12 @@ fn build_privileged_invocation(program: &str, args: &[String]) -> (String, Vec<S
     let sys_path = std::env::var("PATH").unwrap_or_else(|_| {
         "/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin".into()
     });
-    let mut full = Vec::with_capacity(args.len() + 3);
+    let mut full = Vec::with_capacity(args.len() + extra_env.len() + 3);
     full.push(env_bin.to_string());
     full.push(format!("PATH=/run/wrappers/bin:/run/current-system/sw/bin:{sys_path}"));
+    for (k, v) in extra_env {
+        full.push(format!("{k}={v}"));
+    }
     full.push(program.to_string());
     full.extend(args.iter().cloned());
     (pkexec_bin, full)
@@ -212,10 +326,11 @@ fn stream_command(
     tx: &Sender<RunnerEvent>,
     program: &str,
     args: &[String],
+    extra_env: &[(&str, String)],
     privileged: bool,
 ) -> Result<(), String> {
     let (actual_prog, actual_args): (String, Vec<String>) = if privileged && !running_as_root() {
-        build_privileged_invocation(program, args)
+        build_privileged_invocation(program, args, extra_env)
     } else {
         (program.to_string(), args.to_vec())
     };
@@ -226,11 +341,15 @@ fn stream_command(
         actual_args.join(" ")
     )));
 
-    let mut child = Command::new(&actual_prog)
-        .args(&actual_args)
+    let mut cmd = Command::new(&actual_prog);
+    cmd.args(&actual_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch {actual_prog}: {e}"))?;
 
@@ -276,7 +395,10 @@ pub fn spawn_installation(
     dry_run_dir: Option<PathBuf>,
     tx: Sender<RunnerEvent>,
 ) {
-    let _ = thread::Builder::new()
+    let user_password = ZeroizingString(user_password);
+    let luks_passphrase = ZeroizingString(luks_passphrase);
+    let tx_err = tx.clone();
+    if let Err(e) = thread::Builder::new()
         .name("vexel-install-runner".into())
         .spawn(move || {
             let res = run_installation_blocking(
@@ -298,42 +420,38 @@ pub fn spawn_installation(
                     let _ = tx.send(RunnerEvent::Finished(Err(err)));
                 }
             }
-        });
-}
-
-fn zeroize_string(mut s: String) {
-    unsafe {
-        for b in s.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
+        })
+    {
+        let msg = format!("failed to spawn installer thread: {e}");
+        let _ = tx_err.send(RunnerEvent::Log(format!("ERROR: {msg}")));
+        let _ = tx_err.send(RunnerEvent::Phase(InstallPhase::Failed));
+        let _ = tx_err.send(RunnerEvent::Finished(Err(msg)));
     }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    drop(s);
 }
 
 fn run_installation_blocking(
     plan: &mut InstallPlan,
-    user_password: String,
-    luks_passphrase: String,
+    user_password: ZeroizingString,
+    luks_passphrase: ZeroizingString,
     offline_inputs_dir: &Path,
     dry_run_dir: Option<&Path>,
     tx: &Sender<RunnerEvent>,
 ) -> Result<(), String> {
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Preparing));
 
-    if plan.password_hash.trim().is_empty() && !user_password.is_empty() {
+    if plan.password_hash.trim().is_empty() && !user_password.as_str().is_empty() {
         let _ = tx.send(RunnerEvent::Log(
             "Hashing user password locally (yescrypt/SHA-512)…".into(),
         ));
-        plan.password_hash = hash_password_for_nixos(&user_password)?;
+        plan.password_hash = hash_password_for_nixos(user_password.as_str())?;
     }
-    zeroize_string(user_password);
+    drop(user_password);
 
     let generated = generate_config(plan)?;
 
     // Dry-run mode: emit flake + config + disko into dry_run_dir without touching block devices
     if let Some(dir) = dry_run_dir {
-        zeroize_string(luks_passphrase);
+        drop(luks_passphrase);
         let _ = tx.send(RunnerEvent::Phase(InstallPhase::WritingNixConfig));
         let _ = tx.send(RunnerEvent::Log(format!(
             "Dry-run mode: writing generated NixOS flake to {}",
@@ -350,41 +468,35 @@ fn run_installation_blocking(
         return Ok(());
     }
 
-    // Real installation path
-    let staging_dir = PathBuf::from("/tmp/vexel-install");
-    fs::create_dir_all(&staging_dir)
-        .map_err(|e| format!("failed to create {}: {e}", staging_dir.display()))?;
-    let staging_disko = staging_dir.join("disko.nix");
-    fs::write(&staging_disko, &generated.disko_nix)
-        .map_err(|e| format!("failed to write {}: {e}", staging_disko.display()))?;
+    // Real installation path: use a private 0700 per-run staging dir cleaned up on drop
+    let staging = PrivateStagingDir::create()?;
+    let staging_dir = staging.path();
 
-    let _luks_guard = if plan.encrypt_luks {
-        let guard = SecretKeyFile::write_secure(DEFAULT_LUKS_KEYFILE, &luks_passphrase)?;
-        zeroize_string(luks_passphrase);
-        Some(guard)
+    let (staging_disko_content, _luks_guard) = if plan.encrypt_luks {
+        let key_path = staging_dir.join("luks.key");
+        let guard = SecretKeyFile::write_secure(&key_path, luks_passphrase.as_str())?;
+        drop(luks_passphrase);
+        let disko_content = render_disko_nix_with_keyfile(
+            &plan.disk_device,
+            plan.filesystem,
+            true,
+            &key_path.display().to_string(),
+        );
+        (disko_content, Some(guard))
     } else {
-        zeroize_string(luks_passphrase);
-        None
+        drop(luks_passphrase);
+        (generated.disko_nix.clone(), None)
     };
+
+    let staging_disko = staging_dir.join("disko-run.nix");
+    fs::write(&staging_disko, &staging_disko_content)
+        .map_err(|e| format!("failed to write {}: {e}", staging_disko.display()))?;
 
     // Step 1: Partition, format & mount target disk with disko
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
-    let mut disko_args = vec![
-        "--mode".to_string(),
-        "destroy,format,mount".to_string(),
-        "--yes-wipe-all-disks".to_string(),
-    ];
-    if plan.offline_mode {
-        disko_args.push("--nix-config".to_string());
-        disko_args.push("offline = true\nsubstituters = ".to_string());
-    }
-    disko_args.push(staging_disko.display().to_string());
-    let offline_nixpkgs = offline_inputs_dir.join("nixpkgs");
-    if offline_nixpkgs.exists() {
-        let resolved = fs::canonicalize(&offline_nixpkgs).unwrap_or(offline_nixpkgs);
-        std::env::set_var("NIX_PATH", format!("nixpkgs={}", resolved.display()));
-    }
-    stream_command(tx, "disko", &disko_args, true)?;
+    let (disko_args, disko_env) =
+        build_disko_args_and_env(plan, &staging_disko, offline_inputs_dir);
+    stream_command(tx, "disko", &disko_args, &disko_env, true)?;
 
     // Step 2: Generate hardware-configuration.nix without filesystems (disko owns mounts)
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::GeneratingHardwareConfig));
@@ -396,12 +508,13 @@ fn run_installation_blocking(
             "--root".into(),
             "/mnt".into(),
         ],
+        &[],
         true,
     )?;
 
     // Step 3: Stage /mnt/etc/nixos/{flake.nix,configuration.nix,disko.nix,vexel-managed.nix}
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::WritingNixConfig));
-    generated.write_to_dir(&staging_dir, None)?;
+    generated.write_to_dir(staging_dir, None)?;
 
     let install_files = [
         "flake.nix",
@@ -419,6 +532,7 @@ fn run_installation_blocking(
                 staging_dir.join(name).display().to_string(),
                 format!("/mnt/etc/nixos/{name}"),
             ],
+            &[],
             true,
         )?;
     }
@@ -426,9 +540,9 @@ fn run_installation_blocking(
     // Step 4: Run nixos-install (with --offline + local store overrides when offline_mode is active)
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::InstallingSystem));
     let nixos_install_args = build_nixos_install_args(plan, offline_inputs_dir);
-    stream_command(tx, "nixos-install", &nixos_install_args, true)?;
+    stream_command(tx, "nixos-install", &nixos_install_args, &[], true)?;
 
-    // Step 5: Sync filesystems & clean up keyfile via drop guard
+    // Step 5: Sync filesystems & clean up keyfile + staging dir via drop guards
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Finishing));
     let _ = tx.send(RunnerEvent::Log("Syncing mounted filesystems…".into()));
     let _ = Command::new("sync").status();
@@ -520,5 +634,37 @@ mod tests {
             assert_eq!(fs::read_to_string(&key_path).unwrap(), "super-secret");
         }
         assert!(!key_path.exists());
+    }
+
+    #[test]
+    fn disko_offline_passes_nix_config_via_env_not_invalid_cli_flag() {
+        let base = std::env::temp_dir().join(format!(
+            "vexel-disko-env-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("nixpkgs")).unwrap();
+
+        let plan = InstallPlan {
+            offline_mode: true,
+            ..Default::default()
+        };
+        let (args, env) = build_disko_args_and_env(&plan, Path::new("/tmp/disko.nix"), &base);
+        assert!(
+            !args.iter().any(|a| a == "--nix-config"),
+            "disko does not support --nix-config CLI flag: {args:?}"
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| *k == "NIX_CONFIG" && v.contains("offline = true")),
+            "expected offline NIX_CONFIG in env: {env:?}"
+        );
+        assert!(
+            env.iter()
+                .any(|(k, v)| *k == "NIX_PATH" && v.starts_with("nixpkgs=")),
+            "expected NIX_PATH in env: {env:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

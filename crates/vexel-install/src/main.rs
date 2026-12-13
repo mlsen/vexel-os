@@ -109,7 +109,7 @@ info = "#85c1dc"
     about = "Native Wayland NixOS installer for VEXEL OS"
 )]
 struct Cli {
-    /// Override theme name (e.g. slate-carbon, frosted-fluent, crisp-daylight)
+    /// Override theme name (e.g. catppuccin-frappe, catppuccin-mocha, catppuccin-latte)
     #[arg(long)]
     theme: Option<String>,
 
@@ -196,6 +196,8 @@ impl InstallerApp {
                     self.wizard.sync_inputs_to_plan();
                     self.wizard.step = step;
                     self.wizard.focus_field(None);
+                    self.wizard.phase = None;
+                    self.wizard.install_error = None;
                     self.dirty = true;
                 }
             }
@@ -232,8 +234,10 @@ impl InstallerApp {
                 }
             }
             HitAction::StartInstall => {
-                self.wizard.sync_inputs_to_plan();
-                if let Err(err) = self.wizard.validate_current_step() {
+                if self.wizard.installing {
+                    return;
+                }
+                if let Err(err) = self.wizard.validate_all_before_install() {
                     self.wizard.validation_error = Some(err);
                     self.dirty = true;
                     return;
@@ -249,6 +253,11 @@ impl InstallerApp {
                 let plan = self.wizard.plan.clone();
                 let user_pw = self.wizard.user_pass_input.text().to_string();
                 let luks_pw = self.wizard.luks_pass_input.text().to_string();
+                // Wipe UI password buffers immediately after handing them to the installer thread
+                self.wizard.user_pass_input.clear();
+                self.wizard.user_pass_confirm_input.clear();
+                self.wizard.luks_pass_input.clear();
+                self.wizard.luks_confirm_input.clear();
                 let offline_dir = self.wizard.probe.offline_inputs_dir.clone();
                 spawn_installation(plan, user_pw, luks_pw, offline_dir, None, tx);
                 self.dirty = true;
@@ -257,15 +266,21 @@ impl InstallerApp {
                 let _ = Command::new("systemctl").arg("reboot").spawn();
             }
             HitAction::RescanHardware => {
+                let prev_disk = self.wizard.plan.disk_device.clone();
                 self.wizard.probe = SystemProbe::detect();
-                if self.wizard.selected_disk_idx.is_none() {
-                    self.wizard.selected_disk_idx = self
-                        .wizard
-                        .probe
-                        .disks
-                        .iter()
-                        .position(|d| !d.is_boot_medium);
-                }
+                self.wizard.selected_disk_idx = self
+                    .wizard
+                    .probe
+                    .disks
+                    .iter()
+                    .position(|d| !d.is_boot_medium && !prev_disk.is_empty() && d.path == prev_disk)
+                    .or_else(|| {
+                        self.wizard
+                            .probe
+                            .disks
+                            .iter()
+                            .position(|d| !d.is_boot_medium)
+                    });
                 self.wizard.sync_inputs_to_plan();
                 self.dirty = true;
             }
@@ -632,8 +647,9 @@ impl KeyboardHandler for InstallerApp {
             }
         }
 
-        if event.keysym == Keysym::Tab {
-            self.wizard.cycle_focus_in_step(self.modifiers.shift);
+        if matches!(event.keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
+            let reverse = self.modifiers.shift || event.keysym == Keysym::ISO_Left_Tab;
+            self.wizard.cycle_focus_in_step(reverse);
             self.dirty = true;
             return;
         }
@@ -1053,7 +1069,11 @@ fn main() {
     window.commit();
 
     let pool = SlotPool::new(1024 * 720 * 4, &shm).expect("failed to create wl_shm pool");
-    let theme = query_wm_theme().unwrap_or_else(|| load_theme_by_id(&theme_id));
+    let theme = if let Some(ref cli_theme) = cli.theme {
+        load_theme_by_id(cli_theme)
+    } else {
+        query_wm_theme().unwrap_or_else(|| load_theme_by_id(&theme_id))
+    };
     let mut wizard = WizardState::new(probe, theme.meta.id.clone(), cli.welcome, cli.offline);
     if let Some(short) = query_wm_keyboard_layout() {
         wizard.live_kb_short = short;
@@ -1099,26 +1119,43 @@ fn main() {
         // Drain streaming runner events
         let mut runner_done = false;
         if let Some(ref rx) = app.runner_rx {
-            while let Ok(ev) = rx.try_recv() {
-                match ev {
-                    RunnerEvent::Phase(p) => {
-                        app.wizard.phase = Some(p);
-                        app.dirty = true;
-                    }
-                    RunnerEvent::Log(line) => {
-                        app.wizard.install_logs.push(line);
-                        if app.wizard.install_logs.len() > 2000 {
-                            app.wizard.install_logs.drain(..400);
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => match ev {
+                        RunnerEvent::Phase(p) => {
+                            app.wizard.phase = Some(p);
+                            app.dirty = true;
                         }
-                        app.dirty = true;
-                    }
-                    RunnerEvent::Finished(res) => {
-                        app.wizard.installing = false;
-                        if let Err(err) = res {
-                            app.wizard.install_error = Some(err);
+                        RunnerEvent::Log(line) => {
+                            app.wizard.install_logs.push(line);
+                            if app.wizard.install_logs.len() > 2000 {
+                                app.wizard.install_logs.drain(..400);
+                            }
+                            app.dirty = true;
+                        }
+                        RunnerEvent::Finished(res) => {
+                            app.wizard.installing = false;
+                            if let Err(err) = res {
+                                app.wizard.install_error = Some(err);
+                            }
+                            runner_done = true;
+                            app.dirty = true;
+                        }
+                    },
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        if app.wizard.installing {
+                            app.wizard.installing = false;
+                            app.wizard.phase = Some(runner::InstallPhase::Failed);
+                            app.wizard.install_error = Some(if app.wizard.german {
+                                "Installations-Thread wurde unerwartet beendet.".into()
+                            } else {
+                                "Installer worker exited unexpectedly.".into()
+                            });
+                            app.dirty = true;
                         }
                         runner_done = true;
-                        app.dirty = true;
+                        break;
                     }
                 }
             }

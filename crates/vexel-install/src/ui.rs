@@ -4,8 +4,8 @@ use vexel_protocol::Theme;
 use vexel_ui::{draw_spinner, render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
 
 use crate::generator::{
-    generate_config, validate_hostname, validate_password_pair, validate_username,
-    FilesystemChoice, InstallPlan, OPTIONAL_APPS,
+    generate_config, validate_device_path, validate_hostname, validate_password_pair,
+    validate_username, FilesystemChoice, InstallPlan, OPTIONAL_APPS,
 };
 use crate::probe::{format_bytes, GpuVendor, SystemProbe};
 use crate::runner::InstallPhase;
@@ -331,6 +331,8 @@ impl WizardState {
             .position(|d| !d.is_boot_medium);
         if let Some(idx) = selected_disk_idx {
             plan.disk_device = probe.disks[idx].path.clone();
+        } else {
+            plan.disk_device.clear();
         }
 
         let german = vexel_i18n::current_locale()
@@ -408,7 +410,12 @@ impl WizardState {
         if let Some(idx) = self.selected_disk_idx {
             if let Some(d) = self.probe.disks.get(idx) {
                 self.plan.disk_device = d.path.clone();
+            } else {
+                self.selected_disk_idx = None;
+                self.plan.disk_device.clear();
             }
+        } else {
+            self.plan.disk_device.clear();
         }
     }
 
@@ -539,34 +546,42 @@ impl WizardState {
         self.focus_field(Some(next));
     }
 
+    fn validate_disk_selection(&self) -> Result<(), String> {
+        let Some(idx) = self.selected_disk_idx else {
+            return Err(if self.german {
+                "Bitte ein Ziel-Laufwerk auswählen.".into()
+            } else {
+                "Please select a target disk.".into()
+            });
+        };
+        let Some(d) = self.probe.disks.get(idx) else {
+            return Err(if self.german {
+                "Das gewählte Laufwerk ist nicht mehr verfügbar — bitte neu scannen.".into()
+            } else {
+                "The selected disk is no longer available — please rescan.".into()
+            });
+        };
+        if d.is_boot_medium {
+            return Err(if self.german {
+                "Das Boot-Medium kann nicht überschrieben werden.".into()
+            } else {
+                "Cannot install onto the active boot medium.".into()
+            });
+        }
+        validate_device_path(&d.path)?;
+        if self.plan.encrypt_luks {
+            validate_password_pair(
+                self.luks_pass_input.text(),
+                self.luks_confirm_input.text(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn validate_current_step(&mut self) -> Result<(), String> {
         self.sync_inputs_to_plan();
         match self.step {
-            WizardStep::Disk => {
-                let Some(idx) = self.selected_disk_idx else {
-                    return Err(if self.german {
-                        "Bitte ein Ziel-Laufwerk auswählen.".into()
-                    } else {
-                        "Please select a target disk.".into()
-                    });
-                };
-                if let Some(d) = self.probe.disks.get(idx) {
-                    if d.is_boot_medium {
-                        return Err(if self.german {
-                            "Das Boot-Medium kann nicht überschrieben werden.".into()
-                        } else {
-                            "Cannot install onto the active boot medium.".into()
-                        });
-                    }
-                }
-                if self.plan.encrypt_luks {
-                    validate_password_pair(
-                        self.luks_pass_input.text(),
-                        self.luks_confirm_input.text(),
-                    )?;
-                }
-                Ok(())
-            }
+            WizardStep::Disk => self.validate_disk_selection(),
             WizardStep::User => {
                 validate_hostname(&self.plan.host_name)?;
                 validate_username(&self.plan.username)?;
@@ -578,6 +593,27 @@ impl WizardState {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Full pre-flight validation run before launching a destructive installation
+    /// (users can jump directly to Summary via the sidebar step list).
+    pub fn validate_all_before_install(&mut self) -> Result<(), String> {
+        self.sync_inputs_to_plan();
+        if !self.probe.is_uefi {
+            return Err(if self.german {
+                "UEFI-Bootmodus erforderlich (Legacy-BIOS wird nicht unterstützt).".into()
+            } else {
+                "UEFI boot mode is required (Legacy BIOS is not supported).".into()
+            });
+        }
+        self.validate_disk_selection()?;
+        validate_hostname(&self.plan.host_name)?;
+        validate_username(&self.plan.username)?;
+        validate_password_pair(
+            self.user_pass_input.text(),
+            self.user_pass_confirm_input.text(),
+        )?;
+        Ok(())
     }
 
     pub fn preview_text(&self) -> String {
@@ -1402,10 +1438,11 @@ pub fn render_installer(
                         },
                     );
                     let meta = format!(
-                        "{} · {} · {} Partition(en)",
+                        "{} · {} · {} {}",
                         format_bytes(disk.size_bytes),
                         disk.transport_badge(),
-                        disk.partitions.len()
+                        disk.partitions.len(),
+                        if de { "Partition(en)" } else { "partition(s)" }
                     );
                     text_engine.draw_text(
                         canvas,
@@ -1524,14 +1561,14 @@ pub fn render_installer(
                 let r2 = UiRect::new(cx + half + 12.0 * scale, y, half, 36.0 * scale);
                 let d1 = state.luks_pass_input.render(canvas, text_engine, r1.x, r1.y, r1.w, r1.h, scale, theme, if de { "LUKS2-Passphrase" } else { "LUKS2 passphrase" }, 13.0 * scale, None);
                 let d2 = state.luks_confirm_input.render(canvas, text_engine, r2.x, r2.y, r2.w, r2.h, scale, theme, if de { "Passphrase bestätigen" } else { "Confirm passphrase" }, 13.0 * scale, None);
+                hits.push((r1, HitAction::FocusField(ActiveField::LuksPass)));
+                hits.push((r2, HitAction::FocusField(ActiveField::LuksConfirm)));
                 if let Some(eye) = d1.action_rect {
                     hits.push((eye, HitAction::TogglePasswordEye(ActiveField::LuksPass)));
                 }
                 if let Some(eye) = d2.action_rect {
                     hits.push((eye, HitAction::TogglePasswordEye(ActiveField::LuksConfirm)));
                 }
-                hits.push((r1, HitAction::FocusField(ActiveField::LuksPass)));
-                hits.push((r2, HitAction::FocusField(ActiveField::LuksConfirm)));
             }
         }
 
@@ -1585,14 +1622,14 @@ pub fn render_installer(
             let pr2 = UiRect::new(cx + half + 14.0 * scale, y, half, 36.0 * scale);
             let dp1 = state.user_pass_input.render(canvas, text_engine, pr1.x, pr1.y, pr1.w, pr1.h, scale, theme, if de { "Mind. 4 Zeichen" } else { "Min. 4 chars" }, 13.5 * scale, None);
             let dp2 = state.user_pass_confirm_input.render(canvas, text_engine, pr2.x, pr2.y, pr2.w, pr2.h, scale, theme, if de { "Wiederholen" } else { "Repeat password" }, 13.5 * scale, None);
+            hits.push((pr1, HitAction::FocusField(ActiveField::UserPass)));
+            hits.push((pr2, HitAction::FocusField(ActiveField::UserPassConfirm)));
             if let Some(eye) = dp1.action_rect {
                 hits.push((eye, HitAction::TogglePasswordEye(ActiveField::UserPass)));
             }
             if let Some(eye) = dp2.action_rect {
                 hits.push((eye, HitAction::TogglePasswordEye(ActiveField::UserPassConfirm)));
             }
-            hits.push((pr1, HitAction::FocusField(ActiveField::UserPass)));
-            hits.push((pr2, HitAction::FocusField(ActiveField::UserPassConfirm)));
             y += 54.0 * scale;
 
             let al_r = UiRect::new(cx, y, cw, 38.0 * scale);
@@ -1733,7 +1770,11 @@ pub fn render_installer(
                 (
                     "Base Desktop",
                     "VEXEL DE, Firefox, mpv",
-                    "PipeWire, Flatpak (Offline)",
+                    if de {
+                        "PipeWire, btop, Basis-Tools (Offline)"
+                    } else {
+                        "PipeWire, btop, utilities (Offline)"
+                    },
                     true,
                     c_ok,
                     None,
@@ -1901,6 +1942,7 @@ pub fn render_installer(
             let offline_warn_active = state.plan.offline_mode
                 && (state.plan.profile_dev
                     || state.plan.profile_gaming
+                    || state.plan.gpu == GpuVendor::Nvidia
                     || extra_selected_count > 0);
             let bottom_reserve = if offline_warn_active { 24.0 * scale } else { 4.0 * scale };
             let list_h = (content_bottom - y - bottom_reserve).max(160.0 * scale);
@@ -2074,9 +2116,9 @@ pub fn render_installer(
                 text_engine.draw_text(
                     canvas,
                     if de {
-                        "Hinweis: Extra-Profile & Einzelpakete benötigen Internet; Base Desktop geht 100 % offline."
+                        "Hinweis: Extra-Profile, Einzelpakete & NVIDIA-Treiber benötigen Internet; Base Desktop geht 100 % offline."
                     } else {
-                        "Note: Extra profiles & individual packages require internet; Base Desktop installs 100% offline."
+                        "Note: Extra profiles, individual packages & NVIDIA drivers require internet; Base Desktop installs 100% offline."
                     },
                     cx as i32,
                     (y + list_h + 4.0 * scale) as i32,
@@ -2189,12 +2231,14 @@ pub fn render_installer(
 
                 if state.show_live_log {
                     let log_h = (content_bottom - y).max(120.0 * scale);
-                    canvas.fill_rounded_rect(cx, y, cw, log_h, 8.0 * scale, Color::rgba(10, 12, 17, 240));
+                    canvas.fill_rounded_rect(cx, y, cw, log_h, 8.0 * scale, c_surface_alt);
                     canvas.stroke_rounded_rect(cx, y, cw, log_h, 8.0 * scale, 1.0 * scale, c_border);
 
                     let line_h = 16.5 * scale;
                     let visible = ((log_h - 16.0 * scale) / line_h).max(1.0) as usize;
                     let total = state.install_logs.len();
+                    let max_log_scroll = total.saturating_sub(visible);
+                    state.log_scroll = state.log_scroll.min(max_log_scroll);
                     let start = total.saturating_sub(visible + state.log_scroll);
                     let end = (start + visible).min(total);
                     for (row, line) in state.install_logs[start..end].iter().enumerate() {
@@ -2262,7 +2306,7 @@ pub fn render_installer(
                     let preview = state.preview_text();
                     let lines: Vec<&str> = preview.lines().collect();
                     let box_h = (content_bottom - y).max(160.0 * scale);
-                    canvas.fill_rounded_rect(cx, y, cw, box_h, 8.0 * scale, Color::rgba(10, 12, 17, 245));
+                    canvas.fill_rounded_rect(cx, y, cw, box_h, 8.0 * scale, c_surface_alt);
                     canvas.stroke_rounded_rect(cx, y, cw, box_h, 8.0 * scale, 1.0 * scale, c_border);
 
                     let line_h = 16.0 * scale;
@@ -3260,7 +3304,42 @@ mod tests {
             if step == WizardStep::HardwareProfiles {
                 assert!(f.hits.iter().any(|(_, a)| *a == HitAction::ToggleExtraApp(0)));
             }
+            if step == WizardStep::Disk {
+                let focus_pos = f
+                    .hits
+                    .iter()
+                    .position(|(_, a)| *a == HitAction::FocusField(ActiveField::LuksPass))
+                    .expect("LUKS focus hit");
+                let eye_pos = f
+                    .hits
+                    .iter()
+                    .position(|(_, a)| *a == HitAction::TogglePasswordEye(ActiveField::LuksPass))
+                    .expect("LUKS eye hit");
+                assert!(eye_pos > focus_pos, "eye button must be pushed after input rect for rev() hit-testing");
+            }
+            if step == WizardStep::User {
+                let focus_pos = f
+                    .hits
+                    .iter()
+                    .position(|(_, a)| *a == HitAction::FocusField(ActiveField::UserPass))
+                    .expect("UserPass focus hit");
+                let eye_pos = f
+                    .hits
+                    .iter()
+                    .position(|(_, a)| *a == HitAction::TogglePasswordEye(ActiveField::UserPass))
+                    .expect("UserPass eye hit");
+                assert!(eye_pos > focus_pos, "eye button must be pushed after input rect for rev() hit-testing");
+            }
         }
+
+        // Pre-flight validation must pass when all fields are valid and reject empty passwords / stale disks
+        assert!(state.validate_all_before_install().is_ok());
+        state.selected_disk_idx = Some(99);
+        assert!(state.validate_all_before_install().is_err());
+        state.selected_disk_idx = Some(0);
+        state.user_pass_input.set_text("");
+        assert!(state.validate_all_before_install().is_err());
+        state.user_pass_input.set_text("user-pass-123");
 
         // Config preview & installing progress screen
         state.step = WizardStep::Summary;
