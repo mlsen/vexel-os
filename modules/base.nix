@@ -98,10 +98,14 @@ in
     zramSwap.enable = lib.mkDefault true;
     services.fstrim.enable = lib.mkDefault true;
 
-    # Flake-native Nix configuration + nh helper
+    # Flake-native Nix configuration + VEXEL OS Cachix binary cache + nh helper
     nix.settings = {
       experimental-features = [ "nix-command" "flakes" ];
       auto-optimise-store = lib.mkDefault true;
+      extra-substituters = [ "https://vexel-os.cachix.org" ];
+      extra-trusted-public-keys = [
+        "vexel-os.cachix.org-1:Et6TY9vEobjXzOBvtvHmf5Xa8fxtjCssyjZy+Khfmts="
+      ];
     };
 
     programs.nh = {

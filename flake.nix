@@ -1,6 +1,13 @@
 {
   description = "VEXEL OS — Opinionated NixOS Desktop Distribution powered by VEXEL DE";
 
+  nixConfig = {
+    extra-substituters = [ "https://vexel-os.cachix.org" ];
+    extra-trusted-public-keys = [
+      "vexel-os.cachix.org-1:Et6TY9vEobjXzOBvtvHmf5Xa8fxtjCssyjZy+Khfmts="
+    ];
+  };
+
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     # For local uncommitted vexel-de edits, pass `--override-input vexel-de path:../vexel-de`.
@@ -148,6 +155,7 @@
           base = {
             default = tools;
             vexel-os-tools = tools;
+            vexel-de = vexel-de.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
           };
         in
         base // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {

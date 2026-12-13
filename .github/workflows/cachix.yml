@@ -1,0 +1,30 @@
+name: Build & Push to Cachix
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: cachix-vexel-os-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build vexel-de & vexel-os-tools (x86_64-linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Configure Cachix
+        uses: cachix/cachix-action@v15
+        with:
+          name: vexel-os
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+
+      - name: Build vexel-de and vexel-os-tools
+        run: nix build .#vexel-de .#vexel-os-tools --no-link -L

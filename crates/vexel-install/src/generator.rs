@@ -500,15 +500,11 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
   description = "VEXEL OS system configuration for {host}";
 
   inputs = {{
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-{sv}";
-    vexel-os = {{
-      url = "github:mlsen/vexel-os";
-      inputs.nixpkgs.follows = "nixpkgs";
-    }};
-    disko = {{
-      url = "github:nix-community/disko";
-      inputs.nixpkgs.follows = "nixpkgs";
-    }};
+    vexel-os.url = "github:mlsen/vexel-os";
+    # Follow vexel-os's tested nixpkgs & disko revisions so prebuilt binaries from
+    # https://vexel-os.cachix.org always match without local Rust recompilation.
+    nixpkgs.follows = "vexel-os/nixpkgs";
+    disko.follows = "vexel-os/disko";
   }};
 
   outputs = {{ self, nixpkgs, vexel-os, disko, ... }}: {{
@@ -524,7 +520,6 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
 }}
 "#,
         host = host,
-        sv = escape_nix_str(&plan.state_version),
         host_esc = escape_nix_str(host),
     );
 

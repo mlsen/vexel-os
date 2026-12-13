@@ -121,9 +121,8 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
     // so both offline and online installs reuse the bundled store closure without needing GitHub
     // access for vexel-os / private vexel-de during installation.
     let input_overrides = [
-        ("nixpkgs", "nixpkgs"),
         ("vexel-os", "vexel-os"),
-        ("disko", "disko"),
+        ("vexel-os/nixpkgs", "nixpkgs"),
         ("vexel-os/vexel-de", "vexel-de"),
         ("vexel-os/disko", "disko"),
         ("vexel-os/nixos-hardware", "nixos-hardware"),
@@ -463,9 +462,9 @@ mod tests {
         assert!(args.contains(&"--no-write-lock-file".to_string()));
         assert!(args.contains(&"offline".to_string()));
         assert!(args.contains(&"/mnt/etc/nixos#thinkpad".to_string()));
-        assert!(args.contains(&"nixpkgs".to_string()));
         assert!(args.contains(&"vexel-os".to_string()));
-        assert!(args.contains(&"disko".to_string()));
+        assert!(args.contains(&"vexel-os/nixpkgs".to_string()));
+        assert!(args.contains(&"vexel-os/disko".to_string()));
         assert!(args.contains(&"vexel-os/vexel-de".to_string()));
         assert!(!args.contains(&"vexel-os/nixos-hardware".to_string()));
 
