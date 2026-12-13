@@ -132,10 +132,11 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
     for (input_ref, dir_name) in input_overrides {
         let p = offline_inputs_dir.join(dir_name);
         if p.exists() {
+            let resolved = fs::canonicalize(&p).unwrap_or(p);
             used_local_overrides = true;
             args.push("--override-input".to_string());
             args.push(input_ref.to_string());
-            args.push(format!("path:{}", p.display()));
+            args.push(format!("path:{}", resolved.display()));
         }
     }
     if used_local_overrides {
@@ -379,11 +380,10 @@ fn run_installation_blocking(
         disko_args.push("offline = true\nsubstituters = ".to_string());
     }
     disko_args.push(staging_disko.display().to_string());
-    if offline_inputs_dir.join("nixpkgs").exists() {
-        std::env::set_var(
-            "NIX_PATH",
-            format!("nixpkgs={}", offline_inputs_dir.join("nixpkgs").display()),
-        );
+    let offline_nixpkgs = offline_inputs_dir.join("nixpkgs");
+    if offline_nixpkgs.exists() {
+        let resolved = fs::canonicalize(&offline_nixpkgs).unwrap_or(offline_nixpkgs);
+        std::env::set_var("NIX_PATH", format!("nixpkgs={}", resolved.display()));
     }
     stream_command(tx, "disko", &disko_args, true)?;
 
@@ -470,6 +470,43 @@ mod tests {
         assert!(!args.contains(&"vexel-os/nixos-hardware".to_string()));
 
         let _ = fs::remove_dir_all(&fake_inputs);
+    }
+
+    #[test]
+    fn offline_install_args_canonicalize_symlink_inputs() {
+        let base = std::env::temp_dir().join(format!(
+            "vexel-offline-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_store = base.join("store");
+        let etc_links = base.join("etc-links");
+        fs::create_dir_all(real_store.join("disko-src")).unwrap();
+        fs::create_dir_all(&etc_links).unwrap();
+        std::os::unix::fs::symlink(real_store.join("disko-src"), etc_links.join("disko")).unwrap();
+
+        let plan = InstallPlan {
+            host_name: "vexel".into(),
+            offline_mode: false,
+            ..Default::default()
+        };
+
+        let args = build_nixos_install_args(&plan, &etc_links);
+        let expected = format!(
+            "path:{}",
+            fs::canonicalize(real_store.join("disko-src"))
+                .unwrap()
+                .display()
+        );
+        assert!(args.contains(&expected), "args were: {args:?}");
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.contains(&etc_links.join("disko").display().to_string())),
+            "symlink path must not be passed to --override-input: {args:?}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
