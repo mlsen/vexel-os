@@ -14,6 +14,8 @@ pkgs.writeShellScript "vexel-install-vm" ''
   KEEP_DISK=0
   USE_GL=1
   OFFLINE=0
+  HEADLESS=0
+  SSH_PORT="2222"
   EXTRA_QEMU_ARGS=()
 
   while [ "$#" -gt 0 ]; do
@@ -27,6 +29,14 @@ pkgs.writeShellScript "vexel-install-vm" ''
         ;;
       --no-gl)
         USE_GL=0
+        ;;
+      --headless)
+        HEADLESS=1
+        USE_GL=0
+        ;;
+      --ssh-port)
+        SSH_PORT="$2"
+        shift
         ;;
       --offline)
         OFFLINE=1
@@ -115,20 +125,32 @@ HELP
     -drive "file=$DISK_IMG,if=none,id=nvme0,format=qcow2,discard=unmap"
     -device "nvme,serial=VEXELNVME0,drive=nvme0"
     -device virtio-tablet-pci
-    -device virtio-keyboard-pci
-    -audiodev pa,id=snd0
-    -device ich9-intel-hda
-    -device hda-output,audiodev=snd0
+    -serial "file:$STATE_DIR/serial.log"
   )
 
-  if [ "$USE_GL" -eq 1 ]; then
+  if [ "$HEADLESS" -eq 1 ]; then
     QEMU_ARGS+=(
+      -audiodev none,id=snd0
+      -device ich9-intel-hda
+      -device hda-output,audiodev=snd0
+      -vga none
+      -device "virtio-vga,xres=1920,yres=1080"
+      -display none
+    )
+  elif [ "$USE_GL" -eq 1 ]; then
+    QEMU_ARGS+=(
+      -audiodev pa,id=snd0
+      -device ich9-intel-hda
+      -device hda-output,audiodev=snd0
       -vga none
       -device "virtio-vga-gl,xres=1920,yres=1080"
       -display "sdl,gl=on,show-cursor=off"
     )
   else
     QEMU_ARGS+=(
+      -audiodev pa,id=snd0
+      -device ich9-intel-hda
+      -device hda-output,audiodev=snd0
       -vga none
       -device "virtio-vga,xres=1920,yres=1080"
       -display "sdl,show-cursor=off"
@@ -138,7 +160,7 @@ HELP
   if [ "$OFFLINE" -eq 1 ]; then
     QEMU_ARGS+=(-nic none)
   else
-    QEMU_ARGS+=(-nic user,model=virtio-net-pci)
+    QEMU_ARGS+=(-nic "user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22")
   fi
 
   if [ "$BOOT_DISK" -eq 0 ]; then

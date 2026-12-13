@@ -24,6 +24,8 @@ in
   config = lib.mkIf cfg.enable {
     # Enable VEXEL DE core module (Wayland compositor, shell, apps, Fish, PipeWire/portals integration)
     programs.vexel.enable = lib.mkDefault true;
+    # Ensure /etc/fonts/fonts.conf is always generated (minimal ISO profiles disable fontconfig by default)
+    fonts.fontconfig.enable = true;
 
     # Networking & hostname
     networking.hostName = lib.mkIf (cfg.hostName != null) (lib.mkDefault cfg.hostName);

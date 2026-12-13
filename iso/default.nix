@@ -110,6 +110,8 @@ in
 
   # Required by installation-cd-minimal.nix on newer kernels
   boot.zfs.forceImportRoot = false;
+  # installation-cd-minimal.nix disables fontconfig; cosmic-text requires /etc/fonts/fonts.conf
+  fonts.fontconfig.enable = lib.mkForce true;
 
   # NetworkManager replaces minimal-ISO wpa_supplicant to avoid service conflicts
   networking.wireless.enable = lib.mkForce false;
@@ -136,6 +138,9 @@ in
     initialHashedPassword = lib.mkForce null;
     password = "vexel";
     extraGroups = [ "wheel" "video" "input" "audio" "networkmanager" ];
+    openssh.authorizedKeys.keys = [
+      "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID/mqA86HcC6TkuUJUd+53IJFt9IYka6WgtI7LIuUsrU ml@mlsn.me"
+    ];
   };
   security.sudo.wheelNeedsPassword = false;
 
@@ -147,6 +152,16 @@ in
       }
     });
   '';
+
+  # SSH server (key-only) for install-vm debugging and remote log inspection (ssh -p 2222 nixos@127.0.0.1)
+  services.openssh = {
+    enable = true;
+    settings = {
+      PasswordAuthentication = false;
+      KbdInteractiveAuthentication = false;
+      PermitRootLogin = "no";
+    };
+  };
 
   # Autologin on TTY1 -> launch VEXEL DE Live Session
   services.getty.autologinUser = lib.mkForce "nixos";
