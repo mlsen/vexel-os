@@ -16,6 +16,8 @@ pkgs.writeShellScript "vexel-install-vm" ''
   OFFLINE=0
   HEADLESS=0
   SSH_PORT="2222"
+  VM_RES=""
+  HOST_DPI=""
   EXTRA_QEMU_ARGS=()
 
   while [ "$#" -gt 0 ]; do
@@ -36,6 +38,14 @@ pkgs.writeShellScript "vexel-install-vm" ''
         ;;
       --ssh-port)
         SSH_PORT="$2"
+        shift
+        ;;
+      --resolution)
+        VM_RES="$2"
+        shift
+        ;;
+      --dpi)
+        HOST_DPI="$2"
         shift
         ;;
       --offline)
@@ -69,6 +79,8 @@ Options:
   --keep-disk          Keep the existing virtual NVMe & EFI vars instead of creating fresh ones
   --offline            Disable virtual NIC to verify 100% offline installation
   --no-gl              Use standard virtio-vga without VirGL host 3D acceleration
+  --resolution <WxH>   Initial virtual display resolution (auto-detected from host monitor)
+  --dpi <DPI>          Host DPI hint passed to guest via SMBIOS (auto-detected from host)
   --memory <MB>        RAM size in MiB (default: 4096)
   --cores <N>          vCPU cores (default: 4)
   --disk-size <SIZE>   Virtual NVMe disk size (default: 32G)
@@ -103,6 +115,100 @@ HELP
     chmod 644 "$VARS_IMG"
   fi
 
+  # Auto-detect host display resolution & DPI so the VM starts at crisp HiDPI proportions
+  HOST_W=0
+  PHYS_DPI=0
+  XFT_DPI=0
+
+  if [ "$HEADLESS" -eq 0 ]; then
+    # 1. X11 desktop scaling (e.g. Linux Mint / Cinnamon Xft.dpi=192 / 168 / 144)
+    if [ -n "''${DISPLAY:-}" ] && command -v xrdb >/dev/null 2>&1; then
+      XFT_RAW="$(xrdb -query 2>/dev/null | awk -F: '/^Xft\.dpi:/ { gsub(/[ \t]/, "", $2); print int($2 + 0.5); exit }' || true)"
+      case "$XFT_RAW" in
+        ""|*[!0-9]*) ;;
+        *)
+          if [ "$XFT_RAW" -ge 72 ] && [ "$XFT_RAW" -le 384 ]; then
+            XFT_DPI="$XFT_RAW"
+          fi
+          ;;
+      esac
+    fi
+
+    # 2. Primary connected X11 monitor resolution & physical dimensions
+    if [ -n "''${DISPLAY:-}" ] && command -v xrandr >/dev/null 2>&1; then
+      XR_LINE="$(xrandr --query 2>/dev/null | awk '/ connected primary / { print; exit }' || true)"
+      if [ -z "$XR_LINE" ]; then
+        XR_LINE="$(xrandr --query 2>/dev/null | awk '/ connected [0-9]+x[0-9]+/ { print; exit }' || true)"
+      fi
+      if [ -n "$XR_LINE" ]; then
+        XR_W="$(echo "$XR_LINE" | sed -nE 's/.* ([0-9]+)x[0-9]+\+[0-9]+\+[0-9]+.*/\1/p' || true)"
+        XR_MM="$(echo "$XR_LINE" | sed -nE 's/.* ([0-9]+)mm x [0-9]+mm.*/\1/p' || true)"
+        if [ -n "$XR_W" ] && [ "$XR_W" -gt 0 ]; then
+          HOST_W="$XR_W"
+        fi
+        if [ -n "$XR_W" ] && [ -n "$XR_MM" ] && [ "$XR_MM" -ge 180 ]; then
+          PHYS_DPI="$(( (XR_W * 254 + XR_MM * 5) / (XR_MM * 10) ))"
+        fi
+      fi
+    fi
+
+    # 3. Wayland / DRM sysfs fallback (works without X11/xrandr)
+    if [ "$HOST_W" -eq 0 ] || [ "$PHYS_DPI" -eq 0 ]; then
+      for status_file in /sys/class/drm/card*-*/status; do
+        [ -r "$status_file" ] || continue
+        [ "$(cat "$status_file" 2>/dev/null || true)" = "connected" ] || continue
+        conn_dir="$(dirname "$status_file")"
+        mode_line="$(head -n 1 "$conn_dir/modes" 2>/dev/null || true)"
+        drm_w="''${mode_line%%x*}"
+        case "$drm_w" in
+          ""|*[!0-9]*) continue ;;
+        esac
+        if [ "$HOST_W" -eq 0 ]; then
+          HOST_W="$drm_w"
+        fi
+        if [ "$PHYS_DPI" -eq 0 ] && [ -r "$conn_dir/edid" ]; then
+          edid_w_cm="$(od -An -tu1 -j21 -N1 "$conn_dir/edid" 2>/dev/null | tr -d '[:space:]' || true)"
+          case "$edid_w_cm" in
+            ""|*[!0-9]*) ;;
+            *)
+              if [ "$edid_w_cm" -ge 18 ]; then
+                PHYS_DPI="$(( (drm_w * 254 + edid_w_cm * 50) / (edid_w_cm * 100) ))"
+              fi
+              ;;
+          esac
+        fi
+        break
+      done
+    fi
+
+    if [ -z "$HOST_DPI" ]; then
+      if [ "$XFT_DPI" -ge 120 ]; then
+        HOST_DPI="$XFT_DPI"
+      elif [ "$PHYS_DPI" -ge 72 ] && [ "$PHYS_DPI" -le 384 ]; then
+        HOST_DPI="$PHYS_DPI"
+      elif [ "$XFT_DPI" -ge 72 ]; then
+        HOST_DPI="$XFT_DPI"
+      fi
+    fi
+
+    if [ -z "$VM_RES" ]; then
+      if [ "$HOST_W" -ge 3200 ]; then
+        VM_RES="2560x1440"
+      elif [ "$HOST_W" -ge 2400 ]; then
+        VM_RES="1920x1080"
+      elif [ "$HOST_W" -gt 0 ]; then
+        VM_RES="1600x900"
+      else
+        VM_RES="1920x1080"
+      fi
+    fi
+  else
+    VM_RES="''${VM_RES:-1920x1080}"
+  fi
+
+  VM_XRES="''${VM_RES%%x*}"
+  VM_YRES="''${VM_RES#*x}"
+
   # Prevent HiDPI host GTK from double-scaling the QEMU framebuffer
   export GDK_SCALE=1
   export GDK_DPI_SCALE=1
@@ -129,13 +235,18 @@ HELP
     -serial "file:$STATE_DIR/serial.log"
   )
 
+  if [ -n "$HOST_DPI" ]; then
+    QEMU_ARGS+=(-smbios "type=1,sku=vexel-dpi:$HOST_DPI")
+    echo "Host display: ''${HOST_W}px (DPI ''${HOST_DPI}) -> VM ''${VM_XRES}x''${VM_YRES}"
+  fi
+
   if [ "$HEADLESS" -eq 1 ]; then
     QEMU_ARGS+=(
       -audiodev none,id=snd0
       -device ich9-intel-hda
       -device hda-output,audiodev=snd0
       -vga none
-      -device "virtio-vga,xres=1920,yres=1080"
+      -device "virtio-vga,xres=$VM_XRES,yres=$VM_YRES"
       -display none
     )
   elif [ "$USE_GL" -eq 1 ]; then
@@ -144,7 +255,7 @@ HELP
       -device ich9-intel-hda
       -device hda-output,audiodev=snd0
       -vga none
-      -device "virtio-vga-gl,xres=1920,yres=1080"
+      -device "virtio-vga-gl,xres=$VM_XRES,yres=$VM_YRES"
       -display "sdl,gl=on,show-cursor=off"
     )
   else
@@ -153,7 +264,7 @@ HELP
       -device ich9-intel-hda
       -device hda-output,audiodev=snd0
       -vga none
-      -device "virtio-vga,xres=1920,yres=1080"
+      -device "virtio-vga,xres=$VM_XRES,yres=$VM_YRES"
       -display "sdl,show-cursor=off"
     )
   fi
