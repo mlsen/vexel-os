@@ -18,7 +18,7 @@ in
       plymouth = {
         enable = lib.mkDefault true;
         themePackages = [ vexelPlymouthTheme ];
-        theme = lib.mkDefault "vexel-slate";
+        theme = lib.mkDefault "vexel-frappe";
       };
       consoleLogLevel = lib.mkDefault 3;
       kernelParams = [

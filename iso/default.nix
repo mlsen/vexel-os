@@ -9,7 +9,7 @@ let
   liveVexelKdl = pkgs.writeText "vexel-os-live.kdl" ''
     // VEXEL OS Live-Installer Session Configuration
     // Super+K switches live between US AltGr-Intl and DE keyboard layouts.
-    theme "slate-carbon"
+    theme "catppuccin-frappe"
 
     input {
         keyboard {
@@ -93,7 +93,7 @@ in
     hostName = "vexel-live";
     timeZone = "Europe/Berlin";
     locale = "de_DE.UTF-8";
-    theme = "slate-carbon";
+    theme = "catppuccin-frappe";
     bootloader.enable = false;
     plymouth.enable = false;
     greeter.enable = false;

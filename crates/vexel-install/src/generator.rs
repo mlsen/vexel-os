@@ -61,7 +61,7 @@ impl Default for InstallPlan {
             kb_layout: "us,de".into(),
             kb_variant: "altgr-intl,".into(),
             kb_options: "caps:escape,terminate:ctrl_alt_bksp".into(),
-            theme: "slate-carbon".into(),
+            theme: "catppuccin-frappe".into(),
 
             disk_device: "/dev/nvme0n1".into(),
             filesystem: FilesystemChoice::Btrfs,

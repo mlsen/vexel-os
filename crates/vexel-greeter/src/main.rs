@@ -53,11 +53,11 @@ const BTN_LEFT: u32 = 0x110;
 
 const FALLBACK_THEME_TOML: &str = r##"
 [meta]
-id = "slate-carbon"
-name = "Slate Carbon"
+id = "catppuccin-frappe"
+name = "Catppuccin Frappé"
 appearance = "dark"
-icon_theme = "Colloid-Dark"
-cursor_theme = "Bibata-Modern-Classic"
+icon_theme = "Colloid-Purple-Catppuccin-Dark"
+cursor_theme = "catppuccin-mocha-mauve-cursors"
 
 [typography]
 ui_font = "Inter"
@@ -70,32 +70,32 @@ density = "comfortable"
 [geometry]
 taskbar_height = 44
 titlebar_height = 31
-window_radius = 5
-popover_radius = 6
+window_radius = 8
+popover_radius = 8
 border_width = 1
 
 [effects]
 blur_radius = 0
-shadow_strength = 0.45
+shadow_strength = 0.42
 animation_ms = 140
 
 [colors]
-bg = "#14171f"
-surface = "#1a1e28"
-titlebar = "#181b24"
-titlebar_inactive = "#13161d"
-taskbar = "#111319"
-border = "#282d3b"
-border_active = "#4c8bf5"
-accent = "#4c8bf5"
-accent_text = "#ffffff"
-text_primary = "#e8ecf4"
-text_secondary = "#a4aec2"
-text_muted = "#8b95ab"
-ok = "#3fcf8e"
-warn = "#e5a043"
-err = "#e55b69"
-info = "#5ca8f6"
+bg = "#303446"
+surface = "#383c4e"
+titlebar = "#292c3c"
+titlebar_inactive = "#232634"
+taskbar = "#232634"
+border = "#51576d"
+border_active = "#ca9ee6"
+accent = "#ca9ee6"
+accent_text = "#232634"
+text_primary = "#c6d0f5"
+text_secondary = "#b5bde3"
+text_muted = "#aeb6d6"
+ok = "#a6d189"
+warn = "#e5c890"
+err = "#f28f91"
+info = "#85c1dc"
 "##;
 
 #[derive(Debug, Parser)]
@@ -105,7 +105,7 @@ info = "#5ca8f6"
     about = "Native Wayland greetd login greeter for VEXEL OS"
 )]
 struct Cli {
-    /// Override theme name (e.g. slate-carbon, frosted-fluent, crisp-daylight, catppuccin-mocha)
+    /// Override theme name (catppuccin-frappe, catppuccin-macchiato, catppuccin-mocha, catppuccin-latte)
     #[arg(long)]
     theme: Option<String>,
 
@@ -1766,6 +1766,6 @@ mod tests {
     #[test]
     fn embedded_fallback_theme_parses_cleanly() {
         let theme = Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme");
-        assert_eq!(theme.meta.id, "slate-carbon");
+        assert_eq!(theme.meta.id, "catppuccin-frappe");
     }
 }

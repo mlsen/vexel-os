@@ -13,7 +13,7 @@ nixpkgs.lib.nixosSystem {
         hostName = "vexel";
         timeZone = "Europe/Berlin";
         locale = "de_DE.UTF-8";
-        theme = "slate-carbon";
+        theme = "catppuccin-frappe";
         hardware = {
           gpu = "auto";
           laptop = true;

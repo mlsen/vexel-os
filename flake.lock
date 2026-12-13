@@ -71,11 +71,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797108250,
-        "narHash": "sha256-JPzTWPqfAO2nfYAxUJkGsYgzSe55E6LspazXAzCUiRc=",
+        "lastModified": 1797145085,
+        "narHash": "sha256-UH03Bnqhme6d2+Px1Krkl6gCV4fxsqI4IpeKWuTCa0s=",
         "ref": "refs/heads/main",
-        "rev": "d3af7d5667767392eb48f83a90a11a7ad26553f7",
-        "revCount": 92,
+        "rev": "0b7e6cddac9321518b3c9c80d469d8ae3103e1d1",
+        "revCount": 93,
         "type": "git",
         "url": "ssh://git@github.com/mlsen/vexel-de.git"
       },

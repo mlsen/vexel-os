@@ -130,10 +130,10 @@ pub const KB_PRESETS: &[(&str, &str, &str)] = &[
 ];
 
 pub const THEME_PRESETS: &[(&str, &str)] = &[
-    ("slate-carbon", "Slate Carbon"),
-    ("frosted-fluent", "Frosted Fluent"),
-    ("crisp-daylight", "Crisp Daylight"),
+    ("catppuccin-frappe", "Catppuccin Frappé"),
+    ("catppuccin-macchiato", "Catppuccin Macchiato"),
     ("catppuccin-mocha", "Catppuccin Mocha"),
+    ("catppuccin-latte", "Catppuccin Latte"),
 ];
 
 pub struct WizardState {
@@ -2034,7 +2034,7 @@ mod tests {
     #[test]
     fn renders_all_wizard_steps_and_validates_transitions() {
         let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
-        let mut state = WizardState::new(sample_probe(), "slate-carbon".into(), true, false);
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), true, false);
         let mut canvas = Canvas::new(980, 680).unwrap();
         let mut text = TextEngine::new();
 

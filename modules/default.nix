@@ -68,10 +68,15 @@
     };
 
     theme = lib.mkOption {
-      type = lib.types.str;
-      default = "slate-carbon";
+      type = lib.types.enum [
+        "catppuccin-frappe"
+        "catppuccin-macchiato"
+        "catppuccin-mocha"
+        "catppuccin-latte"
+      ];
+      default = "catppuccin-frappe";
       example = "catppuccin-mocha";
-      description = "Default VEXEL theme ID used by vexel-greeter and new user sessions.";
+      description = "Default Catppuccin theme ID used by vexel-greeter and new user sessions.";
     };
 
     bootloader = {

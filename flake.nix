@@ -250,7 +250,7 @@
               hostName = "vexel-test";
               timeZone = "Europe/Berlin";
               locale = "de_DE.UTF-8";
-              theme = "slate-carbon";
+              theme = "catppuccin-frappe";
               hardware = {
                 gpu = "intel";
                 laptop = true;
