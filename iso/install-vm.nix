@@ -121,8 +121,55 @@ HELP
   XFT_DPI=0
 
   if [ "$HEADLESS" -eq 0 ]; then
-    # 1. X11 desktop scaling (e.g. Linux Mint / Cinnamon Xft.dpi=192 / 168 / 144)
-    if [ -n "''${DISPLAY:-}" ] && command -v xrdb >/dev/null 2>&1; then
+    # 1. True physical panel mode & EDID dimensions from kernel DRM sysfs
+    #    (immune to X11/Cinnamon fractional-scaling virtual framebuffers & Xft.dpi quirks; works on X11 & Wayland)
+    for status_file in /sys/class/drm/card*-*/status; do
+      [ -r "$status_file" ] || continue
+      [ "$(cat "$status_file" 2>/dev/null || true)" = "connected" ] || continue
+      conn_dir="$(dirname "$status_file")"
+      mode_line="$(head -n 1 "$conn_dir/modes" 2>/dev/null || true)"
+      drm_w="''${mode_line%%x*}"
+      case "$drm_w" in
+        ""|*[!0-9]*) continue ;;
+      esac
+      if [ "$drm_w" -gt "$HOST_W" ]; then
+        HOST_W="$drm_w"
+      fi
+      if [ "$PHYS_DPI" -eq 0 ] && [ -r "$conn_dir/edid" ]; then
+        edid_w_cm="$(od -An -tu1 -j21 -N1 "$conn_dir/edid" 2>/dev/null | tr -d '[:space:]' || true)"
+        case "$edid_w_cm" in
+          ""|*[!0-9]*) ;;
+          *)
+            if [ "$edid_w_cm" -ge 18 ]; then
+              PHYS_DPI="$(( (drm_w * 254 + edid_w_cm * 50) / (edid_w_cm * 100) ))"
+            fi
+            ;;
+        esac
+      fi
+    done
+
+    # 2. X11 xrandr fallback if DRM sysfs was unavailable
+    if [ "$HOST_W" -eq 0 ] || [ "$PHYS_DPI" -eq 0 ]; then
+      if [ -n "''${DISPLAY:-}" ] && command -v xrandr >/dev/null 2>&1; then
+        XR_LINE="$(xrandr --query 2>/dev/null | awk '/ connected primary / { print; exit }' || true)"
+        if [ -z "$XR_LINE" ]; then
+          XR_LINE="$(xrandr --query 2>/dev/null | awk '/ connected [0-9]+x[0-9]+/ { print; exit }' || true)"
+        fi
+        if [ -n "$XR_LINE" ]; then
+          XR_W="$(echo "$XR_LINE" | sed -nE 's/.* ([0-9]+)x[0-9]+\+[0-9]+\+[0-9]+.*/\1/p' || true)"
+          XR_MM="$(echo "$XR_LINE" | sed -nE 's/.* ([0-9]+)mm x [0-9]+mm.*/\1/p' || true)"
+          if [ "$HOST_W" -eq 0 ] && [ -n "$XR_W" ] && [ "$XR_W" -gt 0 ]; then
+            HOST_W="$XR_W"
+          fi
+          if [ "$PHYS_DPI" -eq 0 ] && [ -n "$XR_W" ] && [ -n "$XR_MM" ] && [ "$XR_MM" -ge 180 ]; then
+            PHYS_DPI="$(( (XR_W * 254 + XR_MM * 5) / (XR_MM * 10) ))"
+          fi
+        fi
+      fi
+    fi
+
+    # 3. Xft.dpi fallback only if no physical EDID DPI could be read
+    if [ "$PHYS_DPI" -eq 0 ] && [ -n "''${DISPLAY:-}" ] && command -v xrdb >/dev/null 2>&1; then
       XFT_RAW="$(xrdb -query 2>/dev/null | awk -F: '/^Xft\.dpi:/ { gsub(/[ \t]/, "", $2); print int($2 + 0.5); exit }' || true)"
       case "$XFT_RAW" in
         ""|*[!0-9]*) ;;
@@ -134,59 +181,10 @@ HELP
       esac
     fi
 
-    # 2. Primary connected X11 monitor resolution & physical dimensions
-    if [ -n "''${DISPLAY:-}" ] && command -v xrandr >/dev/null 2>&1; then
-      XR_LINE="$(xrandr --query 2>/dev/null | awk '/ connected primary / { print; exit }' || true)"
-      if [ -z "$XR_LINE" ]; then
-        XR_LINE="$(xrandr --query 2>/dev/null | awk '/ connected [0-9]+x[0-9]+/ { print; exit }' || true)"
-      fi
-      if [ -n "$XR_LINE" ]; then
-        XR_W="$(echo "$XR_LINE" | sed -nE 's/.* ([0-9]+)x[0-9]+\+[0-9]+\+[0-9]+.*/\1/p' || true)"
-        XR_MM="$(echo "$XR_LINE" | sed -nE 's/.* ([0-9]+)mm x [0-9]+mm.*/\1/p' || true)"
-        if [ -n "$XR_W" ] && [ "$XR_W" -gt 0 ]; then
-          HOST_W="$XR_W"
-        fi
-        if [ -n "$XR_W" ] && [ -n "$XR_MM" ] && [ "$XR_MM" -ge 180 ]; then
-          PHYS_DPI="$(( (XR_W * 254 + XR_MM * 5) / (XR_MM * 10) ))"
-        fi
-      fi
-    fi
-
-    # 3. Wayland / DRM sysfs fallback (works without X11/xrandr)
-    if [ "$HOST_W" -eq 0 ] || [ "$PHYS_DPI" -eq 0 ]; then
-      for status_file in /sys/class/drm/card*-*/status; do
-        [ -r "$status_file" ] || continue
-        [ "$(cat "$status_file" 2>/dev/null || true)" = "connected" ] || continue
-        conn_dir="$(dirname "$status_file")"
-        mode_line="$(head -n 1 "$conn_dir/modes" 2>/dev/null || true)"
-        drm_w="''${mode_line%%x*}"
-        case "$drm_w" in
-          ""|*[!0-9]*) continue ;;
-        esac
-        if [ "$HOST_W" -eq 0 ]; then
-          HOST_W="$drm_w"
-        fi
-        if [ "$PHYS_DPI" -eq 0 ] && [ -r "$conn_dir/edid" ]; then
-          edid_w_cm="$(od -An -tu1 -j21 -N1 "$conn_dir/edid" 2>/dev/null | tr -d '[:space:]' || true)"
-          case "$edid_w_cm" in
-            ""|*[!0-9]*) ;;
-            *)
-              if [ "$edid_w_cm" -ge 18 ]; then
-                PHYS_DPI="$(( (drm_w * 254 + edid_w_cm * 50) / (edid_w_cm * 100) ))"
-              fi
-              ;;
-          esac
-        fi
-        break
-      done
-    fi
-
     if [ -z "$HOST_DPI" ]; then
-      if [ "$XFT_DPI" -ge 120 ]; then
-        HOST_DPI="$XFT_DPI"
-      elif [ "$PHYS_DPI" -ge 72 ] && [ "$PHYS_DPI" -le 384 ]; then
+      if [ "$PHYS_DPI" -ge 72 ] && [ "$PHYS_DPI" -le 384 ]; then
         HOST_DPI="$PHYS_DPI"
-      elif [ "$XFT_DPI" -ge 72 ]; then
+      elif [ "$XFT_DPI" -ge 72 ] && [ "$XFT_DPI" -le 384 ]; then
         HOST_DPI="$XFT_DPI"
       fi
     fi
