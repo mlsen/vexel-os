@@ -112,24 +112,45 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
         "--root".to_string(),
         "/mnt".to_string(),
         "--no-root-passwd".to_string(),
+        "--no-channel-copy".to_string(),
         "--flake".to_string(),
         format!("/mnt/etc/nixos#{}", plan.host_name.trim()),
     ];
 
+    // Always override flake inputs from /etc/vexel-os/offline-inputs when present on the Live-ISO
+    // so both offline and online installs reuse the bundled store closure without needing GitHub
+    // access for vexel-os / private vexel-de during installation.
+    let input_overrides = [
+        ("nixpkgs", "nixpkgs"),
+        ("vexel-os", "vexel-os"),
+        ("disko", "disko"),
+        ("vexel-os/vexel-de", "vexel-de"),
+        ("vexel-os/disko", "disko"),
+        ("vexel-os/nixos-hardware", "nixos-hardware"),
+    ];
+    let mut used_local_overrides = false;
+    for (input_ref, dir_name) in input_overrides {
+        let p = offline_inputs_dir.join(dir_name);
+        if p.exists() {
+            used_local_overrides = true;
+            args.push("--override-input".to_string());
+            args.push(input_ref.to_string());
+            args.push(format!("path:{}", p.display()));
+        }
+    }
+    if used_local_overrides {
+        // Keep /mnt/etc/nixos free of ephemeral Live-ISO /etc/vexel-os/offline-inputs lock paths
+        args.push("--no-write-lock-file".to_string());
+    }
+
     if plan.offline_mode {
-        args.push("--offline".to_string());
+        // nixos-install does not accept `--offline` directly; forward via `--option`.
+        args.push("--option".to_string());
+        args.push("offline".to_string());
+        args.push("true".to_string());
         args.push("--option".to_string());
         args.push("substituters".to_string());
         args.push(String::new());
-
-        for input_name in ["nixpkgs", "vexel-os", "disko", "vexel-de", "nixos-hardware"] {
-            let p = offline_inputs_dir.join(input_name);
-            if p.exists() {
-                args.push("--override-input".to_string());
-                args.push(input_name.to_string());
-                args.push(format!("path:{}", p.display()));
-            }
-        }
     }
 
     args
@@ -139,19 +160,64 @@ fn running_as_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+fn find_wrapper_bin(name: &str) -> String {
+    let wrapper = PathBuf::from("/run/wrappers/bin").join(name);
+    if wrapper.is_file() {
+        wrapper.display().to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+fn can_passwordless_sudo(sudo_bin: &str) -> bool {
+    Command::new(sudo_bin)
+        .args(["-n", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn build_privileged_invocation(program: &str, args: &[String]) -> (String, Vec<String>) {
+    let sudo_bin = find_wrapper_bin("sudo");
+    if can_passwordless_sudo(&sudo_bin) {
+        let mut full = Vec::with_capacity(args.len() + 3);
+        full.push("-n".to_string());
+        full.push("--preserve-env=PATH,NIX_PATH,NIX_REMOTE".to_string());
+        full.push(program.to_string());
+        full.extend(args.iter().cloned());
+        return (sudo_bin, full);
+    }
+
+    let pkexec_bin = find_wrapper_bin("pkexec");
+    let env_bin = if Path::new("/run/current-system/sw/bin/env").is_file() {
+        "/run/current-system/sw/bin/env"
+    } else {
+        "/usr/bin/env"
+    };
+    let sys_path = std::env::var("PATH").unwrap_or_else(|_| {
+        "/run/wrappers/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin".into()
+    });
+    let mut full = Vec::with_capacity(args.len() + 3);
+    full.push(env_bin.to_string());
+    full.push(format!("PATH=/run/wrappers/bin:/run/current-system/sw/bin:{sys_path}"));
+    full.push(program.to_string());
+    full.extend(args.iter().cloned());
+    (pkexec_bin, full)
+}
+
 fn stream_command(
     tx: &Sender<RunnerEvent>,
     program: &str,
     args: &[String],
     privileged: bool,
 ) -> Result<(), String> {
-    let (actual_prog, actual_args): (&str, Vec<String>) = if privileged && !running_as_root() {
-        let mut full = Vec::with_capacity(args.len() + 1);
-        full.push(program.to_string());
-        full.extend(args.iter().cloned());
-        ("pkexec", full)
+    let (actual_prog, actual_args): (String, Vec<String>) = if privileged && !running_as_root() {
+        build_privileged_invocation(program, args)
     } else {
-        (program, args.to_vec())
+        (program.to_string(), args.to_vec())
     };
 
     let _ = tx.send(RunnerEvent::Log(format!(
@@ -160,7 +226,7 @@ fn stream_command(
         actual_args.join(" ")
     )));
 
-    let mut child = Command::new(actual_prog)
+    let mut child = Command::new(&actual_prog)
         .args(&actual_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -326,23 +392,16 @@ fn run_installation_blocking(
         true,
     )?;
 
-    // Step 3: Stage /mnt/etc/nixos/{flake.nix,flake.lock,configuration.nix,disko.nix,vexel-managed.nix}
+    // Step 3: Stage /mnt/etc/nixos/{flake.nix,configuration.nix,disko.nix,vexel-managed.nix}
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::WritingNixConfig));
-    let lock_src = offline_inputs_dir.join("flake.lock");
-    generated.write_to_dir(
-        &staging_dir,
-        lock_src.is_file().then_some(lock_src.as_path()),
-    )?;
+    generated.write_to_dir(&staging_dir, None)?;
 
-    let mut install_files = vec![
+    let install_files = [
         "flake.nix",
         "configuration.nix",
         "disko.nix",
         "vexel-managed.nix",
     ];
-    if staging_dir.join("flake.lock").is_file() {
-        install_files.push("flake.lock");
-    }
     for name in install_files {
         stream_command(
             tx,
@@ -384,6 +443,7 @@ mod tests {
         fs::create_dir_all(fake_inputs.join("nixpkgs")).unwrap();
         fs::create_dir_all(fake_inputs.join("vexel-os")).unwrap();
         fs::create_dir_all(fake_inputs.join("disko")).unwrap();
+        fs::create_dir_all(fake_inputs.join("vexel-de")).unwrap();
 
         let plan = InstallPlan {
             host_name: "thinkpad".into(),
@@ -392,12 +452,14 @@ mod tests {
         };
 
         let args = build_nixos_install_args(&plan, &fake_inputs);
-        assert!(args.contains(&"--offline".to_string()));
+        assert!(args.contains(&"--no-write-lock-file".to_string()));
+        assert!(args.contains(&"offline".to_string()));
         assert!(args.contains(&"/mnt/etc/nixos#thinkpad".to_string()));
         assert!(args.contains(&"nixpkgs".to_string()));
         assert!(args.contains(&"vexel-os".to_string()));
         assert!(args.contains(&"disko".to_string()));
-        assert!(!args.contains(&"nixos-hardware".to_string()));
+        assert!(args.contains(&"vexel-os/vexel-de".to_string()));
+        assert!(!args.contains(&"vexel-os/nixos-hardware".to_string()));
 
         let _ = fs::remove_dir_all(&fake_inputs);
     }

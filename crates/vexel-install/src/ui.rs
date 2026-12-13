@@ -1421,7 +1421,7 @@ pub fn render_installer(
                 }
 
                 // Live-Log toggle & scrollable monospace terminal box
-                let log_toggle_r = UiRect::new(cx, y, 160.0 * scale, 26.0 * scale);
+                let log_toggle_r = UiRect::new(cx, y, 210.0 * scale, 26.0 * scale);
                 draw_choice_pill(
                     canvas,
                     text_engine,
