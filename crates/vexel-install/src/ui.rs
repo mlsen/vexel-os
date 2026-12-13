@@ -654,8 +654,8 @@ pub fn render_installer(
         let card_h = (390.0 * scale).min(h - 48.0 * scale);
         let cx = (w - card_w) * 0.5;
         let cy = (h - card_h) * 0.5;
-        canvas.fill_rounded_rect(cx, cy, card_w, card_h, 16.0 * scale, c_surface.with_alpha(244));
-        canvas.stroke_rounded_rect(cx, cy, card_w, card_h, 16.0 * scale, 1.5 * scale, c_border);
+        canvas.fill_rounded_rect(cx, cy, card_w, card_h, 10.0 * scale, c_bg.with_alpha(248));
+        canvas.stroke_rounded_rect(cx, cy, card_w, card_h, 10.0 * scale, 1.0 * scale, c_border);
 
         text_engine.draw_text(
             canvas,
@@ -700,14 +700,24 @@ pub fn render_installer(
         let try_r = UiRect::new(cx + 36.0 * scale, by, btn_w, btn_h);
         let inst_r = UiRect::new(try_r.x + btn_w + btn_gap, by, btn_w, btn_h);
 
-        // Try card
+        // Try card (Design B flat outline card)
         let try_bg = if hovered == Some(HitAction::WelcomeTry) {
-            c_surface_alt
+            c_surface.with_alpha(150)
         } else {
-            c_bg.with_alpha(210)
+            Color::rgba(0, 0, 0, 0)
         };
-        canvas.fill_rounded_rect(try_r.x, try_r.y, try_r.w, try_r.h, 12.0 * scale, try_bg);
-        canvas.stroke_rounded_rect(try_r.x, try_r.y, try_r.w, try_r.h, 12.0 * scale, 1.5 * scale, c_border);
+        if try_bg.a > 0 {
+            canvas.fill_rounded_rect(try_r.x, try_r.y, try_r.w, try_r.h, 6.0 * scale, try_bg);
+        }
+        canvas.stroke_rounded_rect(
+            try_r.x,
+            try_r.y,
+            try_r.w,
+            try_r.h,
+            6.0 * scale,
+            1.0 * scale,
+            if hovered == Some(HitAction::WelcomeTry) { c_muted } else { c_border },
+        );
         text_engine.draw_text(
             canvas,
             if de { "VEXEL OS ausprobieren" } else { "Try VEXEL OS" },
@@ -745,13 +755,13 @@ pub fn render_installer(
         );
         hits.push((try_r, HitAction::WelcomeTry));
 
-        // Install card (accent highlight)
+        // Install card (Design B accent primary card)
         let inst_bg = if hovered == Some(HitAction::WelcomeInstall) {
             c_accent
         } else {
-            c_accent.with_alpha(225)
+            c_accent.with_alpha(230)
         };
-        canvas.fill_rounded_rect(inst_r.x, inst_r.y, inst_r.w, inst_r.h, 12.0 * scale, inst_bg);
+        canvas.fill_rounded_rect(inst_r.x, inst_r.y, inst_r.w, inst_r.h, 6.0 * scale, inst_bg);
         text_engine.draw_text(
             canvas,
             if de { "VEXEL OS installieren" } else { "Install VEXEL OS" },
@@ -792,10 +802,10 @@ pub fn render_installer(
         return RenderedFrame { hits };
     }
 
-    // ── Sidebar (left 224px) ──
+    // ── Sidebar (left 224px — Design B bg_deep + hairline) ──
     let side_w = (224.0 * scale).min(w * 0.28);
-    let foot_h = 62.0 * scale;
-    canvas.fill_rect_fast(0, (3.0 * scale) as i32, side_w as i32, h as i32, c_surface);
+    let foot_h = 60.0 * scale;
+    canvas.fill_rect_fast(0, (3.0 * scale) as i32, side_w as i32, h as i32, c_surface_alt);
     canvas.fill_rect_fast(side_w as i32, 0, 1, h as i32, c_border);
 
     text_engine.draw_text(
@@ -840,24 +850,48 @@ pub fn render_installer(
         let is_hover = hovered == Some(HitAction::SelectStep(step));
 
         if is_active {
-            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0 * scale, c_accent.with_alpha(45));
-            canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0 * scale, 1.0 * scale, c_accent);
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5.0 * scale, c_accent.with_alpha(30));
+            canvas.fill_rounded_rect(
+                rect.x,
+                rect.y + 6.0 * scale,
+                2.5 * scale,
+                rect.h - 12.0 * scale,
+                1.5 * scale,
+                c_accent,
+            );
         } else if is_hover && !state.installing {
-            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 8.0 * scale, c_surface_alt);
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5.0 * scale, c_surface.with_alpha(140));
         }
 
-        // Step number badge
-        let b_d = 22.0 * scale;
-        let bx = rect.x + 8.0 * scale;
+        // Minimalist Design B step indicator
+        let b_d = 20.0 * scale;
+        let bx = rect.x + 10.0 * scale;
         let by = rect.y + (rect.h - b_d) * 0.5;
         let badge_bg = if is_active {
             c_accent
         } else if is_done {
-            c_ok
+            c_ok.with_alpha(36)
         } else {
-            c_border
+            Color::rgba(0, 0, 0, 0)
         };
-        canvas.fill_rounded_rect(bx, by, b_d, b_d, b_d * 0.5, badge_bg);
+        if badge_bg.a > 0 {
+            canvas.fill_rounded_rect(bx, by, b_d, b_d, 4.5 * scale, badge_bg);
+        }
+        canvas.stroke_rounded_rect(
+            bx,
+            by,
+            b_d,
+            b_d,
+            4.5 * scale,
+            1.0 * scale,
+            if is_active {
+                c_accent
+            } else if is_done {
+                c_ok
+            } else {
+                c_border
+            },
+        );
         let num_txt = if is_done {
             "✓".to_string()
         } else {
@@ -871,12 +905,18 @@ pub fn render_installer(
             b_d as i32,
             b_d as i32,
             TextStyle {
-                font_family: ui_font,
-                size: 11.5 * scale,
+                font_family: mono_font,
+                monospace: true,
+                size: 10.5 * scale,
                 bold: true,
-                color: if is_active || is_done { c_accent_txt } else { c_text_sec },
+                color: if is_active {
+                    c_accent_txt
+                } else if is_done {
+                    c_ok
+                } else {
+                    c_muted
+                },
                 align: TextAlign::Center,
-                ..Default::default()
             },
         );
 
@@ -1322,17 +1362,27 @@ pub fn render_installer(
                     let r = UiRect::new(cx, y, cw, 54.0 * scale);
                     let selected = state.selected_disk_idx == Some(i);
                     let bg = if disk.is_boot_medium {
-                        c_surface.with_alpha(130)
+                        c_surface.with_alpha(65)
                     } else if selected {
-                        c_accent.with_alpha(40)
+                        c_accent.with_alpha(22)
                     } else if hovered == Some(HitAction::SelectDisk(i)) {
-                        c_surface_alt
+                        c_surface.with_alpha(120)
                     } else {
-                        c_surface
+                        Color::rgba(0, 0, 0, 0)
                     };
                     let border = if selected { c_accent } else { c_border };
-                    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 10.0 * scale, bg);
-                    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 10.0 * scale, if selected { 2.0 * scale } else { 1.0 * scale }, border);
+                    if bg.a > 0 {
+                        canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
+                    }
+                    canvas.stroke_rounded_rect(
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        6.0 * scale,
+                        if selected { 1.5 * scale } else { 1.0 * scale },
+                        border,
+                    );
 
                     let title = disk.display_title();
                     text_engine.draw_text_ellipsized(
@@ -1709,15 +1759,17 @@ pub fn render_installer(
                 let r = UiRect::new(cx + idx as f32 * (card_w + card_gap), y, card_w, card_h);
                 let is_hov = action.is_some() && hovered == *action;
                 let bg = if *checked {
-                    active_col.with_alpha(28)
+                    active_col.with_alpha(22)
                 } else if is_hov {
-                    c_surface_alt
+                    c_surface.with_alpha(120)
                 } else {
-                    c_surface
+                    Color::rgba(0, 0, 0, 0)
                 };
                 let border = if *checked { *active_col } else { c_border };
-                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, bg);
-                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, if *checked { 1.6 * scale } else { 1.0 * scale }, border);
+                if bg.a > 0 {
+                    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
+                }
+                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, if *checked { 1.5 * scale } else { 1.0 * scale }, border);
 
                 let box_sz = 15.0 * scale;
                 let bx = r.x + 10.0 * scale;
@@ -1852,8 +1904,8 @@ pub fn render_installer(
                     || extra_selected_count > 0);
             let bottom_reserve = if offline_warn_active { 24.0 * scale } else { 4.0 * scale };
             let list_h = (content_bottom - y - bottom_reserve).max(160.0 * scale);
-            canvas.fill_rounded_rect(cx, y, cw, list_h, 8.0 * scale, c_surface.with_alpha(190));
-            canvas.stroke_rounded_rect(cx, y, cw, list_h, 8.0 * scale, 1.0 * scale, c_border);
+            canvas.fill_rect(cx, y, cw, 1.0, c_border.with_alpha(145));
+            canvas.fill_rect(cx, y + list_h - 1.0, cw, 1.0, c_border.with_alpha(145));
 
             let pad_in = 6.0 * scale;
             let sb_w = 6.0 * scale;
@@ -1883,23 +1935,18 @@ pub fn render_installer(
                 let is_hov = !included && hovered == Some(HitAction::ToggleExtraApp(app_idx));
 
                 let row_bg = if included {
-                    c_ok.with_alpha(20)
+                    c_ok.with_alpha(18)
                 } else if manually_selected {
-                    c_accent.with_alpha(30)
+                    c_accent.with_alpha(22)
                 } else if is_hov {
-                    c_surface_alt
+                    c_surface.with_alpha(110)
                 } else {
-                    c_bg.with_alpha(110)
+                    Color::rgba(0, 0, 0, 0)
                 };
-                let row_border = if included {
-                    c_ok.with_alpha(110)
-                } else if manually_selected {
-                    c_accent
-                } else {
-                    c_border.with_alpha(120)
-                };
-                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, row_bg);
-                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, 1.0 * scale, row_border);
+                if row_bg.a > 0 {
+                    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * scale, row_bg);
+                }
+                canvas.fill_rect(r.x, r.y + r.h, r.w, 1.0, c_border.with_alpha(85));
 
                 // Checkbox
                 let box_sz = 16.0 * scale;
@@ -2313,8 +2360,8 @@ pub fn render_installer(
                     ];
 
                     let card_h = summary_rows.len() as f32 * 38.0 * scale + 16.0 * scale;
-                    canvas.fill_rounded_rect(cx, y, cw, card_h, 10.0 * scale, c_surface);
-                    canvas.stroke_rounded_rect(cx, y, cw, card_h, 10.0 * scale, 1.0 * scale, c_border);
+                    canvas.fill_rect(cx, y, cw, 1.0, c_border.with_alpha(145));
+                    canvas.fill_rect(cx, y + card_h, cw, 1.0, c_border.with_alpha(145));
 
                     for (idx, (k, v)) in summary_rows.iter().enumerate() {
                         let ry = y + 8.0 * scale + idx as f32 * 38.0 * scale;
@@ -2356,9 +2403,9 @@ pub fn render_installer(
         }
     }
 
-    // ── Bottom footer bar ──
+    // ── Bottom footer bar (Design B bg_deep + top hairline) ──
     let fy = h - foot_h;
-    canvas.fill_rect_fast(side_w as i32, fy as i32, (w - side_w) as i32, foot_h as i32, c_surface);
+    canvas.fill_rect_fast(side_w as i32, fy as i32, (w - side_w) as i32, foot_h as i32, c_surface_alt);
     canvas.fill_rect_fast(side_w as i32, fy as i32, (w - side_w) as i32, 1, c_border);
 
     if let Some(ref verr) = state.validation_error {
@@ -2640,14 +2687,14 @@ fn draw_section_label(
 ) {
     text_engine.draw_text(
         canvas,
-        label,
+        &label.to_uppercase(),
         x as i32,
         y as i32,
         w as i32,
-        (18.0 * scale) as i32,
+        (16.0 * scale) as i32,
         TextStyle {
             font_family: font,
-            size: 11.5 * scale,
+            size: 10.2 * scale,
             bold: true,
             color,
             align: TextAlign::Left,
@@ -2671,8 +2718,16 @@ fn draw_secondary_btn(
     c_text: Color,
 ) {
     let bg = if hovered { c_surface_alt } else { c_surface };
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
-    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, 1.0 * scale, c_border);
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * scale, bg);
+    canvas.stroke_rounded_rect(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        5.0 * scale,
+        1.0 * scale,
+        if hovered { c_text.with_alpha(150) } else { c_border },
+    );
     text_engine.draw_text_ellipsized(
         canvas,
         label,
@@ -2707,20 +2762,34 @@ fn draw_select_field(
     c_text: Color,
     c_muted: Color,
 ) {
-    let bg = if is_open || hovered { c_surface_alt } else { c_surface };
-    let border = if is_open { c_accent } else { c_border };
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
-    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, if is_open { 1.5 * scale } else { 1.0 * scale }, border);
+    let bg = if is_open || hovered { c_surface_alt } else { c_surface.with_alpha(90) };
+    let border = if is_open {
+        c_accent
+    } else if hovered {
+        c_muted
+    } else {
+        c_border
+    };
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * scale, bg);
+    canvas.stroke_rounded_rect(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        5.0 * scale,
+        if is_open { 1.4 * scale } else { 1.0 * scale },
+        border,
+    );
     text_engine.draw_text_ellipsized(
         canvas,
         value,
-        (r.x + 12.0 * scale) as i32,
+        (r.x + 11.0 * scale) as i32,
         r.y as i32,
-        (r.w - 36.0 * scale) as i32,
+        (r.w - 34.0 * scale) as i32,
         r.h as i32,
         TextStyle {
             font_family: font,
-            size: 12.5 * scale,
+            size: 12.2 * scale,
             color: c_text,
             align: TextAlign::Left,
             ..Default::default()
@@ -2729,13 +2798,13 @@ fn draw_select_field(
     text_engine.draw_text(
         canvas,
         if is_open { "▴" } else { "▾" },
-        (r.x + r.w - 26.0 * scale) as i32,
+        (r.x + r.w - 24.0 * scale) as i32,
         r.y as i32,
-        (20.0 * scale) as i32,
+        (18.0 * scale) as i32,
         r.h as i32,
         TextStyle {
             font_family: font,
-            size: 12.0 * scale,
+            size: 11.5 * scale,
             color: if is_open { c_accent } else { c_muted },
             align: TextAlign::Center,
             ..Default::default()
@@ -2762,24 +2831,49 @@ fn draw_radio_card(
     c_text_sec: Color,
 ) {
     let bg = if selected {
-        c_accent.with_alpha(26)
+        c_accent.with_alpha(22)
     } else if hovered {
-        c_surface_alt
+        c_surface.with_alpha(120)
     } else {
-        c_surface
+        Color::rgba(0, 0, 0, 0)
     };
+    let _ = c_surface_alt;
     let border = if selected { c_accent } else { c_border };
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, bg);
-    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, if selected { 1.6 * scale } else { 1.0 * scale }, border);
+    if bg.a > 0 {
+        canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
+    }
+    canvas.stroke_rounded_rect(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        6.0 * scale,
+        if selected { 1.5 * scale } else { 1.0 * scale },
+        border,
+    );
 
-    let rad_sz = 16.0 * scale;
+    let rad_sz = 14.0 * scale;
     let rx = r.x + 12.0 * scale;
     let ry = r.y + (r.h - rad_sz) * 0.5;
-    canvas.fill_rounded_rect(rx, ry, rad_sz, rad_sz, rad_sz * 0.5, Color::rgba(0, 0, 0, 40));
-    canvas.stroke_rounded_rect(rx, ry, rad_sz, rad_sz, rad_sz * 0.5, 1.5 * scale, if selected { c_accent } else { c_border });
+    canvas.stroke_rounded_rect(
+        rx,
+        ry,
+        rad_sz,
+        rad_sz,
+        rad_sz * 0.5,
+        1.4 * scale,
+        if selected { c_accent } else { c_border },
+    );
     if selected {
-        let dot = 8.0 * scale;
-        canvas.fill_rounded_rect(rx + (rad_sz - dot) * 0.5, ry + (rad_sz - dot) * 0.5, dot, dot, dot * 0.5, c_accent);
+        let dot = 6.0 * scale;
+        canvas.fill_rounded_rect(
+            rx + (rad_sz - dot) * 0.5,
+            ry + (rad_sz - dot) * 0.5,
+            dot,
+            dot,
+            dot * 0.5,
+            c_accent,
+        );
     }
 
     let tx = rx + rad_sz + 10.0 * scale;
@@ -2793,9 +2887,9 @@ fn draw_radio_card(
         (19.0 * scale) as i32,
         TextStyle {
             font_family: font,
-            size: 13.0 * scale,
+            size: 12.8 * scale,
             bold: true,
-            color: c_text,
+            color: if selected { c_accent } else { c_text },
             align: TextAlign::Left,
             ..Default::default()
         },
@@ -2817,6 +2911,7 @@ fn draw_radio_card(
     );
 }
 
+/// Design B Underline Tab Selector (replaces boxed segmented control pills!)
 #[allow(clippy::too_many_arguments)]
 fn draw_segmented_control(
     canvas: &mut Canvas,
@@ -2827,46 +2922,59 @@ fn draw_segmented_control(
     hovered: Option<HitAction>,
     scale: f32,
     font: Option<&str>,
-    c_surface: Color,
-    c_surface_alt: Color,
+    _c_surface: Color,
+    _c_surface_alt: Color,
     c_border: Color,
     c_accent: Color,
     c_text: Color,
-    c_accent_txt: Color,
+    _c_accent_txt: Color,
     hits: &mut Vec<(UiRect, HitAction)>,
 ) {
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, c_surface);
-    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, 1.0 * scale, c_border);
+    // Shared subtle baseline hairline
+    canvas.fill_rect(r.x, r.y + r.h - 1.0, r.w, 1.0, c_border.with_alpha(145));
 
-    let pad = 2.5 * scale;
-    let seg_w = (r.w - pad * 2.0) / items.len().max(1) as f32;
-    let seg_h = r.h - pad * 2.0;
-
+    let seg_w = r.w / items.len().max(1) as f32;
     for (i, &(label, gpu)) in items.iter().enumerate() {
-        let sx = r.x + pad + i as f32 * seg_w;
-        let sr = UiRect::new(sx, r.y + pad, seg_w, seg_h);
+        let sx = r.x + i as f32 * seg_w;
+        let sr = UiRect::new(sx, r.y, seg_w, r.h);
         let active = selected == gpu;
         let is_hov = hovered == Some(HitAction::SetGpu(gpu));
         if active {
-            canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, 4.5 * scale, c_accent);
+            canvas.fill_rounded_rect(
+                sr.x + 4.0 * scale,
+                r.y + r.h - 2.0 * scale,
+                (sr.w - 8.0 * scale).max(12.0 * scale),
+                2.0 * scale,
+                1.0 * scale,
+                c_accent,
+            );
         } else if is_hov {
-            canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, 4.5 * scale, c_surface_alt);
-        }
-        if i > 0 && !active && selected != items[i - 1].1 {
-            canvas.fill_rect(sx, r.y + 6.0 * scale, 1.0, r.h - 12.0 * scale, c_border.with_alpha(140));
+            canvas.fill_rect(
+                sr.x + 4.0 * scale,
+                r.y + r.h - 1.5 * scale,
+                (sr.w - 8.0 * scale).max(12.0 * scale),
+                1.5 * scale,
+                c_border,
+            );
         }
         text_engine.draw_text(
             canvas,
             label,
             sr.x as i32,
-            sr.y as i32,
+            (sr.y - 1.0 * scale) as i32,
             sr.w as i32,
-            sr.h as i32,
+            (sr.h - 2.0 * scale) as i32,
             TextStyle {
                 font_family: font,
-                size: 12.0 * scale,
+                size: 12.2 * scale,
                 bold: active,
-                color: if active { c_accent_txt } else { c_text },
+                color: if active {
+                    c_accent
+                } else if is_hov {
+                    c_text
+                } else {
+                    c_text.with_alpha(180)
+                },
                 align: TextAlign::Center,
                 ..Default::default()
             },
@@ -2892,20 +3000,22 @@ fn draw_theme_preview_card(
     c_text: Color,
 ) {
     let card_bg = if active {
-        c_accent.with_alpha(26)
+        c_accent.with_alpha(22)
     } else if hovered {
-        c_surface_alt
+        c_surface.with_alpha(120)
     } else {
-        c_surface
+        Color::rgba(0, 0, 0, 0)
     };
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, card_bg);
+    if card_bg.a > 0 {
+        canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, card_bg);
+    }
     canvas.stroke_rounded_rect(
         r.x,
         r.y,
         r.w,
         r.h,
-        8.0 * scale,
-        if active { 1.8 * scale } else { 1.0 * scale },
+        6.0 * scale,
+        if active { 1.6 * scale } else { 1.0 * scale },
         if active { c_accent } else { c_border },
     );
 
@@ -2921,20 +3031,20 @@ fn draw_theme_preview_card(
     let sw_acc = Color::from_hex_or(swatch.accent, c_accent);
     let sw_txt = Color::from_hex_or(swatch.text, c_text);
 
-    canvas.fill_rounded_rect(pv_x, pv_y, pv_w, pv_h, 5.0 * scale, sw_base);
+    canvas.fill_rounded_rect(pv_x, pv_y, pv_w, pv_h, 4.5 * scale, sw_base);
     // Mini taskbar at bottom of preview
     let tb_h = 10.0 * scale;
-    canvas.fill_rounded_rect(pv_x, pv_y + pv_h - tb_h, pv_w, tb_h, 3.0 * scale, sw_mantle);
-    canvas.fill_rounded_rect(pv_x + 4.0 * scale, pv_y + pv_h - tb_h + 2.5 * scale, 10.0 * scale, 5.0 * scale, 2.0 * scale, sw_acc);
+    canvas.fill_rounded_rect(pv_x, pv_y + pv_h - tb_h, pv_w, tb_h, 2.5 * scale, sw_mantle);
+    canvas.fill_rounded_rect(pv_x + 4.0 * scale, pv_y + pv_h - tb_h + 2.5 * scale, 10.0 * scale, 5.0 * scale, 1.5 * scale, sw_acc);
     // Mini window inside preview
     let wx = pv_x + 12.0 * scale;
     let wy = pv_y + 8.0 * scale;
     let ww = (pv_w - 24.0 * scale).max(32.0 * scale);
     let wh = (pv_h - tb_h - 14.0 * scale).max(18.0 * scale);
-    canvas.fill_rounded_rect(wx, wy, ww, wh, 4.0 * scale, sw_surf);
-    canvas.fill_rounded_rect(wx + 5.0 * scale, wy + 5.0 * scale, ww * 0.48, 4.0 * scale, 2.0 * scale, sw_txt.with_alpha(180));
-    canvas.fill_rounded_rect(wx + 5.0 * scale, wy + 13.0 * scale, ww * 0.34, 6.0 * scale, 2.5 * scale, sw_acc);
-    canvas.stroke_rounded_rect(pv_x, pv_y, pv_w, pv_h, 5.0 * scale, 0.8 * scale, c_border.with_alpha(140));
+    canvas.fill_rounded_rect(wx, wy, ww, wh, 3.5 * scale, sw_surf);
+    canvas.fill_rounded_rect(wx + 5.0 * scale, wy + 5.0 * scale, ww * 0.48, 4.0 * scale, 1.5 * scale, sw_txt.with_alpha(180));
+    canvas.fill_rounded_rect(wx + 5.0 * scale, wy + 13.0 * scale, ww * 0.34, 6.0 * scale, 2.0 * scale, sw_acc);
+    canvas.stroke_rounded_rect(pv_x, pv_y, pv_w, pv_h, 4.5 * scale, 0.8 * scale, c_border.with_alpha(140));
 
     // Bottom label row with radio circle
     let foot_y = pv_y + pv_h + 6.0 * scale;
@@ -2943,7 +3053,7 @@ fn draw_theme_preview_card(
     let ry = foot_y + 3.0 * scale;
     canvas.stroke_rounded_rect(rx, ry, rad, rad, rad * 0.5, 1.4 * scale, if active { c_accent } else { c_border });
     if active {
-        let dot = 6.0 * scale;
+        let dot = 5.5 * scale;
         canvas.fill_rounded_rect(rx + (rad - dot) * 0.5, ry + (rad - dot) * 0.5, dot, dot, dot * 0.5, c_accent);
     }
     text_engine.draw_text_ellipsized(
@@ -2957,13 +3067,12 @@ fn draw_theme_preview_card(
             font_family: font,
             size: 12.0 * scale,
             bold: active,
-            color: c_text,
+            color: if active { c_accent } else { c_text },
             align: TextAlign::Left,
             ..Default::default()
         },
     );
 }
-
 
 #[allow(clippy::too_many_arguments)]
 fn draw_primary_btn(
@@ -2982,7 +3091,7 @@ fn draw_primary_btn(
     } else {
         c_accent.with_alpha(230)
     };
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, bg);
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * scale, bg);
     text_engine.draw_text(
         canvas,
         label,
@@ -2992,7 +3101,7 @@ fn draw_primary_btn(
         r.h as i32,
         TextStyle {
             font_family: font,
-            size: 13.5 * scale,
+            size: 13.0 * scale,
             bold: true,
             color: c_accent_txt,
             align: TextAlign::Center,
@@ -3001,6 +3110,7 @@ fn draw_primary_btn(
     );
 }
 
+/// Design B open hairline toggle row with crisp rectangular switch (36x20, radius 5) on the right.
 #[allow(clippy::too_many_arguments)]
 fn draw_checkbox_row(
     canvas: &mut Canvas,
@@ -3012,65 +3122,66 @@ fn draw_checkbox_row(
     scale: f32,
     font: Option<&str>,
     c_surface: Color,
-    c_surface_alt: Color,
+    _c_surface_alt: Color,
     c_border: Color,
     c_accent: Color,
     c_text: Color,
     c_accent_txt: Color,
 ) {
-    let bg = if hovered { c_surface_alt } else { c_surface };
-    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, bg);
+    if hovered {
+        canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 5.0 * scale, c_surface.with_alpha(110));
+    }
+    canvas.fill_rect(r.x, r.y + r.h - 1.0, r.w, 1.0, c_border.with_alpha(115));
+
+    let sw_w = 36.0 * scale;
+    let sw_h = 20.0 * scale;
+    let sw_x = r.x + r.w - sw_w - 4.0 * scale;
+    let sw_y = r.y + (r.h - sw_h) * 0.5;
+
+    let track_col = if checked {
+        if hovered { c_accent.with_alpha(230) } else { c_accent }
+    } else if hovered {
+        c_surface
+    } else {
+        Color::rgba(0, 0, 0, 45)
+    };
+    canvas.fill_rounded_rect(sw_x, sw_y, sw_w, sw_h, 5.0 * scale, track_col);
     canvas.stroke_rounded_rect(
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        8.0 * scale,
+        sw_x,
+        sw_y,
+        sw_w,
+        sw_h,
+        5.0 * scale,
         1.0 * scale,
         if checked { c_accent } else { c_border },
     );
-
-    let box_sz = 18.0 * scale;
-    let bx = r.x + 12.0 * scale;
-    let by = r.y + (r.h - box_sz) * 0.5;
+    let pad = 3.0 * scale;
+    let thumb_sz = sw_h - pad * 2.0;
+    let tx = if checked {
+        sw_x + sw_w - pad - thumb_sz
+    } else {
+        sw_x + pad
+    };
     canvas.fill_rounded_rect(
-        bx,
-        by,
-        box_sz,
-        box_sz,
-        4.0 * scale,
-        if checked { c_accent } else { Color::rgba(0, 0, 0, 50) },
+        tx,
+        sw_y + pad,
+        thumb_sz,
+        thumb_sz,
+        3.0 * scale,
+        if checked { c_accent_txt } else { c_text.with_alpha(160) },
     );
-    canvas.stroke_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, 1.0 * scale, if checked { c_accent } else { c_border });
-    if checked {
-        text_engine.draw_text(
-            canvas,
-            "✓",
-            bx as i32,
-            by as i32,
-            box_sz as i32,
-            box_sz as i32,
-            TextStyle {
-                font_family: font,
-                size: 12.0 * scale,
-                bold: true,
-                color: c_accent_txt,
-                align: TextAlign::Center,
-                ..Default::default()
-            },
-        );
-    }
 
     text_engine.draw_text_ellipsized(
         canvas,
         label,
-        (bx + box_sz + 10.0 * scale) as i32,
+        (r.x + 4.0 * scale) as i32,
         r.y as i32,
-        (r.w - box_sz - 34.0 * scale) as i32,
+        (sw_x - r.x - 16.0 * scale).max(60.0 * scale) as i32,
         r.h as i32,
         TextStyle {
             font_family: font,
             size: 12.5 * scale,
+            bold: false,
             color: c_text,
             align: TextAlign::Left,
             ..Default::default()
