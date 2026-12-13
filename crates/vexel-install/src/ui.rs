@@ -5,7 +5,7 @@ use vexel_ui::{draw_spinner, render_theme_wallpaper, Canvas, Color, TextAlign, T
 
 use crate::generator::{
     generate_config, validate_hostname, validate_password_pair, validate_username,
-    FilesystemChoice, InstallPlan,
+    FilesystemChoice, InstallPlan, OPTIONAL_APPS,
 };
 use crate::probe::{format_bytes, GpuVendor, SystemProbe};
 use crate::runner::InstallPhase;
@@ -104,6 +104,7 @@ pub enum HitAction {
     ToggleLaptop,
     ToggleProfileDev,
     ToggleProfileGaming,
+    ToggleExtraApp(usize),
 
     // Step 6: Summary / Install
     ToggleConfigPreview,
@@ -1211,12 +1212,12 @@ pub fn render_installer(
                 },
             );
 
-            let mut y = cy_top + 66.0 * scale;
+            let mut y = cy_top + 60.0 * scale;
             draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Grafikkarte (GPU-Treiber)" } else { "Graphics Driver Preset" });
-            y += 22.0 * scale;
+            y += 20.0 * scale;
             let gpu_w = (cw - 24.0 * scale) / 4.0;
             for (i, g) in [GpuVendor::Auto, GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Nvidia].iter().enumerate() {
-                let r = UiRect::new(cx + i as f32 * (gpu_w + 8.0 * scale), y, gpu_w, 36.0 * scale);
+                let r = UiRect::new(cx + i as f32 * (gpu_w + 8.0 * scale), y, gpu_w, 32.0 * scale);
                 let short = match g {
                     GpuVendor::Auto => "Auto",
                     GpuVendor::Amd => "AMD",
@@ -1226,9 +1227,9 @@ pub fn render_installer(
                 draw_choice_pill(canvas, text_engine, r, short, state.plan.gpu == *g, hovered == Some(HitAction::SetGpu(*g)), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
                 hits.push((r, HitAction::SetGpu(*g)));
             }
-            y += 48.0 * scale;
+            y += 40.0 * scale;
 
-            let lap_r = UiRect::new(cx, y, cw, 38.0 * scale);
+            let lap_r = UiRect::new(cx, y, cw, 34.0 * scale);
             draw_checkbox_row(
                 canvas,
                 text_engine,
@@ -1250,13 +1251,13 @@ pub fn render_installer(
                 c_accent_txt,
             );
             hits.push((lap_r, HitAction::ToggleLaptop));
-            y += 54.0 * scale;
+            y += 44.0 * scale;
 
             draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Software-Profile" } else { "Software Profiles" });
-            y += 22.0 * scale;
+            y += 20.0 * scale;
 
             // Base Desktop (always enabled)
-            let p_desk = UiRect::new(cx, y, cw, 44.0 * scale);
+            let p_desk = UiRect::new(cx, y, cw, 36.0 * scale);
             draw_checkbox_row(
                 canvas,
                 text_engine,
@@ -1277,9 +1278,9 @@ pub fn render_installer(
                 c_text,
                 c_accent_txt,
             );
-            y += 52.0 * scale;
+            y += 42.0 * scale;
 
-            let p_dev = UiRect::new(cx, y, cw, 44.0 * scale);
+            let p_dev = UiRect::new(cx, y, cw, 36.0 * scale);
             draw_checkbox_row(
                 canvas,
                 text_engine,
@@ -1301,19 +1302,15 @@ pub fn render_installer(
                 c_accent_txt,
             );
             hits.push((p_dev, HitAction::ToggleProfileDev));
-            y += 52.0 * scale;
+            y += 42.0 * scale;
 
-            let p_gam = UiRect::new(cx, y, cw, 44.0 * scale);
+            let p_gam = UiRect::new(cx, y, cw, 36.0 * scale);
             draw_checkbox_row(
                 canvas,
                 text_engine,
                 p_gam,
                 state.plan.profile_gaming,
-                if de {
-                    "Gaming (Steam, GameMode, MangoHud, 32-Bit Vulkan/Mesa)"
-                } else {
-                    "Gaming (Steam, GameMode, MangoHud, 32-bit Vulkan/Mesa)"
-                },
+                "Gaming (Steam + Proton-GE, Lutris, ProtonUp-Qt, GameMode, MangoHud)",
                 hovered == Some(HitAction::ToggleProfileGaming),
                 scale,
                 ui_font,
@@ -1325,23 +1322,81 @@ pub fn render_installer(
                 c_accent_txt,
             );
             hits.push((p_gam, HitAction::ToggleProfileGaming));
-            y += 54.0 * scale;
+            y += 46.0 * scale;
 
-            if state.plan.offline_mode && (state.plan.profile_dev || state.plan.profile_gaming) {
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                cw,
+                scale,
+                ui_font,
+                c_muted,
+                if de {
+                    "Einzelauswahl (zusätzliche Apps, optional)"
+                } else {
+                    "Individual Apps (optional extras)"
+                },
+            );
+            y += 20.0 * scale;
+
+            let cols = 4usize;
+            let gap = 7.0 * scale;
+            let pill_w = (cw - gap * (cols as f32 - 1.0)) / cols as f32;
+            let pill_h = 30.0 * scale;
+            for (i, app) in OPTIONAL_APPS.iter().enumerate() {
+                let col = i % cols;
+                let row = i / cols;
+                let rx = cx + col as f32 * (pill_w + gap);
+                let ry = y + row as f32 * (pill_h + gap);
+                let r = UiRect::new(rx, ry, pill_w, pill_h);
+                let active = state.plan.extra_packages.iter().any(|p| p == app.attr);
+                let label = if active {
+                    format!("✓ {}", app.label)
+                } else {
+                    app.label.to_string()
+                };
+                draw_choice_pill(
+                    canvas,
+                    text_engine,
+                    r,
+                    &label,
+                    active,
+                    hovered == Some(HitAction::ToggleExtraApp(i)),
+                    scale,
+                    ui_font,
+                    c_surface,
+                    c_surface_alt,
+                    c_border,
+                    c_accent,
+                    c_text,
+                    c_accent_txt,
+                );
+                hits.push((r, HitAction::ToggleExtraApp(i)));
+            }
+            let app_rows = OPTIONAL_APPS.len().div_ceil(cols);
+            y += app_rows as f32 * (pill_h + gap) + 4.0 * scale;
+
+            if state.plan.offline_mode
+                && (state.plan.profile_dev
+                    || state.plan.profile_gaming
+                    || !state.plan.extra_packages.is_empty())
+            {
                 text_engine.draw_text(
                     canvas,
                     if de {
-                        "Hinweis: Extra-Profile (Entwicklung/Gaming) benötigen Internetzugang; Base Desktop geht 100 % offline."
+                        "Hinweis: Extra-Profile & Einzel-Apps benötigen Internet; Base Desktop geht 100 % offline."
                     } else {
-                        "Note: Extra profiles (Dev/Gaming) require internet access; Base Desktop installs 100% offline."
+                        "Note: Extra profiles & individual apps require internet; Base Desktop installs 100% offline."
                     },
                     cx as i32,
                     y as i32,
                     cw as i32,
-                    (24.0 * scale) as i32,
+                    (22.0 * scale) as i32,
                     TextStyle {
                         font_family: ui_font,
-                        size: 11.5 * scale,
+                        size: 11.0 * scale,
                         bold: true,
                         color: c_warn,
                         align: TextAlign::Left,
@@ -1596,13 +1651,18 @@ pub fn render_installer(
                     if state.plan.profile_gaming {
                         profs.push("gaming");
                     }
+                    let extras_desc = if state.plan.extra_packages.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" + {}", state.plan.extra_packages.join(", "))
+                    };
                     let summary_rows = [
                         (if de { "Ziel-Datenträger" } else { "Target Disk" }, state.plan.disk_device.clone()),
                         (if de { "Dateisystem" } else { "Filesystem" }, fs_desc),
                         (if de { "Computer & Benutzer" } else { "Host & User" }, format!("{} @ {} (Auto-Login: {})", state.plan.username, state.plan.host_name, if state.plan.auto_login { "On" } else { "Off" })),
                         (if de { "Region & Tastatur" } else { "Region & Keyboard" }, format!("{} · {} · {}", state.plan.locale, state.plan.time_zone, state.plan.kb_layout)),
                         ("Hardware & Theme", format!("GPU: {} · Laptop: {} · Theme: {}", state.plan.gpu.label(), state.plan.laptop, state.plan.theme)),
-                        (if de { "Profile & Modus" } else { "Profiles & Mode" }, format!("{} · {}", profs.join(", "), if state.plan.offline_mode { "Offline ISO" } else { "Online" })),
+                        (if de { "Profile & Apps" } else { "Profiles & Apps" }, format!("{}{} · {}", profs.join(", "), extras_desc, if state.plan.offline_mode { "Offline ISO" } else { "Online" })),
                     ];
 
                     let card_h = summary_rows.len() as f32 * 38.0 * scale + 16.0 * scale;
@@ -2055,6 +2115,9 @@ mod tests {
             assert!(state.validate_current_step().is_ok(), "step {step:?} should validate");
             let f = render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
             assert!(!f.hits.is_empty(), "step {step:?} should emit interactive hit boxes");
+            if step == WizardStep::HardwareProfiles {
+                assert!(f.hits.iter().any(|(_, a)| *a == HitAction::ToggleExtraApp(0)));
+            }
         }
 
         // Config preview & installing progress screen

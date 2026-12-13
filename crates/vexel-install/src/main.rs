@@ -45,6 +45,7 @@ use wayland_client::{
 };
 
 use crate::generator::{generate_config, FilesystemChoice, InstallPlan};
+use crate::generator::OPTIONAL_APPS;
 use crate::probe::SystemProbe;
 use crate::runner::{spawn_installation, RunnerEvent};
 use crate::ui::{
@@ -354,6 +355,22 @@ impl InstallerApp {
             HitAction::ToggleProfileGaming => {
                 self.wizard.plan.profile_gaming = !self.wizard.plan.profile_gaming;
                 self.dirty = true;
+            }
+            HitAction::ToggleExtraApp(idx) => {
+                if let Some(app) = OPTIONAL_APPS.get(idx) {
+                    if let Some(pos) = self
+                        .wizard
+                        .plan
+                        .extra_packages
+                        .iter()
+                        .position(|p| p == app.attr)
+                    {
+                        self.wizard.plan.extra_packages.remove(pos);
+                    } else {
+                        self.wizard.plan.extra_packages.push(app.attr.to_string());
+                    }
+                    self.dirty = true;
+                }
             }
             HitAction::ToggleConfigPreview => {
                 self.wizard.sync_inputs_to_plan();
