@@ -159,6 +159,7 @@ pub struct WizardState {
 
     pub show_config_preview: bool,
     pub preview_scroll: usize,
+    pub app_list_scroll: usize,
     pub show_live_log: bool,
     pub log_scroll: usize,
 
@@ -237,6 +238,7 @@ impl WizardState {
             user_pass_confirm_input: user_pass_confirm,
             show_config_preview: false,
             preview_scroll: 0,
+            app_list_scroll: 0,
             show_live_log: true,
             log_scroll: 0,
             installing: false,
@@ -1204,42 +1206,82 @@ pub fn render_installer(
                 ui_font,
                 c_text,
                 c_text_sec,
-                if de { "Hardware & Software-Profile" } else { "Hardware & Software Profiles" },
+                "Hardware & Software",
                 if de {
-                    "Vorbefüllt aus deiner Hardware-Erkennung — jederzeit anpassbar."
+                    "Hardware-Preset, Software-Profile und optionale Einzel-Apps."
                 } else {
-                    "Pre-filled from hardware detection — adjust freely before installing."
+                    "Hardware preset, software profiles and optional individual apps."
                 },
             );
 
-            let mut y = cy_top + 60.0 * scale;
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Grafikkarte (GPU-Treiber)" } else { "Graphics Driver Preset" });
-            y += 20.0 * scale;
-            let gpu_w = (cw - 24.0 * scale) / 4.0;
+            let mut y = cy_top + 58.0 * scale;
+
+            // Row 1: Compact GPU preset (left) + Laptop toggle (right) on one clean line
+            let hw_gap = 12.0 * scale;
+            let gpu_area_w = (cw - hw_gap) * 0.56;
+            let lap_area_x = cx + gpu_area_w + hw_gap;
+            let lap_area_w = cw - gpu_area_w - hw_gap;
+
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                gpu_area_w,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Grafikkarte (GPU)" } else { "Graphics Driver" },
+            );
+            draw_section_label(
+                canvas,
+                text_engine,
+                lap_area_x,
+                y,
+                lap_area_w,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Gerätetyp" } else { "Device Type" },
+            );
+            y += 18.0 * scale;
+
+            let gpu_gap = 6.0 * scale;
+            let gpu_w = (gpu_area_w - gpu_gap * 3.0) / 4.0;
             for (i, g) in [GpuVendor::Auto, GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Nvidia].iter().enumerate() {
-                let r = UiRect::new(cx + i as f32 * (gpu_w + 8.0 * scale), y, gpu_w, 32.0 * scale);
+                let r = UiRect::new(cx + i as f32 * (gpu_w + gpu_gap), y, gpu_w, 32.0 * scale);
                 let short = match g {
                     GpuVendor::Auto => "Auto",
                     GpuVendor::Amd => "AMD",
                     GpuVendor::Intel => "Intel",
                     GpuVendor::Nvidia => "NVIDIA",
                 };
-                draw_choice_pill(canvas, text_engine, r, short, state.plan.gpu == *g, hovered == Some(HitAction::SetGpu(*g)), scale, ui_font, c_surface, c_surface_alt, c_border, c_accent, c_text, c_accent_txt);
+                draw_choice_pill(
+                    canvas,
+                    text_engine,
+                    r,
+                    short,
+                    state.plan.gpu == *g,
+                    hovered == Some(HitAction::SetGpu(*g)),
+                    scale,
+                    ui_font,
+                    c_surface,
+                    c_surface_alt,
+                    c_border,
+                    c_accent,
+                    c_text,
+                    c_accent_txt,
+                );
                 hits.push((r, HitAction::SetGpu(*g)));
             }
-            y += 40.0 * scale;
 
-            let lap_r = UiRect::new(cx, y, cw, 34.0 * scale);
+            let lap_r = UiRect::new(lap_area_x, y, lap_area_w, 32.0 * scale);
             draw_checkbox_row(
                 canvas,
                 text_engine,
                 lap_r,
                 state.plan.laptop,
-                if de {
-                    "Laptop-Optimierungen (thermald, power-profiles-daemon, upower, fwupd)"
-                } else {
-                    "Laptop optimizations (thermald, power-profiles-daemon, upower, fwupd)"
-                },
+                if de { "Laptop (Akku/Power)" } else { "Laptop (Battery/Power)" },
                 hovered == Some(HitAction::ToggleLaptop),
                 scale,
                 ui_font,
@@ -1251,79 +1293,9 @@ pub fn render_installer(
                 c_accent_txt,
             );
             hits.push((lap_r, HitAction::ToggleLaptop));
-            y += 44.0 * scale;
-
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Software-Profile" } else { "Software Profiles" });
-            y += 20.0 * scale;
-
-            // Base Desktop (always enabled)
-            let p_desk = UiRect::new(cx, y, cw, 36.0 * scale);
-            draw_checkbox_row(
-                canvas,
-                text_engine,
-                p_desk,
-                true,
-                if de {
-                    "Base Desktop (VEXEL DE, Firefox, mpv, PipeWire — 100 % Offline-fähig)"
-                } else {
-                    "Base Desktop (VEXEL DE, Firefox, mpv, PipeWire — 100% offline capable)"
-                },
-                false,
-                scale,
-                ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_ok,
-                c_text,
-                c_accent_txt,
-            );
             y += 42.0 * scale;
 
-            let p_dev = UiRect::new(cx, y, cw, 36.0 * scale);
-            draw_checkbox_row(
-                canvas,
-                text_engine,
-                p_dev,
-                state.plan.profile_dev,
-                if de {
-                    "Entwicklung (Git, Rust, Go, Node.js, Python, Neovim, Podman, CLI-Suite)"
-                } else {
-                    "Development (Git, Rust, Go, Node.js, Python, Neovim, Podman, CLI suite)"
-                },
-                hovered == Some(HitAction::ToggleProfileDev),
-                scale,
-                ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
-            );
-            hits.push((p_dev, HitAction::ToggleProfileDev));
-            y += 42.0 * scale;
-
-            let p_gam = UiRect::new(cx, y, cw, 36.0 * scale);
-            draw_checkbox_row(
-                canvas,
-                text_engine,
-                p_gam,
-                state.plan.profile_gaming,
-                "Gaming (Steam + Proton-GE, Lutris, ProtonUp-Qt, GameMode, MangoHud)",
-                hovered == Some(HitAction::ToggleProfileGaming),
-                scale,
-                ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
-            );
-            hits.push((p_gam, HitAction::ToggleProfileGaming));
-            y += 46.0 * scale;
-
+            // Row 2: 3 side-by-side Software Profile cards with clear summary of included stack
             draw_section_label(
                 canvas,
                 text_engine,
@@ -1333,70 +1305,372 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 c_muted,
-                if de {
-                    "Einzelauswahl (zusätzliche Apps, optional)"
+                if de { "Software-Profile" } else { "Software Profiles" },
+            );
+            y += 18.0 * scale;
+
+            let card_gap = 8.0 * scale;
+            let card_w = (cw - card_gap * 2.0) / 3.0;
+            let card_h = 72.0 * scale;
+            let profile_cards = [
+                (
+                    "Base Desktop",
+                    "VEXEL DE, Firefox, mpv",
+                    "PipeWire, Flatpak (Offline)",
+                    true,
+                    c_ok,
+                    None,
+                ),
+                (
+                    if de { "Entwicklung" } else { "Development" },
+                    "Neovim, Git/gh, Podman",
+                    "Rust, Go, Node, Python, CLI",
+                    state.plan.profile_dev,
+                    c_accent,
+                    Some(HitAction::ToggleProfileDev),
+                ),
+                (
+                    "Gaming",
+                    "Steam + Proton-GE, Lutris",
+                    "ProtonUp-Qt, GameMode, HUD",
+                    state.plan.profile_gaming,
+                    c_accent,
+                    Some(HitAction::ToggleProfileGaming),
+                ),
+            ];
+            for (idx, (title, line1, line2, checked, active_col, action)) in profile_cards.iter().enumerate() {
+                let r = UiRect::new(cx + idx as f32 * (card_w + card_gap), y, card_w, card_h);
+                let is_hov = action.is_some() && hovered == *action;
+                let bg = if *checked {
+                    active_col.with_alpha(28)
+                } else if is_hov {
+                    c_surface_alt
                 } else {
-                    "Individual Apps (optional extras)"
+                    c_surface
+                };
+                let border = if *checked { *active_col } else { c_border };
+                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, bg);
+                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 8.0 * scale, if *checked { 1.6 * scale } else { 1.0 * scale }, border);
+
+                let box_sz = 15.0 * scale;
+                let bx = r.x + 10.0 * scale;
+                let by = r.y + 10.0 * scale;
+                canvas.fill_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, if *checked { *active_col } else { c_bg });
+                canvas.stroke_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, 1.0 * scale, if *checked { *active_col } else { c_border });
+                if *checked {
+                    text_engine.draw_text(
+                        canvas,
+                        "✓",
+                        bx as i32,
+                        (by - 1.0 * scale) as i32,
+                        box_sz as i32,
+                        box_sz as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 10.5 * scale,
+                            bold: true,
+                            color: c_accent_txt,
+                            align: TextAlign::Center,
+                            ..Default::default()
+                        },
+                    );
+                }
+
+                text_engine.draw_text_ellipsized(
+                    canvas,
+                    title,
+                    (bx + box_sz + 7.0 * scale) as i32,
+                    (r.y + 8.0 * scale) as i32,
+                    (r.w - box_sz - 24.0 * scale) as i32,
+                    (18.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.5 * scale,
+                        bold: true,
+                        color: c_text,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                text_engine.draw_text_ellipsized(
+                    canvas,
+                    line1,
+                    (r.x + 10.0 * scale) as i32,
+                    (r.y + 31.0 * scale) as i32,
+                    (r.w - 18.0 * scale) as i32,
+                    (16.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 10.5 * scale,
+                        color: c_text_sec,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                text_engine.draw_text_ellipsized(
+                    canvas,
+                    line2,
+                    (r.x + 10.0 * scale) as i32,
+                    (r.y + 48.0 * scale) as i32,
+                    (r.w - 18.0 * scale) as i32,
+                    (16.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 10.5 * scale,
+                        color: c_muted,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                if let Some(act) = action {
+                    hits.push((r, *act));
+                }
+            }
+            y += card_h + 12.0 * scale;
+
+            // Row 3: Scrollable Individual Apps List with descriptions & profile relation badges
+            let extra_selected_count = OPTIONAL_APPS
+                .iter()
+                .filter(|app| {
+                    !app.is_included_in_plan(&state.plan)
+                        && state.plan.extra_packages.iter().any(|p| p == app.attr)
+                })
+                .count();
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                cw * 0.6,
+                scale,
+                ui_font,
+                c_muted,
+                if de {
+                    "Einzelpakete (optional)"
+                } else {
+                    "Individual Packages (optional)"
+                },
+            );
+            let hint_txt = if de {
+                if extra_selected_count > 0 {
+                    format!("{extra_selected_count} zusätzlich gewählt · Mausrad zum Scrollen")
+                } else {
+                    "Mausrad zum Scrollen".to_string()
+                }
+            } else if extra_selected_count > 0 {
+                format!("{extra_selected_count} extra selected · Scroll with wheel")
+            } else {
+                "Scroll with mouse wheel".to_string()
+            };
+            text_engine.draw_text(
+                canvas,
+                &hint_txt,
+                (cx + cw * 0.45) as i32,
+                y as i32,
+                (cw * 0.55) as i32,
+                (18.0 * scale) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.5 * scale,
+                    color: if extra_selected_count > 0 { c_accent } else { c_muted },
+                    align: TextAlign::Right,
+                    ..Default::default()
                 },
             );
             y += 20.0 * scale;
 
-            let cols = 4usize;
-            let gap = 7.0 * scale;
-            let pill_w = (cw - gap * (cols as f32 - 1.0)) / cols as f32;
-            let pill_h = 30.0 * scale;
-            for (i, app) in OPTIONAL_APPS.iter().enumerate() {
-                let col = i % cols;
-                let row = i / cols;
-                let rx = cx + col as f32 * (pill_w + gap);
-                let ry = y + row as f32 * (pill_h + gap);
-                let r = UiRect::new(rx, ry, pill_w, pill_h);
-                let active = state.plan.extra_packages.iter().any(|p| p == app.attr);
-                let label = if active {
-                    format!("✓ {}", app.label)
-                } else {
-                    app.label.to_string()
-                };
-                draw_choice_pill(
-                    canvas,
-                    text_engine,
-                    r,
-                    &label,
-                    active,
-                    hovered == Some(HitAction::ToggleExtraApp(i)),
-                    scale,
-                    ui_font,
-                    c_surface,
-                    c_surface_alt,
-                    c_border,
-                    c_accent,
-                    c_text,
-                    c_accent_txt,
-                );
-                hits.push((r, HitAction::ToggleExtraApp(i)));
-            }
-            let app_rows = OPTIONAL_APPS.len().div_ceil(cols);
-            y += app_rows as f32 * (pill_h + gap) + 4.0 * scale;
-
-            if state.plan.offline_mode
+            let offline_warn_active = state.plan.offline_mode
                 && (state.plan.profile_dev
                     || state.plan.profile_gaming
-                    || !state.plan.extra_packages.is_empty())
-            {
+                    || extra_selected_count > 0);
+            let bottom_reserve = if offline_warn_active { 24.0 * scale } else { 4.0 * scale };
+            let list_h = (content_bottom - y - bottom_reserve).max(160.0 * scale);
+            canvas.fill_rounded_rect(cx, y, cw, list_h, 8.0 * scale, c_surface.with_alpha(190));
+            canvas.stroke_rounded_rect(cx, y, cw, list_h, 8.0 * scale, 1.0 * scale, c_border);
+
+            let pad_in = 6.0 * scale;
+            let sb_w = 6.0 * scale;
+            let row_h = 44.0 * scale;
+            let row_gap = 4.0 * scale;
+            let stride = row_h + row_gap;
+            let inner_h = (list_h - pad_in * 2.0).max(row_h);
+            let visible_rows = ((inner_h + row_gap) / stride).floor().max(1.0) as usize;
+            let total_apps = OPTIONAL_APPS.len();
+            let max_scroll = total_apps.saturating_sub(visible_rows);
+            if state.app_list_scroll > max_scroll {
+                state.app_list_scroll = max_scroll;
+            }
+            let start_idx = state.app_list_scroll;
+            let end_idx = (start_idx + visible_rows).min(total_apps);
+            let row_w = cw - pad_in * 2.0 - sb_w - 6.0 * scale;
+
+            for (vis_i, app_idx) in (start_idx..end_idx).enumerate() {
+                let app = OPTIONAL_APPS[app_idx];
+                let included = app.is_included_in_plan(&state.plan);
+                let manually_selected = state.plan.extra_packages.iter().any(|p| p == app.attr);
+                let checked = included || manually_selected;
+                let recommended = !included && app.is_recommended_for_plan(&state.plan);
+
+                let ry = y + pad_in + vis_i as f32 * stride;
+                let r = UiRect::new(cx + pad_in, ry, row_w, row_h);
+                let is_hov = !included && hovered == Some(HitAction::ToggleExtraApp(app_idx));
+
+                let row_bg = if included {
+                    c_ok.with_alpha(20)
+                } else if manually_selected {
+                    c_accent.with_alpha(30)
+                } else if is_hov {
+                    c_surface_alt
+                } else {
+                    c_bg.with_alpha(110)
+                };
+                let row_border = if included {
+                    c_ok.with_alpha(110)
+                } else if manually_selected {
+                    c_accent
+                } else {
+                    c_border.with_alpha(120)
+                };
+                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, row_bg);
+                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, 1.0 * scale, row_border);
+
+                // Checkbox
+                let box_sz = 16.0 * scale;
+                let bx = r.x + 10.0 * scale;
+                let by = r.y + (r.h - box_sz) * 0.5;
+                let check_col = if included { c_ok } else { c_accent };
+                canvas.fill_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, if checked { check_col } else { c_bg });
+                canvas.stroke_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, 1.0 * scale, if checked { check_col } else { c_border });
+                if checked {
+                    text_engine.draw_text(
+                        canvas,
+                        "✓",
+                        bx as i32,
+                        (by - 1.0 * scale) as i32,
+                        box_sz as i32,
+                        box_sz as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.0 * scale,
+                            bold: true,
+                            color: c_accent_txt,
+                            align: TextAlign::Center,
+                            ..Default::default()
+                        },
+                    );
+                }
+
+                // Right-aligned status/recommendation badge
+                let badge: Option<(String, Color)> = if let (true, Some(prof)) = (included, app.included_in) {
+                    let lbl = prof.label(de);
+                    Some((format!("In {lbl}"), c_ok))
+                } else if let (true, Some(prof)) = (recommended, app.recommended_with) {
+                    let lbl = prof.label(de);
+                    Some((if de { format!("★ Tipp: {lbl}") } else { format!("★ Pairs w/ {lbl}") }, c_accent))
+                } else if app.unfree {
+                    Some(("Unfree".to_string(), c_muted))
+                } else {
+                    None
+                };
+
+                let badge_reserve = if let Some((ref btxt, bcol)) = badge {
+                    let bw = ((btxt.chars().count() as f32 * 6.8 + 16.0) * scale).clamp(58.0 * scale, 136.0 * scale);
+                    let bh = 20.0 * scale;
+                    let b_rx = r.x + r.w - bw - 10.0 * scale;
+                    let b_ry = r.y + 6.0 * scale;
+                    canvas.fill_rounded_rect(b_rx, b_ry, bw, bh, 5.0 * scale, bcol.with_alpha(36));
+                    text_engine.draw_text(
+                        canvas,
+                        btxt,
+                        b_rx as i32,
+                        b_ry as i32,
+                        bw as i32,
+                        bh as i32,
+                        TextStyle {
+                            font_family: mono_font,
+                            monospace: true,
+                            size: 9.5 * scale,
+                            bold: true,
+                            color: bcol,
+                            align: TextAlign::Center,
+                        },
+                    );
+                    bw + 16.0 * scale
+                } else {
+                    10.0 * scale
+                };
+
+                let tx = bx + box_sz + 10.0 * scale;
+                let title_w = (r.w - (tx - r.x) - badge_reserve).max(80.0 * scale);
+                let desc_w = (r.w - (tx - r.x) - 12.0 * scale).max(120.0 * scale);
+                text_engine.draw_text_ellipsized(
+                    canvas,
+                    app.label,
+                    tx as i32,
+                    (r.y + 5.0 * scale) as i32,
+                    title_w as i32,
+                    (17.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 12.5 * scale,
+                        bold: true,
+                        color: c_text,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+                text_engine.draw_text_ellipsized(
+                    canvas,
+                    app.desc(de),
+                    tx as i32,
+                    (r.y + 23.0 * scale) as i32,
+                    desc_w as i32,
+                    (16.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 10.5 * scale,
+                        color: c_text_sec,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+
+                if !included {
+                    hits.push((r, HitAction::ToggleExtraApp(app_idx)));
+                }
+            }
+
+            // Visual scrollbar on the right edge of the app list
+            if total_apps > visible_rows {
+                let track_x = cx + cw - pad_in - sb_w;
+                let track_y = y + pad_in;
+                let track_h = (list_h - pad_in * 2.0).max(20.0 * scale);
+                canvas.fill_rounded_rect(track_x, track_y, sb_w, track_h, sb_w * 0.5, c_bg.with_alpha(130));
+                let thumb_h = (track_h * (visible_rows as f32 / total_apps as f32)).max(24.0 * scale);
+                let frac = if max_scroll > 0 {
+                    state.app_list_scroll as f32 / max_scroll as f32
+                } else {
+                    0.0
+                };
+                let thumb_y = track_y + (track_h - thumb_h) * frac;
+                canvas.fill_rounded_rect(track_x, thumb_y, sb_w, thumb_h, sb_w * 0.5, c_accent.with_alpha(180));
+            }
+
+            if offline_warn_active {
                 text_engine.draw_text(
                     canvas,
                     if de {
-                        "Hinweis: Extra-Profile & Einzel-Apps benötigen Internet; Base Desktop geht 100 % offline."
+                        "Hinweis: Extra-Profile & Einzelpakete benötigen Internet; Base Desktop geht 100 % offline."
                     } else {
-                        "Note: Extra profiles & individual apps require internet; Base Desktop installs 100% offline."
+                        "Note: Extra profiles & individual packages require internet; Base Desktop installs 100% offline."
                     },
                     cx as i32,
-                    y as i32,
+                    (y + list_h + 4.0 * scale) as i32,
                     cw as i32,
-                    (22.0 * scale) as i32,
+                    (20.0 * scale) as i32,
                     TextStyle {
                         font_family: ui_font,
-                        size: 11.0 * scale,
+                        size: 10.5 * scale,
                         bold: true,
                         color: c_warn,
                         align: TextAlign::Left,
@@ -1651,10 +1925,22 @@ pub fn render_installer(
                     if state.plan.profile_gaming {
                         profs.push("gaming");
                     }
-                    let extras_desc = if state.plan.extra_packages.is_empty() {
+                    let effective_extras: Vec<&str> = state
+                        .plan
+                        .extra_packages
+                        .iter()
+                        .map(|s| s.as_str())
+                        .filter(|attr| {
+                            !OPTIONAL_APPS
+                                .iter()
+                                .find(|a| a.attr == *attr)
+                                .is_some_and(|a| a.is_included_in_plan(&state.plan))
+                        })
+                        .collect();
+                    let extras_desc = if effective_extras.is_empty() {
                         String::new()
                     } else {
-                        format!(" + {}", state.plan.extra_packages.join(", "))
+                        format!(" + {}", effective_extras.join(", "))
                     };
                     let summary_rows = [
                         (if de { "Ziel-Datenträger" } else { "Target Disk" }, state.plan.disk_device.clone()),

@@ -726,7 +726,19 @@ impl PointerHandler for InstallerApp {
                     } else {
                         0
                     };
-                    if delta != 0 && self.wizard.step == WizardStep::Summary {
+                    if delta != 0 && self.wizard.step == WizardStep::HardwareProfiles {
+                        if delta > 0 {
+                            self.wizard.app_list_scroll = self
+                                .wizard
+                                .app_list_scroll
+                                .saturating_add(1)
+                                .min(OPTIONAL_APPS.len().saturating_sub(1));
+                        } else {
+                            self.wizard.app_list_scroll =
+                                self.wizard.app_list_scroll.saturating_sub(1);
+                        }
+                        self.dirty = true;
+                    } else if delta != 0 && self.wizard.step == WizardStep::Summary {
                         if self.wizard.show_config_preview {
                             if delta > 0 {
                                 self.wizard.preview_scroll =

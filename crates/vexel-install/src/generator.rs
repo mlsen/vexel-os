@@ -9,30 +9,204 @@ pub const DEFAULT_STATE_VERSION: &str = "26.11";
 pub const DEFAULT_LUKS_KEYFILE: &str = "/tmp/vexel-luks.key";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfileTag {
+    Dev,
+    Gaming,
+}
+
+impl ProfileTag {
+    pub fn label(self, de: bool) -> &'static str {
+        match (self, de) {
+            (ProfileTag::Dev, true) => "Entwicklung",
+            (ProfileTag::Dev, false) => "Dev",
+            (ProfileTag::Gaming, _) => "Gaming",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OptionalApp {
     pub attr: &'static str,
     pub label: &'static str,
+    pub desc_de: &'static str,
+    pub desc_en: &'static str,
     pub unfree: bool,
+    pub included_in: Option<ProfileTag>,
+    pub recommended_with: Option<ProfileTag>,
 }
 
-/// Curated optional apps selectable individually in Step 5 (4x4 grid).
+impl OptionalApp {
+    pub fn desc(self, de: bool) -> &'static str {
+        if de {
+            self.desc_de
+        } else {
+            self.desc_en
+        }
+    }
+
+    pub fn is_included_in_plan(self, plan: &InstallPlan) -> bool {
+        match self.included_in {
+            Some(ProfileTag::Dev) => plan.profile_dev,
+            Some(ProfileTag::Gaming) => plan.profile_gaming,
+            None => false,
+        }
+    }
+
+    pub fn is_recommended_for_plan(self, plan: &InstallPlan) -> bool {
+        match self.recommended_with {
+            Some(ProfileTag::Dev) => plan.profile_dev,
+            Some(ProfileTag::Gaming) => plan.profile_gaming,
+            None => false,
+        }
+    }
+}
+
+/// Curated optional apps selectable individually in Step 5 (scrollable list with descriptions).
 pub const OPTIONAL_APPS: &[OptionalApp] = &[
-    OptionalApp { attr: "lutris", label: "Lutris", unfree: false },
-    OptionalApp { attr: "heroic", label: "Heroic", unfree: false },
-    OptionalApp { attr: "bottles", label: "Bottles", unfree: false },
-    OptionalApp { attr: "protonup-qt", label: "ProtonUp-Qt", unfree: false },
-    OptionalApp { attr: "discord", label: "Discord", unfree: true },
-    OptionalApp { attr: "vesktop", label: "Vesktop", unfree: false },
-    OptionalApp { attr: "obs-studio", label: "OBS Studio", unfree: false },
-    OptionalApp { attr: "spotify", label: "Spotify", unfree: true },
-    OptionalApp { attr: "chromium", label: "Chromium", unfree: false },
-    OptionalApp { attr: "libreoffice-fresh", label: "LibreOffice", unfree: false },
-    OptionalApp { attr: "thunderbird", label: "Thunderbird", unfree: false },
-    OptionalApp { attr: "obsidian", label: "Obsidian", unfree: true },
-    OptionalApp { attr: "vscode", label: "VS Code", unfree: true },
-    OptionalApp { attr: "zed-editor", label: "Zed", unfree: false },
-    OptionalApp { attr: "keepassxc", label: "KeePassXC", unfree: false },
-    OptionalApp { attr: "bitwarden-desktop", label: "Bitwarden", unfree: false },
+    OptionalApp {
+        attr: "lutris",
+        label: "Lutris",
+        desc_de: "Spiele-Launcher für Battle.net (WoW), GOG & Wine-Titel",
+        desc_en: "Game launcher for Battle.net (WoW), GOG & Wine titles",
+        unfree: false,
+        included_in: Some(ProfileTag::Gaming),
+        recommended_with: None,
+    },
+    OptionalApp {
+        attr: "protonup-qt",
+        label: "ProtonUp-Qt",
+        desc_de: "GE-Proton & Wine-GE Runner per Klick installieren/updaten",
+        desc_en: "Install & update GE-Proton / Wine-GE runners with one click",
+        unfree: false,
+        included_in: Some(ProfileTag::Gaming),
+        recommended_with: None,
+    },
+    OptionalApp {
+        attr: "heroic",
+        label: "Heroic",
+        desc_de: "Launcher für Epic Games, GOG & Amazon Games",
+        desc_en: "Launcher for Epic Games, GOG & Amazon Games",
+        unfree: false,
+        included_in: None,
+        recommended_with: Some(ProfileTag::Gaming),
+    },
+    OptionalApp {
+        attr: "bottles",
+        label: "Bottles",
+        desc_de: "Windows-Programme & Launcher in isolierten Wine-Prefixes",
+        desc_en: "Run Windows apps & launchers in isolated Wine prefixes",
+        unfree: false,
+        included_in: None,
+        recommended_with: Some(ProfileTag::Gaming),
+    },
+    OptionalApp {
+        attr: "vesktop",
+        label: "Vesktop",
+        desc_de: "Wayland-nativer Discord-Client mit Screenshare-Audio",
+        desc_en: "Wayland-native Discord client with screenshare audio",
+        unfree: false,
+        included_in: None,
+        recommended_with: Some(ProfileTag::Gaming),
+    },
+    OptionalApp {
+        attr: "discord",
+        label: "Discord",
+        desc_de: "Offizieller Discord-Client für Voice, Chat & Gaming",
+        desc_en: "Official Discord client for voice, chat & gaming",
+        unfree: true,
+        included_in: None,
+        recommended_with: Some(ProfileTag::Gaming),
+    },
+    OptionalApp {
+        attr: "obs-studio",
+        label: "OBS Studio",
+        desc_de: "Aufnahme & Streaming (Wayland PipeWire-Screencast)",
+        desc_en: "Recording & streaming (Wayland PipeWire screencast)",
+        unfree: false,
+        included_in: None,
+        recommended_with: Some(ProfileTag::Gaming),
+    },
+    OptionalApp {
+        attr: "vscode",
+        label: "VS Code",
+        desc_de: "Code-Editor mit großem Extension-Ökosystem",
+        desc_en: "Code editor with rich extension ecosystem",
+        unfree: true,
+        included_in: None,
+        recommended_with: Some(ProfileTag::Dev),
+    },
+    OptionalApp {
+        attr: "zed-editor",
+        label: "Zed",
+        desc_de: "Ultraschneller GPU-beschleunigter Rust-Code-Editor",
+        desc_en: "Blazing-fast GPU-accelerated Rust code editor",
+        unfree: false,
+        included_in: None,
+        recommended_with: Some(ProfileTag::Dev),
+    },
+    OptionalApp {
+        attr: "chromium",
+        label: "Chromium",
+        desc_de: "Zweitbrowser auf Chromium-Basis neben Firefox",
+        desc_en: "Secondary Chromium-based browser alongside Firefox",
+        unfree: false,
+        included_in: None,
+        recommended_with: None,
+    },
+    OptionalApp {
+        attr: "libreoffice-fresh",
+        label: "LibreOffice",
+        desc_de: "Komplette Office-Suite (Texte, Tabellen, Präsentationen)",
+        desc_en: "Full office suite (documents, spreadsheets, slides)",
+        unfree: false,
+        included_in: None,
+        recommended_with: None,
+    },
+    OptionalApp {
+        attr: "thunderbird",
+        label: "Thunderbird",
+        desc_de: "E-Mail-, Kalender- und Adressbuch-Client",
+        desc_en: "Email, calendar and contacts client",
+        unfree: false,
+        included_in: None,
+        recommended_with: None,
+    },
+    OptionalApp {
+        attr: "obsidian",
+        label: "Obsidian",
+        desc_de: "Lokale Markdown-Wissensdatenbank & Notizen",
+        desc_en: "Local-first Markdown knowledge base & notes",
+        unfree: true,
+        included_in: None,
+        recommended_with: None,
+    },
+    OptionalApp {
+        attr: "spotify",
+        label: "Spotify",
+        desc_de: "Musik- & Podcast-Streaming-Client",
+        desc_en: "Music & podcast streaming client",
+        unfree: true,
+        included_in: None,
+        recommended_with: None,
+    },
+    OptionalApp {
+        attr: "keepassxc",
+        label: "KeePassXC",
+        desc_de: "Lokaler Offline-Passwortmanager (.kdbx)",
+        desc_en: "Local offline password manager (.kdbx)",
+        unfree: false,
+        included_in: None,
+        recommended_with: None,
+    },
+    OptionalApp {
+        attr: "bitwarden-desktop",
+        label: "Bitwarden",
+        desc_de: "Cloud- & Self-Host-Passwortmanager (Desktop-App)",
+        desc_en: "Cloud & self-hosted password manager desktop app",
+        unfree: false,
+        included_in: None,
+        recommended_with: None,
+    },
 ];
 
 pub fn validate_pkg_attr(attr: &str) -> Result<(), String> {
@@ -377,6 +551,12 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         .iter()
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
+        .filter(|attr| {
+            !OPTIONAL_APPS
+                .iter()
+                .find(|a| a.attr == *attr)
+                .is_some_and(|a| a.is_included_in_plan(plan))
+        })
         .collect();
     extra_pkgs.sort_unstable();
     extra_pkgs.dedup();
@@ -693,6 +873,16 @@ mod tests {
         assert!(cfg.configuration_nix.contains("    discord\n"));
         assert!(cfg.configuration_nix.contains("    lutris\n"));
         assert_eq!(cfg.configuration_nix.matches("    lutris\n").count(), 1);
+
+        // When Gaming profile is active, lutris is already provided by gaming.nix and omitted here
+        let gaming_plan = InstallPlan {
+            profile_gaming: true,
+            extra_packages: vec!["lutris".into(), "vesktop".into()],
+            ..Default::default()
+        };
+        let gcfg = generate_config(&gaming_plan).unwrap();
+        assert!(!gcfg.configuration_nix.contains("    lutris\n"));
+        assert!(gcfg.configuration_nix.contains("    vesktop\n"));
 
         let bad = InstallPlan {
             extra_packages: vec!["lutris; rm -rf /".into()],
