@@ -81,12 +81,12 @@ in
       wireplumber.enable = lib.mkDefault true;
     };
 
-    # Bluetooth & printing (CUPS + mDNS printer discovery)
+    # Bluetooth (managed natively by VEXEL Quick Settings & vexel-settings — no GTK blueman needed)
     hardware.bluetooth = {
       enable = lib.mkDefault true;
       powerOnBoot = lib.mkDefault true;
     };
-    services.blueman.enable = lib.mkDefault true;
+    # Printing (CUPS + mDNS printer discovery)
     services.printing.enable = lib.mkDefault true;
     services.avahi = {
       enable = lib.mkDefault true;
