@@ -113,14 +113,53 @@ pub enum AuthOutcome {
     Failed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthProgress {
+    Info(String),
+    Done(AuthOutcome),
+}
+
+/// Checks whether the given user has enrolled fingerprints in `fprintd`.
+pub fn user_has_enrolled_fingerprints(username: &str) -> bool {
+    let Ok(out) = Command::new("fprintd-list")
+        .arg(username)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout).lines().any(|line| {
+        let t = line.trim();
+        t.starts_with("- ") && !t.eq_ignore_ascii_case("- none")
+    })
+}
+
 /// Performs the full greetd login handshake over `sock_path`:
 /// `create_session` -> PAM `post_auth_message_response` loop -> `start_session`.
+#[allow(dead_code)]
 pub fn authenticate_and_start(
     sock_path: &Path,
     username: &str,
     password: &str,
     session_cmd: &[String],
     session_env: &[String],
+) -> AuthOutcome {
+    authenticate_and_start_with_info(sock_path, username, password, session_cmd, session_env, |_| {})
+}
+
+/// Variant of `authenticate_and_start` that invokes `on_info` whenever PAM emits an informational
+/// prompt (e.g. `pam_fprintd`: "Place your finger on the fingerprint reader").
+pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
+    sock_path: &Path,
+    username: &str,
+    password: &str,
+    session_cmd: &[String],
+    session_env: &[String],
+    mut on_info: F,
 ) -> AuthOutcome {
     let mut stream = match UnixStream::connect(sock_path) {
         Ok(s) => s,
@@ -131,7 +170,7 @@ pub fn authenticate_and_start(
             ));
         }
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let mut resp = match roundtrip(
@@ -197,8 +236,12 @@ pub fn authenticate_and_start(
                         });
                     }
                     AuthMessageType::Info | AuthMessageType::Error => {
-                        if !auth_message.trim().is_empty() {
-                            last_pam_msg = Some(auth_message.trim().to_string());
+                        let trimmed = auth_message.trim();
+                        if !trimmed.is_empty() {
+                            last_pam_msg = Some(trimmed.to_string());
+                            if auth_message_type == AuthMessageType::Info {
+                                on_info(trimmed);
+                            }
                         }
                         None
                     }

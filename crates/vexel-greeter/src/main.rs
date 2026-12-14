@@ -45,8 +45,9 @@ use wayland_client::{
 };
 
 use crate::greetd::{
-    authenticate_and_start, current_hostname, discover_users, discover_wayland_sessions,
-    save_last_username, AuthOutcome, PowerAction, UserAccount, WaylandSession,
+    authenticate_and_start_with_info, current_hostname, discover_users, discover_wayland_sessions,
+    save_last_username, user_has_enrolled_fingerprints, AuthOutcome, AuthProgress, PowerAction,
+    UserAccount, WaylandSession,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -178,7 +179,9 @@ struct GreeterApp {
 
     checking: bool,
     checking_since: Option<Instant>,
-    auth_rx: Option<Receiver<AuthOutcome>>,
+    auth_rx: Option<Receiver<AuthProgress>>,
+    info_msg: String,
+    user_has_fprint: bool,
     error_msg: String,
     error_until: Option<Instant>,
     error_shake_start: Option<Instant>,
@@ -238,6 +241,9 @@ impl GreeterApp {
         self.selected_user = ((self.selected_user as isize + delta).rem_euclid(n)) as usize;
         self.password_input.clear();
         self.error_msg.clear();
+        self.info_msg.clear();
+        let (uname, _) = self.current_user();
+        self.user_has_fprint = user_has_enrolled_fingerprints(uname);
         self.mark_primary_dirty();
     }
 
@@ -335,6 +341,7 @@ impl GreeterApp {
         self.checking = true;
         self.checking_since = Some(Instant::now());
         self.error_msg.clear();
+        self.info_msg.clear();
         self.error_until = None;
         self.confirm_power = None;
         self.mark_primary_dirty();
@@ -352,7 +359,17 @@ impl GreeterApp {
                         "XDG_CURRENT_DESKTOP=VEXEL".to_string(),
                         "XDG_SESSION_TYPE=wayland".to_string(),
                     ];
-                    authenticate_and_start(&sock_path, &username, &password, &session_cmd, &env)
+                    let tx_info = tx.clone();
+                    authenticate_and_start_with_info(
+                        &sock_path,
+                        &username,
+                        &password,
+                        &session_cmd,
+                        &env,
+                        move |msg| {
+                            let _ = tx_info.send(AuthProgress::Info(msg.to_string()));
+                        },
+                    )
                 } else if let Some(ref expected) = demo {
                     if password == *expected {
                         AuthOutcome::Started
@@ -377,7 +394,7 @@ impl GreeterApp {
                 if res == AuthOutcome::Started {
                     save_last_username(&username);
                 }
-                let _ = tx.send(res);
+                let _ = tx.send(AuthProgress::Done(res));
             })
         {
             self.checking = false;
@@ -967,7 +984,7 @@ impl GreeterApp {
             );
             session_btn_rect = Some(sess_r);
 
-            // Error message below session row
+            // Error, live PAM info (e.g. fprintd prompt), or fingerprint ready hint below session row
             if !self.error_msg.is_empty() {
                 self.text_engine.draw_text_ellipsized(
                     &mut canvas,
@@ -981,6 +998,44 @@ impl GreeterApp {
                         size: 11.5 * scale,
                         bold: true,
                         color: c_err,
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            } else if !self.info_msg.is_empty() {
+                self.text_engine.draw_text_ellipsized(
+                    &mut canvas,
+                    &self.info_msg,
+                    (card_x + 16.0 * scale) as i32,
+                    (sess_y + sess_h + 8.0 * scale) as i32,
+                    (card_w - 32.0 * scale) as i32,
+                    (22.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.5 * scale,
+                        bold: true,
+                        color: c_accent,
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            } else if self.user_has_fprint {
+                let fp_hint = if self.is_german() {
+                    "Fingerabdruck verfügbar · Enter für Biometrie"
+                } else {
+                    "Fingerprint ready · press Enter for biometrics"
+                };
+                self.text_engine.draw_text_ellipsized(
+                    &mut canvas,
+                    fp_hint,
+                    (card_x + 16.0 * scale) as i32,
+                    (sess_y + sess_h + 8.0 * scale) as i32,
+                    (card_w - 32.0 * scale) as i32,
+                    (22.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.0 * scale,
+                        color: c_muted,
                         align: TextAlign::Center,
                         ..Default::default()
                     },
@@ -1608,6 +1663,11 @@ fn main() {
     let sessions = discover_wayland_sessions(&cli.session_cmd);
     let greetd_sock = std::env::var_os("GREETD_SOCK").map(PathBuf::from);
 
+    let initial_fprint = users
+        .first()
+        .map(|u| user_has_enrolled_fingerprints(&u.username))
+        .unwrap_or(false);
+
     let mut app = GreeterApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -1637,6 +1697,8 @@ fn main() {
         checking: false,
         checking_since: None,
         auth_rx: None,
+        info_msg: String::new(),
+        user_has_fprint: initial_fprint,
         error_msg: String::new(),
         error_until: None,
         error_shake_start: None,
@@ -1710,39 +1772,60 @@ fn main() {
         }
 
         if let Some(rx) = &app.auth_rx {
-            match rx.try_recv() {
-                Ok(res) => {
-                    app.checking = false;
-                    app.checking_since = None;
-                    app.auth_rx = None;
-                    match res {
-                        AuthOutcome::Started => {
-                            info!("greetd session started — exiting vexel-greeter");
-                            app.logged_in = true;
-                            break;
-                        }
-                        AuthOutcome::Failed(msg) => {
-                            app.error_msg = msg;
-                            app.error_until = Some(Instant::now() + Duration::from_secs(5));
-                            app.error_shake_start = Some(Instant::now());
-                            app.mark_primary_dirty();
-                        }
+            let mut finished: Option<AuthOutcome> = None;
+            let mut disconnected = false;
+            let mut info_dirty = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(AuthProgress::Info(msg)) => {
+                        app.info_msg = msg;
+                        info_dirty = true;
+                    }
+                    Ok(AuthProgress::Done(res)) => {
+                        finished = Some(res);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    app.checking = false;
-                    app.checking_since = None;
-                    app.auth_rx = None;
-                    app.error_msg = if app.is_german() {
-                        "Anmelde-Thread unerwartet beendet".into()
-                    } else {
-                        "Authentication worker exited unexpectedly".into()
-                    };
-                    app.error_until = Some(Instant::now() + Duration::from_secs(5));
-                    app.error_shake_start = Some(Instant::now());
-                    app.mark_primary_dirty();
+            }
+            if info_dirty {
+                app.mark_primary_dirty();
+            }
+            if let Some(res) = finished {
+                app.checking = false;
+                app.checking_since = None;
+                app.auth_rx = None;
+                app.info_msg.clear();
+                match res {
+                    AuthOutcome::Started => {
+                        info!("greetd session started — exiting vexel-greeter");
+                        app.logged_in = true;
+                        break;
+                    }
+                    AuthOutcome::Failed(msg) => {
+                        app.error_msg = msg;
+                        app.error_until = Some(Instant::now() + Duration::from_secs(5));
+                        app.error_shake_start = Some(Instant::now());
+                        app.mark_primary_dirty();
+                    }
                 }
+            } else if disconnected {
+                app.checking = false;
+                app.checking_since = None;
+                app.auth_rx = None;
+                app.info_msg.clear();
+                app.error_msg = if app.is_german() {
+                    "Anmelde-Thread unerwartet beendet".into()
+                } else {
+                    "Authentication worker exited unexpectedly".into()
+                };
+                app.error_until = Some(Instant::now() + Duration::from_secs(5));
+                app.error_shake_start = Some(Instant::now());
+                app.mark_primary_dirty();
             }
         }
 
