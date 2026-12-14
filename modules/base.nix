@@ -98,9 +98,15 @@ in
       openFirewall = lib.mkDefault true;
     };
 
-    # Fast in-RAM zram swap + periodic SSD TRIM
+    # Fast in-RAM zram swap + periodic SSD TRIM + early OOM protection against RAM spikes
     zramSwap.enable = lib.mkDefault true;
     services.fstrim.enable = lib.mkDefault true;
+    systemd.oomd = {
+      enable = lib.mkDefault true;
+      enableRootSlice = lib.mkDefault true;
+      enableUserSlices = lib.mkDefault true;
+      enableSystemSlice = lib.mkDefault true;
+    };
 
     # Flake-native Nix configuration + VEXEL OS Cachix binary cache + nh helper
     nix.settings = {
