@@ -1,6 +1,6 @@
 # VEXEL OS — Release & Cloudflare R2 Setup
 
-VEXEL OS publishes bootable **Offline** (`vexel-os-<tag>-x86_64-linux.iso`) and **Online** (`vexel-os-online-<tag>-x86_64-linux.iso`) Live-ISOs via [.github/workflows/release.yml](../.github/workflows/release.yml).
+VEXEL OS publishes its universal bootable Live-/Installer-ISO (`vexel-os-<tag>-x86_64-linux.iso`, ~2.7 GiB, works both offline and online) via [.github/workflows/release.yml](../.github/workflows/release.yml). An optional online-only variant (`iso-online`) can still be built manually via `workflow_dispatch`.
 
 Because full graphical Linux ISOs with complete hardware firmware exceed GitHub's 2 GiB release asset limit, the workflow uploads the `.iso` images and `SHA256SUMS` to **Cloudflare R2** (or any S3-compatible object storage such as Hetzner Object Storage) and publishes a GitHub Release with direct download links and checksums.
 
@@ -50,7 +50,7 @@ git push origin v0.1.0
 ### Manual (`workflow_dispatch`)
 In GitHub → **Actions → Release VEXEL OS ISOs → Run workflow**, you can pick:
 - `tag` (e.g. `v0.1.0-rc1`)
-- `variants`: `both`, `offline`, or `online`
+- `variants`: `offline` *(default, universal Live-ISO)*, `both`, or `online`
 - `draft` / `prerelease` flags
 
 ---
@@ -63,8 +63,7 @@ s3://<R2_BUCKET>/
 └── releases/
     └── v0.1.0/
         ├── vexel-os-v0.1.0-x86_64-linux.iso
-        ├── vexel-os-online-v0.1.0-x86_64-linux.iso
         └── SHA256SUMS
 ```
 
-> **Storage tip (R2 10 GB Free Tier):** One release with both ISOs uses ~5.5 GiB. Delete older release folders in R2 when archiving to stay inside the 10 GB free tier (egress/downloads are always free).
+> **Storage tip (R2 10 GB Free Tier):** One universal Live-ISO uses ~2.7 GiB, so up to 3 releases fit inside the 10 GB free tier simultaneously (egress/downloads are always free).

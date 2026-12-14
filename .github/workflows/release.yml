@@ -13,11 +13,11 @@ on:
       variants:
         description: "ISO variants to build & publish"
         required: true
-        default: "both"
+        default: "offline"
         type: choice
         options:
-          - both
           - offline
+          - both
           - online
       draft:
         description: "Create GitHub Release as draft"
@@ -61,7 +61,7 @@ jobs:
             PRERELEASE="${{ inputs.prerelease }}"
           else
             TAG="${GITHUB_REF_NAME}"
-            VARIANTS="both"
+            VARIANTS="offline"
             DRAFT="false"
             if [[ "$TAG" == *"-"* ]]; then
               PRERELEASE="true"
@@ -275,9 +275,9 @@ jobs:
               bytes="$(stat -L -c %s "${OUT_DIR}/${fname}")"
               gib="$(awk -v b="$bytes" 'BEGIN { printf "%.2f GiB", b / 1073741824 }')"
               if [[ "$fname" == *"-online-"* ]]; then
-                edition="**Online Live-ISO** (compact, requires internet)"
+                edition="**Online Live-ISO** (requires internet)"
               else
-                edition="**Offline Live-ISO** (100% offline Base Desktop install)"
+                edition="**Live-ISO** (works offline & online)"
               fi
               echo "| ${edition} | [${fname}](${BASE_URL}/releases/${TAG}/${fname}) | ${gib} | \`${sha:0:16}…\` |"
             done < "${OUT_DIR}/SHA256SUMS"
