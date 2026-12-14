@@ -19,6 +19,7 @@
 | `crates/vexel-install/` | Native 6-step Wayland GUI installer + hardware probe, NixOS flake generator & streaming `disko`/`nixos-install` runner |
 | `iso/` | Bootable Live-/Installer-ISO (`default.nix`, `base-closure.nix`) & UEFI QEMU test harness (`install-vm.nix`) |
 | `docs/INSTALL.md` | End-to-end QEMU VM testing & bare-metal USB installation guide |
+| `docs/RELEASE.md` | Automated ISO release workflow & Cloudflare R2 / S3 hosting setup |
 
 ## Quick Start
 

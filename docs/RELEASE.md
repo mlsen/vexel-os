@@ -1,0 +1,70 @@
+# VEXEL OS — Release & Cloudflare R2 Setup
+
+VEXEL OS publishes bootable **Offline** (`vexel-os-<tag>-x86_64-linux.iso`) and **Online** (`vexel-os-online-<tag>-x86_64-linux.iso`) Live-ISOs via [.github/workflows/release.yml](../.github/workflows/release.yml).
+
+Because full graphical Linux ISOs with complete hardware firmware exceed GitHub's 2 GiB release asset limit, the workflow uploads the `.iso` images and `SHA256SUMS` to **Cloudflare R2** (or any S3-compatible object storage such as Hetzner Object Storage) and publishes a GitHub Release with direct download links and checksums.
+
+---
+
+## 1. One-Time Cloudflare R2 Setup
+
+1. In the **Cloudflare Dashboard → R2 Object Storage**, create a bucket (e.g. `vexel-os-releases`).
+2. Expose the bucket publicly via a **Custom Domain** (recommended, e.g. `dl.vexel-os.org` on a Cloudflare DNS zone — avoids `r2.dev` rate limits).
+3. Create an **R2 API Token** (**R2 → Manage R2 API Tokens → Create API Token**):
+   - Permissions: **Object Read & Write**
+   - Scope: restrict to the `vexel-os-releases` bucket only
+   - Copy the **Access Key ID**, **Secret Access Key**, and **S3 Endpoint** (`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`).
+
+---
+
+## 2. GitHub Repository Secrets & Variables
+
+Configure under **GitHub Repo → Settings → Secrets and variables → Actions**:
+
+### Secrets
+| Name | Value |
+|---|---|
+| `R2_ENDPOINT` | `https://<ACCOUNT_ID>.r2.cloudflarestorage.com` *(or Hetzner S3 endpoint)* |
+| `R2_BUCKET` | Bucket name (e.g. `vexel-os-releases`) |
+| `R2_ACCESS_KEY_ID` | R2 / S3 Access Key ID |
+| `R2_SECRET_ACCESS_KEY` | R2 / S3 Secret Access Key |
+
+### Variables
+| Name | Value |
+|---|---|
+| `R2_PUBLIC_URL` | Public base URL without trailing slash (e.g. `https://dl.vexel-os.org`) |
+| `R2_REGION` *(optional)* | S3 region; defaults to `auto` for Cloudflare R2 (set e.g. `fsn1` for Hetzner) |
+
+---
+
+## 3. Cutting a Release
+
+### Automatic (Tag Push)
+```bash
+git tag -a v0.1.0 -m "VEXEL OS v0.1.0"
+git push origin v0.1.0
+```
+- Tags with a hyphen (e.g. `v0.1.0-rc1`) are automatically marked as **Pre-release** and do not overwrite `latest.json`.
+- Stable tags (e.g. `v0.1.0`) also update `https://<R2_PUBLIC_URL>/latest.json` with version, URLs, file sizes, and SHA256 hashes.
+
+### Manual (`workflow_dispatch`)
+In GitHub → **Actions → Release VEXEL OS ISOs → Run workflow**, you can pick:
+- `tag` (e.g. `v0.1.0-rc1`)
+- `variants`: `both`, `offline`, or `online`
+- `draft` / `prerelease` flags
+
+---
+
+## 4. Bucket Layout
+
+```text
+s3://<R2_BUCKET>/
+├── latest.json
+└── releases/
+    └── v0.1.0/
+        ├── vexel-os-v0.1.0-x86_64-linux.iso
+        ├── vexel-os-online-v0.1.0-x86_64-linux.iso
+        └── SHA256SUMS
+```
+
+> **Storage tip (R2 10 GB Free Tier):** One release with both ISOs uses ~5.5 GiB. Delete older release folders in R2 when archiving to stay inside the 10 GB free tier (egress/downloads are always free).
