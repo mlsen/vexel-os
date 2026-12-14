@@ -56,5 +56,12 @@ in
       services.thermald.enable = lib.mkIf isX86 (lib.mkDefault true);
       services.fwupd.enable = lib.mkDefault true;
     })
+
+    # Biometric fingerprint reader support (greetd login + vexel-lock)
+    (lib.mkIf cfg.hardware.fingerprint {
+      services.fprintd.enable = lib.mkDefault true;
+      security.pam.services.greetd.fprintAuth = lib.mkDefault true;
+      security.pam.services.vexel-lock.fprintAuth = lib.mkDefault true;
+    })
   ]);
 }

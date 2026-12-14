@@ -8,6 +8,9 @@
     ./branding.nix
     ./greeter.nix
     ./hardware.nix
+    ./hibernation.nix
+    ./security.nix
+    ./snapshots.nix
     ./profiles/desktop.nix
     ./profiles/dev.nix
     ./profiles/gaming.nix
@@ -112,6 +115,101 @@
         type = lib.types.bool;
         default = false;
         description = "Enable laptop power, thermal, and firmware optimizations (upower, power-profiles-daemon, thermald, fwupd).";
+      };
+
+      fingerprint = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable fprintd biometric fingerprint authentication for greetd login and vexel-lock.";
+      };
+
+      nixosHardwareProfile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "lenovo-thinkpad-t14-amd-gen2";
+        description = "Optional nixos-hardware module attribute name auto-detected from DMI or chosen manually.";
+      };
+    };
+
+    snapshots = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable periodic Btrfs Snapper snapshots of /home with automatic timeline cleanup.";
+      };
+
+      hourlyLimit = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 12;
+        description = "Number of hourly /home snapshots retained.";
+      };
+
+      dailyLimit = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 7;
+        description = "Number of daily /home snapshots retained.";
+      };
+
+      weeklyLimit = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 4;
+        description = "Number of weekly /home snapshots retained.";
+      };
+
+      monthlyLimit = lib.mkOption {
+        type = lib.types.ints.unsigned;
+        default = 3;
+        description = "Number of monthly /home snapshots retained.";
+      };
+    };
+
+    security = {
+      tpm2 = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Enable TPM2 tooling and systemd-initrd support for automatic LUKS2 unlocking.";
+        };
+      };
+
+      secureBoot = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "Enable Secure Boot tooling (sbctl + bootspec) for signed UEFI boot.";
+        };
+      };
+    };
+
+    hibernation = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Configure a dedicated swapfile and suspend-then-hibernate defaults.";
+      };
+
+      swapFile = lib.mkOption {
+        type = lib.types.str;
+        default = "/swap/swapfile";
+        description = "Path to the hibernation swapfile (placed on the @swap Btrfs subvolume by vexel-install).";
+      };
+
+      swapSizeMb = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 16384;
+        description = "Size of the hibernation swapfile in MiB.";
+      };
+
+      resumeDevice = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional block device path for kernel hibernation resume (boot.resumeDevice).";
+      };
+
+      resumeOffset = lib.mkOption {
+        type = lib.types.nullOr lib.types.ints.unsigned;
+        default = null;
+        description = "Optional physical file offset for Btrfs swapfile resume (resume_offset= kernel param).";
       };
     };
 
