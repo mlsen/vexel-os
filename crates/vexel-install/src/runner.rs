@@ -197,6 +197,7 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
         ("vexel-os", "vexel-os"),
         ("vexel-os/nixpkgs", "nixpkgs"),
         ("vexel-os/vexel-de", "vexel-de"),
+        ("vexel-os/vexel-de/crane", "crane"),
         ("vexel-os/disko", "disko"),
         ("vexel-os/nixos-hardware", "nixos-hardware"),
     ];
@@ -565,6 +566,7 @@ mod tests {
         fs::create_dir_all(fake_inputs.join("vexel-os")).unwrap();
         fs::create_dir_all(fake_inputs.join("disko")).unwrap();
         fs::create_dir_all(fake_inputs.join("vexel-de")).unwrap();
+        fs::create_dir_all(fake_inputs.join("crane")).unwrap();
 
         let plan = InstallPlan {
             host_name: "thinkpad".into(),
@@ -580,6 +582,7 @@ mod tests {
         assert!(args.contains(&"vexel-os/nixpkgs".to_string()));
         assert!(args.contains(&"vexel-os/disko".to_string()));
         assert!(args.contains(&"vexel-os/vexel-de".to_string()));
+        assert!(args.contains(&"vexel-os/vexel-de/crane".to_string()));
         assert!(!args.contains(&"vexel-os/nixos-hardware".to_string()));
 
         let _ = fs::remove_dir_all(&fake_inputs);

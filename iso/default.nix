@@ -13,6 +13,7 @@ let
     path = nixpkgs.outPath;
   };
   vexelTools = self.packages.${system}.vexel-os-tools;
+  crane = vexel-de.inputs.crane;
 
   liveVexelKdl = pkgs.writeText "vexel-os-live.kdl" ''
     // VEXEL OS Live-Installer Session Configuration
@@ -75,6 +76,7 @@ let
     inputs = {
       nixpkgs = "${nixpkgs}";
       vexel-de = "${vexel-de}";
+      crane = "${crane}";
       vexel-os = "${self}";
       disko = "${disko}";
       nixos-hardware = "${nixos-hardware}";
@@ -107,6 +109,7 @@ in
       pkgs.nixos-install-tools
       nixpkgs
       vexel-de
+      crane
       self
       disko
       nixos-hardware
@@ -151,6 +154,7 @@ in
   environment.etc = lib.mkIf offline {
     "vexel-os/offline-inputs/nixpkgs".source = nixpkgs;
     "vexel-os/offline-inputs/vexel-de".source = vexel-de;
+    "vexel-os/offline-inputs/crane".source = crane;
     "vexel-os/offline-inputs/vexel-os".source = self;
     "vexel-os/offline-inputs/disko".source = disko;
     "vexel-os/offline-inputs/nixos-hardware".source = nixos-hardware;
