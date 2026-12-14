@@ -236,6 +236,15 @@ impl FilesystemChoice {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartitionMode {
+    EraseDisk,
+    ExistingPartitions {
+        esp_partition: String,
+        root_partition: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct InstallPlan {
     pub host_name: String,
@@ -247,8 +256,13 @@ pub struct InstallPlan {
     pub theme: String,
 
     pub disk_device: String,
+    pub partition_mode: PartitionMode,
     pub filesystem: FilesystemChoice,
     pub encrypt_luks: bool,
+    pub enable_snapshots: bool,
+    pub enable_hibernation: bool,
+    pub swap_size_mb: u32,
+    pub enable_tpm2: bool,
 
     pub username: String,
     pub full_name: String,
@@ -257,6 +271,8 @@ pub struct InstallPlan {
 
     pub gpu: GpuVendor,
     pub laptop: bool,
+    pub enable_fingerprint: bool,
+    pub nixos_hardware_profile: Option<String>,
     pub profile_desktop: bool,
     pub profile_dev: bool,
     pub profile_gaming: bool,
@@ -278,8 +294,13 @@ impl Default for InstallPlan {
             theme: "catppuccin-frappe".into(),
 
             disk_device: "/dev/nvme0n1".into(),
+            partition_mode: PartitionMode::EraseDisk,
             filesystem: FilesystemChoice::Btrfs,
             encrypt_luks: false,
+            enable_snapshots: true,
+            enable_hibernation: false,
+            swap_size_mb: 16384,
+            enable_tpm2: false,
 
             username: "ml".into(),
             full_name: "VEXEL User".into(),
@@ -288,6 +309,8 @@ impl Default for InstallPlan {
 
             gpu: GpuVendor::Auto,
             laptop: false,
+            enable_fingerprint: false,
+            nixos_hardware_profile: None,
             profile_desktop: true,
             profile_dev: false,
             profile_gaming: false,
@@ -486,7 +509,19 @@ fn run_hasher(program: &str, args: &[&str], secret: &str) -> Result<String, Stri
 pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     validate_hostname(&plan.host_name)?;
     validate_username(&plan.username)?;
-    validate_device_path(&plan.disk_device)?;
+    match &plan.partition_mode {
+        PartitionMode::EraseDisk => validate_device_path(&plan.disk_device)?,
+        PartitionMode::ExistingPartitions {
+            esp_partition,
+            root_partition,
+        } => {
+            validate_device_path(esp_partition)?;
+            validate_device_path(root_partition)?;
+            if esp_partition.trim() == root_partition.trim() {
+                return Err("ESP and root partitions must be different devices".into());
+            }
+        }
+    }
 
     let host = plan.host_name.trim();
     let user = plan.username.trim();
@@ -502,6 +537,35 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         "x86_64-linux"
     };
 
+    let hw_profile = plan
+        .nixos_hardware_profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(prof) = hw_profile {
+        validate_pkg_attr(prof)?;
+    }
+
+    let use_disko = matches!(plan.partition_mode, PartitionMode::EraseDisk);
+    let hw_input_line = if hw_profile.is_some() {
+        "\n    nixos-hardware.follows = \"vexel-os/nixos-hardware\";"
+    } else {
+        ""
+    };
+    let hw_output_arg = if hw_profile.is_some() {
+        ", nixos-hardware"
+    } else {
+        ""
+    };
+    let disko_module_line = if use_disko {
+        "\n        disko.nixosModules.disko"
+    } else {
+        ""
+    };
+    let hw_module_line = hw_profile
+        .map(|p| format!("\n        nixos-hardware.nixosModules.\"{}\"", escape_nix_str(p)))
+        .unwrap_or_default();
+
     let flake_nix = format!(
         r#"{{
   description = "VEXEL OS system configuration for {host}";
@@ -511,15 +575,14 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     # Follow vexel-os's tested nixpkgs & disko revisions so prebuilt binaries from
     # https://vexel-os.cachix.org always match without local Rust recompilation.
     nixpkgs.follows = "vexel-os/nixpkgs";
-    disko.follows = "vexel-os/disko";
+    disko.follows = "vexel-os/disko";{hw_input_line}
   }};
 
-  outputs = {{ self, nixpkgs, vexel-os, disko, ... }}: {{
+  outputs = {{ self, nixpkgs, vexel-os, disko{hw_output_arg}, ... }}: {{
     nixosConfigurations."{host_esc}" = nixpkgs.lib.nixosSystem {{
       system = "{target_system}";
       modules = [
-        vexel-os.nixosModules.vexel-os
-        disko.nixosModules.disko
+        vexel-os.nixosModules.vexel-os{disko_module_line}{hw_module_line}
         ./configuration.nix
       ];
     }};
@@ -529,6 +592,10 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         host = host,
         host_esc = escape_nix_str(host),
         target_system = target_system,
+        hw_input_line = hw_input_line,
+        hw_output_arg = hw_output_arg,
+        disko_module_line = disko_module_line,
+        hw_module_line = hw_module_line,
     );
 
     let auto_login_nix = if plan.auto_login {
@@ -592,13 +659,44 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         "{ pkgs, ... }:"
     };
 
+    let disko_import_line = if use_disko {
+        "\n    ./disko.nix"
+    } else {
+        ""
+    };
+    let hw_fp_line = if plan.enable_fingerprint {
+        "\n      fingerprint = true;"
+    } else {
+        ""
+    };
+    let hw_profile_line = hw_profile
+        .map(|p| format!("\n      nixosHardwareProfile = \"{}\";", escape_nix_str(p)))
+        .unwrap_or_default();
+    let snapshots_block = if plan.enable_snapshots && plan.filesystem == FilesystemChoice::Btrfs {
+        "\n\n    snapshots.enable = true;"
+    } else {
+        ""
+    };
+    let tpm2_block = if plan.enable_tpm2 {
+        "\n    security.tpm2.enable = true;"
+    } else {
+        ""
+    };
+    let hibernation_block = if plan.enable_hibernation {
+        format!(
+            "\n    hibernation = {{\n      enable = true;\n      swapSizeMb = {};\n    }};",
+            plan.swap_size_mb.max(2048)
+        )
+    } else {
+        String::new()
+    };
+
     let configuration_nix = format!(
         r#"# /etc/nixos/configuration.nix — Generated by vexel-install
 {header_args}
 {{
   imports = [
-    ./hardware-configuration.nix
-    ./disko.nix
+    ./hardware-configuration.nix{disko_import_line}
     ./vexel-managed.nix
   ];
 
@@ -616,7 +714,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
 
     hardware = {{
       gpu = "{gpu}";
-      laptop = {laptop};
+      laptop = {laptop};{hw_fp_line}{hw_profile_line}
     }};
 
     profiles = {{
@@ -628,7 +726,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     greeter = {{
       enable = true;
       autoLoginUser = {auto_login};
-    }};
+    }};{snapshots_block}{tpm2_block}{hibernation_block}
   }};
 {unfree_block}{extra_pkgs_block}
   users.users."{user}" = {{
@@ -642,6 +740,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
 }}
 "#,
         header_args = header_args,
+        disko_import_line = disko_import_line,
         host = escape_nix_str(host),
         tz = escape_nix_str(&plan.time_zone),
         locale = escape_nix_str(&plan.locale),
@@ -651,10 +750,15 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         theme = escape_nix_str(&plan.theme),
         gpu = plan.gpu.as_nix_str(),
         laptop = plan.laptop,
+        hw_fp_line = hw_fp_line,
+        hw_profile_line = hw_profile_line,
         p_desktop = plan.profile_desktop,
         p_dev = plan.profile_dev,
         p_gaming = plan.profile_gaming,
         auto_login = auto_login_nix,
+        snapshots_block = snapshots_block,
+        tpm2_block = tpm2_block,
+        hibernation_block = hibernation_block,
         unfree_block = unfree_block,
         extra_pkgs_block = extra_pkgs_block,
         user = escape_nix_str(user),
@@ -663,7 +767,17 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         sv = escape_nix_str(&plan.state_version),
     );
 
-    let disko_nix = render_disko_nix(&plan.disk_device, plan.filesystem, plan.encrypt_luks);
+    let disko_nix = if use_disko {
+        render_disko_nix_full(
+            &plan.disk_device,
+            plan.filesystem,
+            plan.encrypt_luks,
+            plan.enable_hibernation,
+            DEFAULT_LUKS_KEYFILE,
+        )
+    } else {
+        "# Dual-boot / existing partitions mode — filesystems managed by hardware-configuration.nix\n{ ... }: {}\n".to_string()
+    };
 
     let vexel_managed_nix = "\
 # Reserved for declarative GUI overrides from vexel-settings and vexel-store.
@@ -681,6 +795,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     })
 }
 
+#[allow(dead_code)]
 pub fn render_disko_nix(
     device: &str,
     fs_choice: FilesystemChoice,
@@ -689,37 +804,60 @@ pub fn render_disko_nix(
     render_disko_nix_with_keyfile(device, fs_choice, encrypt_luks, DEFAULT_LUKS_KEYFILE)
 }
 
+#[allow(dead_code)]
 pub fn render_disko_nix_with_keyfile(
     device: &str,
     fs_choice: FilesystemChoice,
     encrypt_luks: bool,
     keyfile_path: &str,
 ) -> String {
+    render_disko_nix_full(device, fs_choice, encrypt_luks, false, keyfile_path)
+}
+
+pub fn render_disko_nix_full(
+    device: &str,
+    fs_choice: FilesystemChoice,
+    encrypt_luks: bool,
+    hibernation: bool,
+    keyfile_path: &str,
+) -> String {
     let dev = escape_nix_str(device.trim());
     let keyfile = escape_nix_str(keyfile_path.trim());
-    let fs_block = match fs_choice {
-        FilesystemChoice::Btrfs => r#"{
+    let swap_subvol = if hibernation {
+        r#"
+                "/@swap" = {
+                  mountpoint = "/swap";
+                  mountOptions = [ "noatime" ];
+                };"#
+    } else {
+        ""
+    };
+    let btrfs_block = format!(
+        r#"{{
               type = "btrfs";
               extraArgs = [ "-f" ];
-              subvolumes = {
-                "/@" = {
+              subvolumes = {{
+                "/@" = {{
                   mountpoint = "/";
                   mountOptions = [ "compress=zstd" "noatime" "space_cache=v2" ];
-                };
-                "/@home" = {
+                }};
+                "/@home" = {{
                   mountpoint = "/home";
                   mountOptions = [ "compress=zstd" "noatime" "space_cache=v2" ];
-                };
-                "/@nix" = {
+                }};
+                "/@nix" = {{
                   mountpoint = "/nix";
                   mountOptions = [ "compress=zstd" "noatime" "space_cache=v2" ];
-                };
-                "/@log" = {
+                }};
+                "/@log" = {{
                   mountpoint = "/var/log";
                   mountOptions = [ "compress=zstd" "noatime" "space_cache=v2" ];
-                };
-              };
-            }"#,
+                }};{swap_subvol}
+              }};
+            }}"#
+    );
+    let fs_block = match fs_choice {
+        FilesystemChoice::Btrfs => btrfs_block.as_str(),
         FilesystemChoice::Ext4 => r#"{
               type = "filesystem";
               format = "ext4";
@@ -902,5 +1040,49 @@ mod tests {
             ..Default::default()
         };
         assert!(generate_config(&bad).is_err());
+    }
+
+    #[test]
+    fn emits_nixos_hardware_snapshots_tpm2_hibernation_and_dual_boot() {
+        let plan = InstallPlan {
+            nixos_hardware_profile: Some("lenovo-thinkpad-t14-amd-gen4".into()),
+            enable_snapshots: true,
+            enable_hibernation: true,
+            swap_size_mb: 16384,
+            enable_tpm2: true,
+            enable_fingerprint: true,
+            encrypt_luks: true,
+            ..Default::default()
+        };
+        let cfg = generate_config(&plan).unwrap();
+        assert!(cfg.flake_nix.contains("nixos-hardware.follows = \"vexel-os/nixos-hardware\";"));
+        assert!(cfg.flake_nix.contains("nixos-hardware.nixosModules.\"lenovo-thinkpad-t14-amd-gen4\""));
+        assert!(cfg.configuration_nix.contains("snapshots.enable = true;"));
+        assert!(cfg.configuration_nix.contains("security.tpm2.enable = true;"));
+        assert!(cfg.configuration_nix.contains("fingerprint = true;"));
+        assert!(cfg.configuration_nix.contains("hibernation = {"));
+        assert!(cfg.disko_nix.contains("\"/@swap\""));
+
+        // Dual-boot existing partitions mode omits disko import
+        let dual = InstallPlan {
+            partition_mode: PartitionMode::ExistingPartitions {
+                esp_partition: "/dev/nvme0n1p1".into(),
+                root_partition: "/dev/nvme0n1p5".into(),
+            },
+            ..Default::default()
+        };
+        let dcfg = generate_config(&dual).unwrap();
+        assert!(!dcfg.flake_nix.contains("disko.nixosModules.disko"));
+        assert!(!dcfg.configuration_nix.contains("./disko.nix"));
+
+        // Reject identical ESP and root partition
+        let bad_dual = InstallPlan {
+            partition_mode: PartitionMode::ExistingPartitions {
+                esp_partition: "/dev/nvme0n1p1".into(),
+                root_partition: "/dev/nvme0n1p1".into(),
+            },
+            ..Default::default()
+        };
+        assert!(generate_config(&bad_dual).is_err());
     }
 }

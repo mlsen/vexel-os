@@ -80,6 +80,14 @@ impl DiskInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal: u8,
+    pub secured: bool,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct SystemProbe {
     pub is_uefi: bool,
@@ -93,6 +101,11 @@ pub struct SystemProbe {
     pub gpu_description: String,
     pub memory_gib: f32,
     pub cpu_model: String,
+    pub dmi_model: String,
+    pub detected_hw_profile: Option<String>,
+    pub has_tpm2: bool,
+    pub has_fingerprint: bool,
+    pub wifi_networks: Vec<WifiNetwork>,
     pub disks: Vec<DiskInfo>,
 }
 
@@ -109,6 +122,10 @@ impl SystemProbe {
         let (gpu_vendor, gpu_description) = detect_gpu();
         let memory_gib = detect_memory_gib();
         let cpu_model = detect_cpu_model();
+        let (dmi_model, detected_hw_profile) = detect_dmi_and_hw_profile(gpu_vendor);
+        let has_tpm2 = Path::new("/dev/tpmrm0").exists() || Path::new("/dev/tpm0").exists();
+        let has_fingerprint = detect_fingerprint_reader();
+        let wifi_networks = scan_wifi_networks();
         let disks = detect_disks().unwrap_or_default();
 
         Self {
@@ -123,6 +140,11 @@ impl SystemProbe {
             gpu_description,
             memory_gib,
             cpu_model,
+            dmi_model,
+            detected_hw_profile,
+            has_tpm2,
+            has_fingerprint,
+            wifi_networks,
             disks,
         }
     }
@@ -522,9 +544,328 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn read_dmi_field(field: &str) -> String {
+    fs::read_to_string(format!("/sys/class/dmi/id/{field}"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Match DMI vendor/family/product strings against verified `nixos-hardware.nixosModules.*` names.
+pub fn match_nixos_hardware_profile(
+    vendor: &str,
+    family: &str,
+    product: &str,
+    gpu: GpuVendor,
+) -> Option<&'static str> {
+    let v = vendor.to_ascii_lowercase();
+    let f = family.to_ascii_lowercase();
+    let p = product.to_ascii_lowercase();
+    let all = format!("{v} {f} {p}");
+
+    if all.contains("framework") {
+        if all.contains("16") {
+            if all.contains("ai 300") || all.contains("ai300") {
+                return Some(if gpu == GpuVendor::Nvidia {
+                    "framework-16-amd-ai-300-series-nvidia"
+                } else {
+                    "framework-16-amd-ai-300-series"
+                });
+            }
+            return Some("framework-16-7040-amd");
+        }
+        if all.contains("amd") || all.contains("7040") {
+            return Some("framework-13-7040-amd");
+        }
+        if all.contains("13th") {
+            return Some("framework-13th-gen-intel");
+        }
+        if all.contains("12th") {
+            return Some("framework-12th-gen-intel");
+        }
+    }
+
+    if all.contains("thinkpad") {
+        if all.contains("t14s") {
+            if all.contains("gen 4") && gpu == GpuVendor::Amd {
+                return Some("lenovo-thinkpad-t14s-amd-gen4");
+            }
+            if all.contains("gen 1") && gpu == GpuVendor::Amd {
+                return Some("lenovo-thinkpad-t14s-amd-gen1");
+            }
+            return Some("lenovo-thinkpad-t14s");
+        }
+        if all.contains("p14s") {
+            if gpu == GpuVendor::Amd {
+                if all.contains("gen 6") {
+                    return Some("lenovo-thinkpad-p14s-amd-gen6");
+                }
+                if all.contains("gen 5") {
+                    return Some("lenovo-thinkpad-p14s-amd-gen5");
+                }
+                if all.contains("gen 4") {
+                    return Some("lenovo-thinkpad-p14s-amd-gen4");
+                }
+                if all.contains("gen 3") {
+                    return Some("lenovo-thinkpad-p14s-amd-gen3");
+                }
+                if all.contains("gen 2") {
+                    return Some("lenovo-thinkpad-p14s-amd-gen2");
+                }
+                return Some("lenovo-thinkpad-p14s-amd-gen1");
+            } else {
+                if all.contains("gen 5") {
+                    return Some("lenovo-thinkpad-p14s-intel-gen5");
+                }
+                if all.contains("gen 3") {
+                    return Some("lenovo-thinkpad-p14s-intel-gen3");
+                }
+                return Some("lenovo-thinkpad-p14s-intel-gen2");
+            }
+        }
+        if all.contains("t14") {
+            if gpu == GpuVendor::Amd {
+                if all.contains("gen 5") {
+                    return Some("lenovo-thinkpad-t14-amd-gen5");
+                }
+                if all.contains("gen 4") {
+                    return Some("lenovo-thinkpad-t14-amd-gen4");
+                }
+                if all.contains("gen 3") {
+                    return Some("lenovo-thinkpad-t14-amd-gen3");
+                }
+                if all.contains("gen 2") {
+                    return Some("lenovo-thinkpad-t14-amd-gen2");
+                }
+                return Some("lenovo-thinkpad-t14-amd-gen1");
+            }
+            if all.contains("gen 6") {
+                return Some("lenovo-thinkpad-t14-intel-gen6");
+            }
+            if all.contains("gen 1") {
+                return Some(if gpu == GpuVendor::Nvidia {
+                    "lenovo-thinkpad-t14-intel-gen1-nvidia"
+                } else {
+                    "lenovo-thinkpad-t14-intel-gen1"
+                });
+            }
+            return Some("lenovo-thinkpad-t14");
+        }
+        if all.contains("x1 carbon") || all.contains("x1 ") {
+            if all.contains("12th") || all.contains("gen 12") {
+                return Some("lenovo-thinkpad-x1-12th-gen");
+            }
+            if all.contains("11th") || all.contains("gen 11") {
+                return Some("lenovo-thinkpad-x1-11th-gen");
+            }
+            if all.contains("10th") || all.contains("gen 10") {
+                return Some("lenovo-thinkpad-x1-10th-gen");
+            }
+            return Some("lenovo-thinkpad-x1");
+        }
+        if all.contains("p1 ") || all.ends_with("p1") {
+            if all.contains("gen 5") {
+                return Some(if gpu == GpuVendor::Nvidia {
+                    "lenovo-thinkpad-p1-gen5-nvidia"
+                } else {
+                    "lenovo-thinkpad-p1-gen5"
+                });
+            }
+            if all.contains("gen 3") {
+                return Some("lenovo-thinkpad-p1-gen3");
+            }
+            return Some("lenovo-thinkpad-p1");
+        }
+    }
+
+    if all.contains("xps") {
+        for (model, attr) in [
+            ("9315", "dell-xps-13-9315"),
+            ("9310", "dell-xps-13-9310"),
+            ("9300", "dell-xps-13-9300"),
+            ("7390", "dell-xps-13-7390"),
+            ("9370", "dell-xps-13-9370"),
+            ("9360", "dell-xps-13-9360"),
+            ("9350", "dell-xps-13-9350"),
+        ] {
+            if all.contains(model) {
+                return Some(attr);
+            }
+        }
+        for (model, base, nv) in [
+            ("9530", "dell-xps-15-9530", "dell-xps-15-9530-nvidia"),
+            ("9520", "dell-xps-15-9520", "dell-xps-15-9520-nvidia"),
+            ("9510", "dell-xps-15-9510", "dell-xps-15-9510-nvidia"),
+            ("9500", "dell-xps-15-9500", "dell-xps-15-9500-nvidia"),
+            ("7590", "dell-xps-15-7590", "dell-xps-15-7590-nvidia"),
+        ] {
+            if all.contains(model) {
+                return Some(if gpu == GpuVendor::Nvidia { nv } else { base });
+            }
+        }
+    }
+
+    if all.contains("zephyrus") {
+        if all.contains("ga402") {
+            return Some("asus-zephyrus-ga402");
+        }
+        if all.contains("ga401") {
+            return Some("asus-zephyrus-ga401");
+        }
+        if all.contains("ga503") {
+            return Some("asus-zephyrus-ga503");
+        }
+        if all.contains("gu603") {
+            return Some("asus-zephyrus-gu603h");
+        }
+    }
+
+    if all.contains("rog ally") || all.contains("rc71l") {
+        return Some("asus-ally-rc71l");
+    }
+
+    None
+}
+
+fn detect_dmi_and_hw_profile(gpu: GpuVendor) -> (String, Option<String>) {
+    let vendor = read_dmi_field("sys_vendor");
+    let family = read_dmi_field("product_family");
+    let product = read_dmi_field("product_name");
+    let label = [vendor.as_str(), family.as_str(), product.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("to be filled by o.e.m."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let profile = match_nixos_hardware_profile(&vendor, &family, &product, gpu).map(str::to_string);
+    (label, profile)
+}
+
+fn detect_fingerprint_reader() -> bool {
+    // Check common USB fingerprint reader vendors (Goodix 27c6, Synaptics 06cb, Elan 04f3, Validity 138a)
+    let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let prod = fs::read_to_string(entry.path().join("product"))
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if prod.contains("fingerprint") || prod.contains("fprint") || prod.contains("touchstrip") {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn parse_nmcli_wifi_list(raw: &str) -> Vec<WifiNetwork> {
+    let mut nets: Vec<WifiNetwork> = Vec::new();
+    for line in raw.lines() {
+        let parts: Vec<&str> = line.split(':').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let ssid = parts[0].trim();
+        if ssid.is_empty() || ssid == "--" {
+            continue;
+        }
+        let signal = parts[1].trim().parse::<u8>().unwrap_or(0);
+        let security = parts[2].trim();
+        let active = parts[3].trim() == "yes";
+        let secured = !security.is_empty() && security != "--";
+        if let Some(existing) = nets.iter_mut().find(|n| n.ssid == ssid) {
+            if signal > existing.signal {
+                existing.signal = signal;
+            }
+            existing.active |= active;
+        } else {
+            nets.push(WifiNetwork {
+                ssid: ssid.to_string(),
+                signal,
+                secured,
+                active,
+            });
+        }
+    }
+    nets.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| b.signal.cmp(&a.signal)));
+    nets
+}
+
+pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
+    let Ok(out) = Command::new("nmcli")
+        .args(["-t", "-f", "SSID,SIGNAL,SECURITY,ACTIVE", "dev", "wifi", "list"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_nmcli_wifi_list(&String::from_utf8_lossy(&out.stdout))
+}
+
+pub fn connect_wifi_network(ssid: &str, password: Option<&str>) -> Result<String, String> {
+    let mut cmd = Command::new("nmcli");
+    cmd.args(["dev", "wifi", "connect", ssid]);
+    if let Some(pw) = password.filter(|p| !p.is_empty()) {
+        cmd.args(["password", pw]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("nmcli invocation failed: {e}"))?;
+    if out.status.success() {
+        Ok(format!("Connected to {ssid}"))
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("Failed to connect to {ssid}")
+        } else {
+            err
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_nixos_hardware_profiles_from_dmi() {
+        assert_eq!(
+            match_nixos_hardware_profile(
+                "LENOVO",
+                "ThinkPad T14 Gen 4",
+                "21K3001AGE",
+                GpuVendor::Amd
+            ),
+            Some("lenovo-thinkpad-t14-amd-gen4")
+        );
+        assert_eq!(
+            match_nixos_hardware_profile(
+                "Framework",
+                "Laptop 13",
+                "AMD Ryzen 7040Series",
+                GpuVendor::Amd
+            ),
+            Some("framework-13-7040-amd")
+        );
+        assert_eq!(
+            match_nixos_hardware_profile("Dell Inc.", "XPS", "XPS 15 9520", GpuVendor::Nvidia),
+            Some("dell-xps-15-9520-nvidia")
+        );
+        assert_eq!(
+            match_nixos_hardware_profile("QEMU", "Standard PC", "Q35", GpuVendor::Auto),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_nmcli_wifi_list_deduplicated_and_sorted() {
+        let raw = "CafeWifi:62:WPA2:no\nHomeNet:88:WPA2:yes\nCafeWifi:75:WPA2:no\n:90::no\n";
+        let nets = parse_nmcli_wifi_list(raw);
+        assert_eq!(nets.len(), 2);
+        assert_eq!(nets[0].ssid, "HomeNet");
+        assert!(nets[0].active);
+        assert_eq!(nets[1].ssid, "CafeWifi");
+        assert_eq!(nets[1].signal, 75);
+    }
 
     #[test]
     fn lsblk_parser_filters_loop_and_marks_boot_usb_protected() {

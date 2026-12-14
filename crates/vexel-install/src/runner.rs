@@ -8,7 +8,8 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use crate::generator::{
-    generate_config, hash_password_for_nixos, render_disko_nix_with_keyfile, InstallPlan,
+    generate_config, hash_password_for_nixos, render_disko_nix_full, FilesystemChoice,
+    InstallPlan, PartitionMode,
 };
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -473,56 +474,183 @@ fn run_installation_blocking(
     let staging = PrivateStagingDir::create()?;
     let staging_dir = staging.path();
 
-    let (staging_disko_content, _luks_guard) = if plan.encrypt_luks {
-        let key_path = staging_dir.join("luks.key");
-        let guard = SecretKeyFile::write_secure(&key_path, luks_passphrase.as_str())?;
-        drop(luks_passphrase);
-        let disko_content = render_disko_nix_with_keyfile(
-            &plan.disk_device,
-            plan.filesystem,
-            true,
-            &key_path.display().to_string(),
-        );
-        (disko_content, Some(guard))
-    } else {
-        drop(luks_passphrase);
-        (generated.disko_nix.clone(), None)
+    let use_disko = matches!(plan.partition_mode, PartitionMode::EraseDisk);
+    let _luks_guard = match &plan.partition_mode {
+        PartitionMode::EraseDisk => {
+            let (staging_disko_content, guard) = if plan.encrypt_luks {
+                let key_path = staging_dir.join("luks.key");
+                let guard = SecretKeyFile::write_secure(&key_path, luks_passphrase.as_str())?;
+                drop(luks_passphrase);
+                let disko_content = render_disko_nix_full(
+                    &plan.disk_device,
+                    plan.filesystem,
+                    true,
+                    plan.enable_hibernation,
+                    &key_path.display().to_string(),
+                );
+                (disko_content, Some(guard))
+            } else {
+                drop(luks_passphrase);
+                (generated.disko_nix.clone(), None)
+            };
+
+            let staging_disko = staging_dir.join("disko-run.nix");
+            fs::write(&staging_disko, &staging_disko_content)
+                .map_err(|e| format!("failed to write {}: {e}", staging_disko.display()))?;
+
+            // Step 1: Partition, format & mount target disk with disko
+            let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
+            let (disko_args, disko_env) =
+                build_disko_args_and_env(plan, &staging_disko, offline_inputs_dir);
+            stream_command(tx, "disko", &disko_args, &disko_env, true)?;
+
+            // Step 2: Generate hardware-configuration.nix without filesystems (disko owns mounts)
+            let _ = tx.send(RunnerEvent::Phase(InstallPhase::GeneratingHardwareConfig));
+            stream_command(
+                tx,
+                "nixos-generate-config",
+                &[
+                    "--no-filesystems".into(),
+                    "--root".into(),
+                    "/mnt".into(),
+                ],
+                &[],
+                true,
+            )?;
+            guard
+        }
+        PartitionMode::ExistingPartitions {
+            esp_partition,
+            root_partition,
+        } => {
+            drop(luks_passphrase);
+            let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
+            let _ = tx.send(RunnerEvent::Log(format!(
+                "Dual-boot mode: formatting {} ({}) and preserving ESP {}",
+                root_partition,
+                plan.filesystem.label(),
+                esp_partition
+            )));
+            match plan.filesystem {
+                FilesystemChoice::Btrfs => {
+                    stream_command(
+                        tx,
+                        "mkfs.btrfs",
+                        &["-f".into(), "-L".into(), "vexel-root".into(), root_partition.clone()],
+                        &[],
+                        true,
+                    )?;
+                    stream_command(
+                        tx,
+                        "mount",
+                        &[root_partition.clone(), "/mnt".into()],
+                        &[],
+                        true,
+                    )?;
+                    let mut subvols = vec!["/@", "/@home", "/@nix", "/@log"];
+                    if plan.enable_hibernation {
+                        subvols.push("/@swap");
+                    }
+                    for sv in &subvols {
+                        stream_command(
+                            tx,
+                            "btrfs",
+                            &["subvolume".into(), "create".into(), format!("/mnt{sv}")],
+                            &[],
+                            true,
+                        )?;
+                    }
+                    stream_command(tx, "umount", &["/mnt".into()], &[], true)?;
+                    stream_command(
+                        tx,
+                        "mount",
+                        &[
+                            "-o".into(),
+                            "subvol=@,compress=zstd,noatime".into(),
+                            root_partition.clone(),
+                            "/mnt".into(),
+                        ],
+                        &[],
+                        true,
+                    )?;
+                    for (mp, opts) in [
+                        ("/mnt/home", "subvol=@home,compress=zstd,noatime"),
+                        ("/mnt/nix", "subvol=@nix,compress=zstd,noatime"),
+                        ("/mnt/var/log", "subvol=@log,compress=zstd,noatime"),
+                    ] {
+                        stream_command(tx, "mkdir", &["-p".into(), mp.into()], &[], true)?;
+                        stream_command(
+                            tx,
+                            "mount",
+                            &["-o".into(), opts.into(), root_partition.clone(), mp.into()],
+                            &[],
+                            true,
+                        )?;
+                    }
+                    if plan.enable_hibernation {
+                        stream_command(tx, "mkdir", &["-p".into(), "/mnt/swap".into()], &[], true)?;
+                        stream_command(
+                            tx,
+                            "mount",
+                            &[
+                                "-o".into(),
+                                "subvol=@swap,noatime".into(),
+                                root_partition.clone(),
+                                "/mnt/swap".into(),
+                            ],
+                            &[],
+                            true,
+                        )?;
+                    }
+                }
+                FilesystemChoice::Ext4 => {
+                    stream_command(
+                        tx,
+                        "mkfs.ext4",
+                        &["-F".into(), "-L".into(), "vexel-root".into(), root_partition.clone()],
+                        &[],
+                        true,
+                    )?;
+                    stream_command(
+                        tx,
+                        "mount",
+                        &[root_partition.clone(), "/mnt".into()],
+                        &[],
+                        true,
+                    )?;
+                }
+            }
+            stream_command(tx, "mkdir", &["-p".into(), "/mnt/boot".into()], &[], true)?;
+            stream_command(
+                tx,
+                "mount",
+                &[esp_partition.clone(), "/mnt/boot".into()],
+                &[],
+                true,
+            )?;
+
+            // Generate hardware-configuration.nix WITH filesystems for existing partitions
+            let _ = tx.send(RunnerEvent::Phase(InstallPhase::GeneratingHardwareConfig));
+            stream_command(
+                tx,
+                "nixos-generate-config",
+                &["--root".into(), "/mnt".into()],
+                &[],
+                true,
+            )?;
+            None
+        }
     };
-
-    let staging_disko = staging_dir.join("disko-run.nix");
-    fs::write(&staging_disko, &staging_disko_content)
-        .map_err(|e| format!("failed to write {}: {e}", staging_disko.display()))?;
-
-    // Step 1: Partition, format & mount target disk with disko
-    let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
-    let (disko_args, disko_env) =
-        build_disko_args_and_env(plan, &staging_disko, offline_inputs_dir);
-    stream_command(tx, "disko", &disko_args, &disko_env, true)?;
-
-    // Step 2: Generate hardware-configuration.nix without filesystems (disko owns mounts)
-    let _ = tx.send(RunnerEvent::Phase(InstallPhase::GeneratingHardwareConfig));
-    stream_command(
-        tx,
-        "nixos-generate-config",
-        &[
-            "--no-filesystems".into(),
-            "--root".into(),
-            "/mnt".into(),
-        ],
-        &[],
-        true,
-    )?;
 
     // Step 3: Stage /mnt/etc/nixos/{flake.nix,configuration.nix,disko.nix,vexel-managed.nix}
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::WritingNixConfig));
     generated.write_to_dir(staging_dir, None)?;
 
-    let install_files = [
-        "flake.nix",
-        "configuration.nix",
-        "disko.nix",
-        "vexel-managed.nix",
-    ];
+    let install_files: Vec<&str> = if use_disko {
+        vec!["flake.nix", "configuration.nix", "disko.nix", "vexel-managed.nix"]
+    } else {
+        vec!["flake.nix", "configuration.nix", "vexel-managed.nix"]
+    };
     for name in install_files {
         stream_command(
             tx,

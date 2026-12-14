@@ -44,9 +44,9 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::generator::{generate_config, FilesystemChoice, InstallPlan};
+use crate::generator::{generate_config, FilesystemChoice, InstallPlan, PartitionMode};
 use crate::generator::OPTIONAL_APPS;
-use crate::probe::SystemProbe;
+use crate::probe::{connect_wifi_network, scan_wifi_networks, SystemProbe};
 use crate::runner::{spawn_installation, RunnerEvent};
 use crate::ui::{
     render_installer, ActiveField, DropdownKind, HitAction, WizardState, WizardStep, KB_PRESETS,
@@ -337,6 +337,81 @@ impl InstallerApp {
                 self.wizard.plan.offline_mode = !self.wizard.plan.offline_mode;
                 self.dirty = true;
             }
+            HitAction::RescanWifi => {
+                self.wizard.probe.wifi_networks = scan_wifi_networks();
+                self.wizard.wifi_status = None;
+                self.dirty = true;
+            }
+            HitAction::SelectWifi(idx) => {
+                if let Some(net) = self.wizard.probe.wifi_networks.get(idx).cloned() {
+                    if !net.secured {
+                        match connect_wifi_network(&net.ssid, None) {
+                            Ok(msg) => {
+                                self.wizard.wifi_status = Some(msg);
+                                self.wizard.probe.network_online = true;
+                                self.wizard.probe.wifi_networks = scan_wifi_networks();
+                            }
+                            Err(err) => self.wizard.wifi_status = Some(err),
+                        }
+                        self.wizard.selected_wifi_ssid = None;
+                    } else {
+                        self.wizard.selected_wifi_ssid = Some(net.ssid);
+                        self.wizard.wifi_pass_input.set_text("");
+                        self.wizard.focus_field(Some(ActiveField::WifiPass));
+                    }
+                    self.dirty = true;
+                }
+            }
+            HitAction::ConnectWifi => {
+                if let Some(ssid) = self.wizard.selected_wifi_ssid.clone() {
+                    let pw = self.wizard.wifi_pass_input.text().to_string();
+                    match connect_wifi_network(&ssid, Some(&pw)) {
+                        Ok(msg) => {
+                            self.wizard.wifi_status = Some(msg);
+                            self.wizard.probe.network_online = true;
+                            self.wizard.plan.offline_mode = false;
+                            self.wizard.probe.wifi_networks = scan_wifi_networks();
+                            self.wizard.selected_wifi_ssid = None;
+                            self.wizard.focus_field(None);
+                        }
+                        Err(err) => {
+                            self.wizard.wifi_status = Some(err);
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            HitAction::SetPartModeErase => {
+                self.wizard.plan.partition_mode = PartitionMode::EraseDisk;
+                self.dirty = true;
+            }
+            HitAction::SetPartModeDualBoot => {
+                self.wizard.plan.encrypt_luks = false;
+                self.wizard.sync_dual_boot_partitions();
+                self.dirty = true;
+            }
+            HitAction::SelectEspPart(idx) => {
+                self.wizard.selected_esp_idx = Some(idx);
+                self.wizard.sync_dual_boot_partitions();
+                self.dirty = true;
+            }
+            HitAction::SelectRootPart(idx) => {
+                self.wizard.selected_root_idx = Some(idx);
+                self.wizard.sync_dual_boot_partitions();
+                self.dirty = true;
+            }
+            HitAction::ToggleSnapshots => {
+                self.wizard.plan.enable_snapshots = !self.wizard.plan.enable_snapshots;
+                self.dirty = true;
+            }
+            HitAction::ToggleHibernation => {
+                self.wizard.plan.enable_hibernation = !self.wizard.plan.enable_hibernation;
+                self.dirty = true;
+            }
+            HitAction::ToggleTpm2 => {
+                self.wizard.plan.enable_tpm2 = !self.wizard.plan.enable_tpm2;
+                self.dirty = true;
+            }
             HitAction::SelectDisk(idx) => {
                 if let Some(d) = self.wizard.probe.disks.get(idx) {
                     if !d.is_boot_medium {
@@ -373,6 +448,19 @@ impl InstallerApp {
             }
             HitAction::ToggleLaptop => {
                 self.wizard.plan.laptop = !self.wizard.plan.laptop;
+                self.dirty = true;
+            }
+            HitAction::ToggleFingerprint => {
+                self.wizard.plan.enable_fingerprint = !self.wizard.plan.enable_fingerprint;
+                self.dirty = true;
+            }
+            HitAction::ToggleNixosHwProfile => {
+                if self.wizard.plan.nixos_hardware_profile.is_some() {
+                    self.wizard.plan.nixos_hardware_profile = None;
+                } else {
+                    self.wizard.plan.nixos_hardware_profile =
+                        self.wizard.probe.detected_hw_profile.clone();
+                }
                 self.dirty = true;
             }
             HitAction::ToggleProfileDev => {
@@ -415,6 +503,7 @@ impl InstallerApp {
             }
             HitAction::TogglePasswordEye(field) => {
                 match field {
+                    ActiveField::WifiPass => self.wizard.wifi_pass_input.toggle_reveal(),
                     ActiveField::LuksPass => self.wizard.luks_pass_input.toggle_reveal(),
                     ActiveField::LuksConfirm => self.wizard.luks_confirm_input.toggle_reveal(),
                     ActiveField::UserPass => self.wizard.user_pass_input.toggle_reveal(),

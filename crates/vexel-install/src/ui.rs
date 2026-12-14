@@ -5,9 +5,9 @@ use vexel_ui::{draw_spinner, render_theme_wallpaper, Canvas, Color, TextAlign, T
 
 use crate::generator::{
     generate_config, validate_device_path, validate_hostname, validate_password_pair,
-    validate_username, FilesystemChoice, InstallPlan, OPTIONAL_APPS,
+    validate_username, FilesystemChoice, InstallPlan, PartitionMode, OPTIONAL_APPS,
 };
-use crate::probe::{format_bytes, GpuVendor, SystemProbe};
+use crate::probe::{format_bytes, GpuVendor, PartitionInfo, SystemProbe};
 use crate::runner::InstallPhase;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +66,7 @@ pub enum DropdownKind {
 pub enum ActiveField {
     DropdownFilter,
     KbTest,
+    WifiPass,
     LuksPass,
     LuksConfirm,
     Hostname,
@@ -96,12 +97,22 @@ pub enum HitAction {
 
     // Step 2: System check
     ToggleOfflineMode,
+    RescanWifi,
+    SelectWifi(usize),
+    ConnectWifi,
 
     // Step 3: Disk
+    SetPartModeErase,
+    SetPartModeDualBoot,
     SelectDisk(usize),
+    SelectEspPart(usize),
+    SelectRootPart(usize),
     SetFsBtrfs,
     SetFsExt4,
     ToggleEncrypt,
+    ToggleSnapshots,
+    ToggleHibernation,
+    ToggleTpm2,
 
     // Step 4: User
     ToggleAutoLogin,
@@ -109,6 +120,8 @@ pub enum HitAction {
     // Step 5: Hardware & Profiles
     SetGpu(GpuVendor),
     ToggleLaptop,
+    ToggleFingerprint,
+    ToggleNixosHwProfile,
     ToggleProfileDev,
     ToggleProfileGaming,
     ToggleExtraApp(usize),
@@ -293,6 +306,11 @@ pub struct WizardState {
 
     pub active_field: Option<ActiveField>,
     pub kb_test_input: TextInput,
+    pub selected_wifi_ssid: Option<String>,
+    pub wifi_pass_input: TextInput,
+    pub wifi_status: Option<String>,
+    pub selected_esp_idx: Option<usize>,
+    pub selected_root_idx: Option<usize>,
     pub luks_pass_input: TextInput,
     pub luks_confirm_input: TextInput,
     pub hostname_input: TextInput,
@@ -325,6 +343,11 @@ impl WizardState {
             ..Default::default()
         };
 
+        plan.nixos_hardware_profile = probe.detected_hw_profile.clone();
+        plan.enable_fingerprint = probe.has_fingerprint;
+        plan.enable_tpm2 = probe.has_tpm2 && plan.encrypt_luks;
+        plan.swap_size_mb = ((probe.memory_gib.ceil() as u32).clamp(4, 64)) * 1024;
+
         let selected_disk_idx = probe
             .disks
             .iter()
@@ -335,6 +358,23 @@ impl WizardState {
             plan.disk_device.clear();
         }
 
+        let all_parts: Vec<&PartitionInfo> = probe
+            .disks
+            .iter()
+            .filter(|d| !d.is_boot_medium)
+            .flat_map(|d| d.partitions.iter())
+            .collect();
+        let selected_esp_idx = all_parts.iter().position(|p| {
+            p.fstype
+                .as_deref()
+                .map(|f| f.eq_ignore_ascii_case("vfat") || f.eq_ignore_ascii_case("fat32"))
+                .unwrap_or(false)
+        });
+        let selected_root_idx = all_parts
+            .iter()
+            .enumerate()
+            .position(|(i, _)| Some(i) != selected_esp_idx);
+
         let german = vexel_i18n::current_locale()
             .to_ascii_lowercase()
             .starts_with("de");
@@ -344,6 +384,8 @@ impl WizardState {
             "en_US.UTF-8".into()
         };
 
+        let mut wifi_pass = TextInput::new_password();
+        wifi_pass.focused = false;
         let mut luks_pass = TextInput::new_password();
         luks_pass.focused = false;
         let mut luks_confirm = TextInput::new_password();
@@ -382,6 +424,11 @@ impl WizardState {
             dropdown_highlight: 0,
             active_field: None,
             kb_test_input: kb_test,
+            selected_wifi_ssid: None,
+            wifi_pass_input: wifi_pass,
+            wifi_status: None,
+            selected_esp_idx,
+            selected_root_idx,
             luks_pass_input: luks_pass,
             luks_confirm_input: luks_confirm,
             hostname_input,
@@ -423,6 +470,7 @@ impl WizardState {
         self.active_field = target;
         self.dropdown_filter.focused = target == Some(ActiveField::DropdownFilter);
         self.kb_test_input.focused = target == Some(ActiveField::KbTest);
+        self.wifi_pass_input.focused = target == Some(ActiveField::WifiPass);
         self.luks_pass_input.focused = target == Some(ActiveField::LuksPass);
         self.luks_confirm_input.focused = target == Some(ActiveField::LuksConfirm);
         self.hostname_input.focused = target == Some(ActiveField::Hostname);
@@ -436,6 +484,7 @@ impl WizardState {
         match self.active_field? {
             ActiveField::DropdownFilter => Some(&mut self.dropdown_filter),
             ActiveField::KbTest => Some(&mut self.kb_test_input),
+            ActiveField::WifiPass => Some(&mut self.wifi_pass_input),
             ActiveField::LuksPass => Some(&mut self.luks_pass_input),
             ActiveField::LuksConfirm => Some(&mut self.luks_confirm_input),
             ActiveField::Hostname => Some(&mut self.hostname_input),
@@ -546,7 +595,62 @@ impl WizardState {
         self.focus_field(Some(next));
     }
 
+    pub fn installable_partitions(&self) -> Vec<&PartitionInfo> {
+        self.probe
+            .disks
+            .iter()
+            .filter(|d| !d.is_boot_medium)
+            .flat_map(|d| d.partitions.iter())
+            .collect()
+    }
+
+    pub fn sync_dual_boot_partitions(&mut self) {
+        let parts: Vec<String> = self
+            .installable_partitions()
+            .into_iter()
+            .map(|p| p.path.clone())
+            .collect();
+        let esp = self
+            .selected_esp_idx
+            .and_then(|i| parts.get(i))
+            .cloned()
+            .unwrap_or_default();
+        let root = self
+            .selected_root_idx
+            .and_then(|i| parts.get(i))
+            .cloned()
+            .unwrap_or_default();
+        self.plan.partition_mode = PartitionMode::ExistingPartitions {
+            esp_partition: esp,
+            root_partition: root,
+        };
+    }
+
     fn validate_disk_selection(&self) -> Result<(), String> {
+        if let PartitionMode::ExistingPartitions {
+            esp_partition,
+            root_partition,
+        } = &self.plan.partition_mode
+        {
+            if esp_partition.is_empty() || root_partition.is_empty() {
+                return Err(if self.german {
+                    "Bitte eine EFI-Partition (ESP) und eine Ziel-Root-Partition auswählen.".into()
+                } else {
+                    "Please select both an EFI System Partition (ESP) and a target root partition."
+                        .into()
+                });
+            }
+            if esp_partition == root_partition {
+                return Err(if self.german {
+                    "ESP- und Root-Partition müssen unterschiedlich sein.".into()
+                } else {
+                    "ESP and root partition must be different.".into()
+                });
+            }
+            validate_device_path(esp_partition)?;
+            validate_device_path(root_partition)?;
+            return Ok(());
+        }
         let Some(idx) = self.selected_disk_idx else {
             return Err(if self.german {
                 "Bitte ein Ziel-Laufwerk auswählen.".into()
@@ -1284,10 +1388,20 @@ pub fn render_installer(
                 (
                     true,
                     if de { "Hardware-Erkennung" } else { "Detected Hardware" },
-                    format!(
-                        "{} · {:.0} GiB RAM · GPU: {}",
-                        state.probe.cpu_model, state.probe.memory_gib, state.probe.gpu_description
-                    ),
+                    if state.probe.dmi_model.is_empty() {
+                        format!(
+                            "{} · {:.0} GiB RAM · GPU: {}",
+                            state.probe.cpu_model, state.probe.memory_gib, state.probe.gpu_description
+                        )
+                    } else {
+                        format!(
+                            "{} · {} · {:.0} GiB RAM · GPU: {}",
+                            state.probe.dmi_model,
+                            state.probe.cpu_model,
+                            state.probe.memory_gib,
+                            state.probe.gpu_description
+                        )
+                    },
                 ),
             ];
 
@@ -1331,16 +1445,16 @@ pub fn render_installer(
             }
 
             if state.probe.offline_ready {
-                let off_r = UiRect::new(cx, y + 8.0 * scale, cw, 38.0 * scale);
+                let off_r = UiRect::new(cx, y + 4.0 * scale, cw, 34.0 * scale);
                 draw_checkbox_row(
                     canvas,
                     text_engine,
                     off_r,
                     state.plan.offline_mode,
                     if de {
-                        "Offline-Installation erzwingen (nutzt vorgebautes ISO-Closure ohne Downloads)"
+                        "Offline-Installation erzwingen (vorgebautes ISO-Closure ohne Downloads)"
                     } else {
-                        "Force offline installation (uses bundled ISO closure without downloads)"
+                        "Force offline installation (bundled ISO closure without downloads)"
                     },
                     hovered == Some(HitAction::ToggleOfflineMode),
                     scale,
@@ -1353,6 +1467,165 @@ pub fn render_installer(
                     c_accent_txt,
                 );
                 hits.push((off_r, HitAction::ToggleOfflineMode));
+                y += 44.0 * scale;
+            }
+
+            // Inline Wi-Fi Quick-Connect panel (helpful when installing Dev/Gaming/NVIDIA on laptops)
+            let wifi_hdr_y = y + 4.0 * scale;
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                wifi_hdr_y,
+                cw - 110.0 * scale,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "WLAN-Schnellverbindung (optional)" } else { "Quick Wi-Fi Connect (optional)" },
+            );
+            let scan_r = UiRect::new(cx + cw - 104.0 * scale, wifi_hdr_y - 4.0 * scale, 104.0 * scale, 24.0 * scale);
+            draw_secondary_btn(
+                canvas,
+                text_engine,
+                scan_r,
+                if de { "↻ WLAN scannen" } else { "↻ Scan Wi-Fi" },
+                hovered == Some(HitAction::RescanWifi),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_text,
+            );
+            hits.push((scan_r, HitAction::RescanWifi));
+            y = wifi_hdr_y + 24.0 * scale;
+
+            if state.probe.wifi_networks.is_empty() {
+                text_engine.draw_text(
+                    canvas,
+                    if de {
+                        "Keine WLAN-Netzwerke gefunden (oder LAN bereits aktiv)."
+                    } else {
+                        "No Wi-Fi networks found (or Ethernet is already active)."
+                    },
+                    cx as i32,
+                    y as i32,
+                    cw as i32,
+                    (20.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 11.5 * scale,
+                        color: c_muted,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+            } else {
+                let chip_gap = 6.0 * scale;
+                let chip_w = (cw - chip_gap * 3.0) / 4.0;
+                let chip_h = 30.0 * scale;
+                for (i, net) in state.probe.wifi_networks.iter().take(4).enumerate() {
+                    let r = UiRect::new(cx + i as f32 * (chip_w + chip_gap), y, chip_w, chip_h);
+                    let selected = state.selected_wifi_ssid.as_deref() == Some(net.ssid.as_str());
+                    let bg = if net.active {
+                        c_ok.with_alpha(36)
+                    } else if selected {
+                        c_accent.with_alpha(36)
+                    } else if hovered == Some(HitAction::SelectWifi(i)) {
+                        c_surface_alt
+                    } else {
+                        c_surface
+                    };
+                    let bdr = if net.active {
+                        c_ok
+                    } else if selected {
+                        c_accent
+                    } else {
+                        c_border
+                    };
+                    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
+                    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, 1.0 * scale, bdr);
+                    let lock = if net.secured { "🔒 " } else { "" };
+                    let lbl = format!("{}{} ({}%)", lock, net.ssid, net.signal);
+                    text_engine.draw_text_ellipsized(
+                        canvas,
+                        &lbl,
+                        (r.x + 8.0 * scale) as i32,
+                        r.y as i32,
+                        (r.w - 16.0 * scale) as i32,
+                        r.h as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.0 * scale,
+                            bold: net.active || selected,
+                            color: c_text,
+                            align: TextAlign::Left,
+                            ..Default::default()
+                        },
+                    );
+                    hits.push((r, HitAction::SelectWifi(i)));
+                }
+                y += chip_h + 8.0 * scale;
+
+                if let Some(ref ssid) = state.selected_wifi_ssid {
+                    let btn_w = 104.0 * scale;
+                    let pass_r = UiRect::new(cx, y, cw - btn_w - 8.0 * scale, 32.0 * scale);
+                    let conn_r = UiRect::new(cx + cw - btn_w, y, btn_w, 32.0 * scale);
+                    let ph = if de {
+                        format!("WLAN-Passwort für {ssid}")
+                    } else {
+                        format!("Wi-Fi password for {ssid}")
+                    };
+                    let d = state.wifi_pass_input.render(
+                        canvas,
+                        text_engine,
+                        pass_r.x,
+                        pass_r.y,
+                        pass_r.w,
+                        pass_r.h,
+                        scale,
+                        theme,
+                        &ph,
+                        12.0 * scale,
+                        None,
+                    );
+                    hits.push((pass_r, HitAction::FocusField(ActiveField::WifiPass)));
+                    if let Some(eye) = d.action_rect {
+                        hits.push((eye, HitAction::TogglePasswordEye(ActiveField::WifiPass)));
+                    }
+                    draw_secondary_btn(
+                        canvas,
+                        text_engine,
+                        conn_r,
+                        if de { "Verbinden" } else { "Connect" },
+                        hovered == Some(HitAction::ConnectWifi),
+                        scale,
+                        ui_font,
+                        c_accent,
+                        c_accent.with_alpha(220),
+                        c_accent,
+                        c_accent_txt,
+                    );
+                    hits.push((conn_r, HitAction::ConnectWifi));
+                    y += 38.0 * scale;
+                }
+                if let Some(ref st) = state.wifi_status {
+                    text_engine.draw_text_ellipsized(
+                        canvas,
+                        st,
+                        cx as i32,
+                        y as i32,
+                        cw as i32,
+                        (18.0 * scale) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.0 * scale,
+                            color: c_text_sec,
+                            align: TextAlign::Left,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
         }
 
@@ -1375,8 +1648,130 @@ pub fn render_installer(
                 },
             );
 
-            let mut y = cy_top + 66.0 * scale;
-            if state.probe.disks.is_empty() {
+            let mut y = cy_top + 60.0 * scale;
+            // Partitioning mode toggle: Erase Whole Disk (disko) vs Dual-Boot (Existing Partitions)
+            let is_dual = matches!(state.plan.partition_mode, PartitionMode::ExistingPartitions { .. });
+            let mode_w = (cw - 10.0 * scale) * 0.5;
+            let mode_h = 30.0 * scale;
+            let erase_r = UiRect::new(cx, y, mode_w, mode_h);
+            let dual_r = UiRect::new(cx + mode_w + 10.0 * scale, y, mode_w, mode_h);
+            draw_secondary_btn(
+                canvas,
+                text_engine,
+                erase_r,
+                if de { "Ganze Festplatte (disko)" } else { "Erase Entire Disk (disko)" },
+                hovered == Some(HitAction::SetPartModeErase),
+                scale,
+                ui_font,
+                if !is_dual { c_accent } else { c_surface },
+                c_surface_alt,
+                if !is_dual { c_accent } else { c_border },
+                if !is_dual { c_accent_txt } else { c_text },
+            );
+            draw_secondary_btn(
+                canvas,
+                text_engine,
+                dual_r,
+                if de { "Dual-Boot (Bestehende Partitionen)" } else { "Dual-Boot (Existing Partitions)" },
+                hovered == Some(HitAction::SetPartModeDualBoot),
+                scale,
+                ui_font,
+                if is_dual { c_accent } else { c_surface },
+                c_surface_alt,
+                if is_dual { c_accent } else { c_border },
+                if is_dual { c_accent_txt } else { c_text },
+            );
+            hits.push((erase_r, HitAction::SetPartModeErase));
+            hits.push((dual_r, HitAction::SetPartModeDualBoot));
+            y += mode_h + 10.0 * scale;
+
+            if is_dual {
+                let parts = state.installable_partitions();
+                if parts.is_empty() {
+                    text_engine.draw_text(
+                        canvas,
+                        if de {
+                            "Keine vorhandenen Partitionen gefunden — nutze „Ganze Festplatte“."
+                        } else {
+                            "No existing partitions detected — use 'Erase Entire Disk'."
+                        },
+                        cx as i32,
+                        y as i32,
+                        cw as i32,
+                        (24.0 * scale) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 12.5 * scale,
+                            color: c_warn,
+                            align: TextAlign::Left,
+                            ..Default::default()
+                        },
+                    );
+                    y += 32.0 * scale;
+                } else {
+                    let col_w = (cw - 12.0 * scale) * 0.5;
+                    draw_section_label(
+                        canvas,
+                        text_engine,
+                        cx,
+                        y,
+                        col_w,
+                        scale,
+                        ui_font,
+                        c_muted,
+                        if de { "Vorhandene EFI-Partition (/boot, unformatiert)" } else { "Existing EFI Partition (/boot, kept)" },
+                    );
+                    draw_section_label(
+                        canvas,
+                        text_engine,
+                        cx + col_w + 12.0 * scale,
+                        y,
+                        col_w,
+                        scale,
+                        ui_font,
+                        c_muted,
+                        if de { "Ziel-Root-Partition (/, wird formatiert)" } else { "Target Root Partition (/, formatted)" },
+                    );
+                    y += 18.0 * scale;
+                    for (pi, part) in parts.iter().take(4).enumerate() {
+                        let fs_lbl = part.fstype.as_deref().unwrap_or("raw");
+                        let lbl = format!("{} · {} ({})", part.path, format_bytes(part.size_bytes), fs_lbl);
+                        let esp_r = UiRect::new(cx, y, col_w, 28.0 * scale);
+                        let root_r = UiRect::new(cx + col_w + 12.0 * scale, y, col_w, 28.0 * scale);
+                        let esp_sel = state.selected_esp_idx == Some(pi);
+                        let root_sel = state.selected_root_idx == Some(pi);
+                        draw_secondary_btn(
+                            canvas,
+                            text_engine,
+                            esp_r,
+                            &lbl,
+                            hovered == Some(HitAction::SelectEspPart(pi)),
+                            scale,
+                            ui_font,
+                            if esp_sel { c_accent.with_alpha(40) } else { c_surface },
+                            c_surface_alt,
+                            if esp_sel { c_accent } else { c_border },
+                            c_text,
+                        );
+                        draw_secondary_btn(
+                            canvas,
+                            text_engine,
+                            root_r,
+                            &lbl,
+                            hovered == Some(HitAction::SelectRootPart(pi)),
+                            scale,
+                            ui_font,
+                            if root_sel { c_accent.with_alpha(40) } else { c_surface },
+                            c_surface_alt,
+                            if root_sel { c_accent } else { c_border },
+                            c_text,
+                        );
+                        hits.push((esp_r, HitAction::SelectEspPart(pi)));
+                        hits.push((root_r, HitAction::SelectRootPart(pi)));
+                        y += 32.0 * scale;
+                    }
+                }
+            } else if state.probe.disks.is_empty() {
                 text_engine.draw_text(
                     canvas,
                     if de { "Keine Laufwerke gefunden." } else { "No storage disks detected." },
@@ -1553,7 +1948,70 @@ pub fn render_installer(
                 c_accent_txt,
             );
             hits.push((enc_r, HitAction::ToggleEncrypt));
-            y += 46.0 * scale;
+            y += 42.0 * scale;
+
+            // Compact storage feature toggles: Btrfs /home Snapshots · Hibernation (@swap) · TPM2 Auto-Unlock
+            let opt_gap = 8.0 * scale;
+            let opt_w = (cw - opt_gap * 2.0) / 3.0;
+            let opt_h = 32.0 * scale;
+            let snap_r = UiRect::new(cx, y, opt_w, opt_h);
+            let hib_r = UiRect::new(cx + opt_w + opt_gap, y, opt_w, opt_h);
+            let tpm_r = UiRect::new(cx + (opt_w + opt_gap) * 2.0, y, opt_w, opt_h);
+
+            draw_checkbox_row(
+                canvas,
+                text_engine,
+                snap_r,
+                state.plan.enable_snapshots && state.plan.filesystem == FilesystemChoice::Btrfs,
+                "Btrfs /home Snapshots",
+                hovered == Some(HitAction::ToggleSnapshots),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_accent_txt,
+            );
+            hits.push((snap_r, HitAction::ToggleSnapshots));
+
+            draw_checkbox_row(
+                canvas,
+                text_engine,
+                hib_r,
+                state.plan.enable_hibernation,
+                if de { "Ruhezustand (@swap)" } else { "Hibernation (@swap)" },
+                hovered == Some(HitAction::ToggleHibernation),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_accent_txt,
+            );
+            hits.push((hib_r, HitAction::ToggleHibernation));
+
+            draw_checkbox_row(
+                canvas,
+                text_engine,
+                tpm_r,
+                state.plan.enable_tpm2,
+                "TPM2 Auto-Unlock",
+                hovered == Some(HitAction::ToggleTpm2),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_accent_txt,
+            );
+            hits.push((tpm_r, HitAction::ToggleTpm2));
+            y += opt_h + 10.0 * scale;
 
             if state.plan.encrypt_luks {
                 let half = (cw - 12.0 * scale) * 0.5;
@@ -1747,7 +2205,58 @@ pub fn render_installer(
                 c_accent_txt,
             );
             hits.push((lap_r, HitAction::ToggleLaptop));
-            y += 42.0 * scale;
+            y += 38.0 * scale;
+
+            // Optional nixos-hardware auto-detected profile & biometric fingerprint row
+            let sub_gap = 10.0 * scale;
+            let hw_w = (cw - sub_gap) * 0.62;
+            let fp_w = cw - hw_w - sub_gap;
+            let hw_r = UiRect::new(cx, y, hw_w, 30.0 * scale);
+            let fp_r = UiRect::new(cx + hw_w + sub_gap, y, fp_w, 30.0 * scale);
+            let hw_label = if let Some(ref prof) = state.probe.detected_hw_profile {
+                format!("nixos-hardware: {prof}")
+            } else if de {
+                "nixos-hardware: Generisch (kein Spezial-Profil nötig)".to_string()
+            } else {
+                "nixos-hardware: Generic (no quirks module needed)".to_string()
+            };
+            draw_checkbox_row(
+                canvas,
+                text_engine,
+                hw_r,
+                state.plan.nixos_hardware_profile.is_some(),
+                &hw_label,
+                hovered == Some(HitAction::ToggleNixosHwProfile),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_accent_txt,
+            );
+            if state.probe.detected_hw_profile.is_some() {
+                hits.push((hw_r, HitAction::ToggleNixosHwProfile));
+            }
+            draw_checkbox_row(
+                canvas,
+                text_engine,
+                fp_r,
+                state.plan.enable_fingerprint,
+                if de { "Fingerabdruck (fprintd)" } else { "Fingerprint (fprintd)" },
+                hovered == Some(HitAction::ToggleFingerprint),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_accent,
+                c_text,
+                c_accent_txt,
+            );
+            hits.push((fp_r, HitAction::ToggleFingerprint));
+            y += 38.0 * scale;
 
             // Row 2: 3 side-by-side Software Profile cards with clear summary of included stack
             draw_section_label(
@@ -3252,6 +3761,11 @@ mod tests {
             gpu_description: "Intel UHD Graphics 620".into(),
             memory_gib: 16.0,
             cpu_model: "Intel Core i7-8565U".into(),
+            dmi_model: "LENOVO ThinkPad T14 Gen 4".into(),
+            detected_hw_profile: Some("lenovo-thinkpad-t14-amd-gen4".into()),
+            has_tpm2: true,
+            has_fingerprint: true,
+            wifi_networks: vec![],
             disks: vec![
                 DiskInfo {
                     name: "nvme0n1".into(),
