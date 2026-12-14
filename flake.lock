@@ -1,5 +1,20 @@
 {
   "nodes": {
+    "crane": {
+      "locked": {
+        "lastModified": 1796168165,
+        "narHash": "sha256-YWX0RjFUUEPLpV0YAtHc9YNWkcR8Y7RDJ97E5Dmo5gE=",
+        "owner": "ipetkov",
+        "repo": "crane",
+        "rev": "5b11710bb76ad7a97764dc630775a89d34d8c019",
+        "type": "github"
+      },
+      "original": {
+        "owner": "ipetkov",
+        "repo": "crane",
+        "type": "github"
+      }
+    },
     "disko": {
       "inputs": {
         "nixpkgs": [
@@ -66,16 +81,17 @@
     },
     "vexel-de": {
       "inputs": {
+        "crane": "crane",
         "nixpkgs": [
           "nixpkgs"
         ]
       },
       "locked": {
-        "lastModified": 1797227636,
-        "narHash": "sha256-vzDt19p7kBJ1Cpg/XWMUAgMI9mebZiCgz06wq57T/dM=",
+        "lastModified": 1797260702,
+        "narHash": "sha256-wNFNt9r1q6eh0Dp3vPmhOjjH8WSHJoyYsejBtIE/zDA=",
         "owner": "mlsen",
         "repo": "vexel-de",
-        "rev": "2ec7c9dc775a0921ceaadb9f8b0f31674818f947",
+        "rev": "b9d4fc278acb31368d4ab5d3c97f3e671050a4ae",
         "type": "github"
       },
       "original": {
