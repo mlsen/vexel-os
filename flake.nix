@@ -160,6 +160,7 @@
         in
         base // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           iso = self.nixosConfigurations.vexel-iso.config.system.build.isoImage;
+          iso-online = self.nixosConfigurations.vexel-iso-online.config.system.build.isoImage;
         });
 
       checks = forAllSystems (pkgs: {
@@ -222,12 +223,39 @@
         ext4-luks = ./disko/ext4-luks.nix;
       };
 
-      # Bootable VEXEL OS Live-/Installer-ISO with bundled offline base closure & flake inputs
+      # Bootable VEXEL OS Offline Live-/Installer-ISO (bundled base closure & flake inputs)
       nixosConfigurations.vexel-iso = nixpkgs.lib.nixosSystem {
         system = "x86_64-linux";
         modules = [
           (import ./iso/default.nix {
             inherit self nixpkgs vexel-de disko nixos-hardware;
+            offline = true;
+            devSsh = false;
+          })
+        ];
+      };
+
+      # Bootable VEXEL OS Online Live-/Installer-ISO (compact, fetches packages from cache.nixos.org + Cachix)
+      nixosConfigurations.vexel-iso-online = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          (import ./iso/default.nix {
+            inherit self nixpkgs vexel-de disko nixos-hardware;
+            offline = false;
+            devSsh = false;
+          })
+        ];
+      };
+
+      # Fast-compression Dev/VM Live-ISO with key-only SSH debugging for `nix run .#install-vm`
+      nixosConfigurations.vexel-iso-vm = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          (import ./iso/default.nix {
+            inherit self nixpkgs vexel-de disko nixos-hardware;
+            offline = true;
+            devSsh = true;
+            squashfsCompression = "zstd -Xcompression-level 6";
           })
         ];
       };
@@ -237,7 +265,7 @@
           pkgs = nixpkgs.legacyPackages.x86_64-linux;
           vmRunner = import ./iso/install-vm.nix {
             inherit pkgs;
-            isoPackage = self.packages.x86_64-linux.iso;
+            isoPackage = self.nixosConfigurations.vexel-iso-vm.config.system.build.isoImage;
           };
         in
         {

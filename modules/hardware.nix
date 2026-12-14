@@ -11,9 +11,10 @@ in
       hardware.cpu.intel.updateMicrocode = lib.mkIf isX86 (lib.mkDefault true);
       hardware.cpu.amd.updateMicrocode = lib.mkIf isX86 (lib.mkDefault true);
 
+      # 32-bit graphics stack (~700 MiB of 32-bit Mesa/LLVM) is enabled by profiles.gaming
       hardware.graphics = {
         enable = lib.mkDefault true;
-        enable32Bit = lib.mkIf isX86 (lib.mkDefault true);
+        enable32Bit = lib.mkDefault false;
       };
     }
 

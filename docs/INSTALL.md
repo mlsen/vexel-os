@@ -35,6 +35,10 @@ Useful flags:
 
 1. Build the ISO:
    ```bash
+   # Compact Online Live-ISO (fetches packages from cache.nixos.org + vexel-os.cachix.org)
+   nix build .#iso-online
+
+   # Or: Full Offline Live-ISO (pre-bundles Base Desktop closure for 100% offline installs)
    nix build .#iso
    ```
 2. Identify your USB drive carefully (`lsblk -o NAME,SIZE,TRAN,MODEL,MOUNTPOINTS`):

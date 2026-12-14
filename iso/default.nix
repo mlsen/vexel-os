@@ -1,4 +1,8 @@
-{ self, nixpkgs, vexel-de, disko, nixos-hardware }:
+{ self, nixpkgs, vexel-de, disko, nixos-hardware
+, offline ? true
+, devSsh ? false
+, squashfsCompression ? "zstd -Xcompression-level 15"
+}:
 { config, lib, pkgs, modulesPath, ... }:
 let
   system = pkgs.stdenv.hostPlatform.system;
@@ -79,14 +83,20 @@ in
     self.nixosModules.vexel-os
   ];
 
-  image.fileName = lib.mkDefault "vexel-os-${config.system.nixos.release}-${system}.iso";
+  # Flake-only distro: drop the legacy ~207 MiB NixOS channel bundled by installation-cd-minimal.nix
+  system.installer.channel.enable = false;
+
+  image.baseName = lib.mkForce "vexel-os-${lib.optionalString (!offline) "online-"}${config.system.nixos.release}-${system}";
 
   isoImage = {
-    edition = "vexel-os";
-    squashfsCompression = "zstd -Xcompression-level 6";
+    edition = if offline then "vexel-os" else "vexel-os-online";
+    volumeID = lib.mkForce "VEXEL-OS-${lib.optionalString (!offline) "ONLINE-"}${config.system.nixos.release}";
+    inherit squashfsCompression;
 
-    # Bundle canonical base closure + disko + installer tools + flake inputs for 100% offline installs
-    storeContents = [
+    # In offline builds, bundle canonical base closure + disko + flake inputs for 100% offline installs.
+    # In online builds (`offline = false`), vexel-install auto-detects the missing offline inputs and
+    # installs online via cache.nixos.org + vexel-os.cachix.org while reusing the Live-ISO store.
+    storeContents = lib.optionals offline [
       baseClosure.config.system.build.toplevel
       baseClosure.config.system.build.destroyFormatMount
       diskoPkg
@@ -133,8 +143,8 @@ in
   networking.wireless.enable = lib.mkForce false;
   networking.networkmanager.enable = true;
 
-  # Stage exact offline flake inputs so `vexel-install` can run `nixos-install --offline`
-  environment.etc = {
+  # Stage exact offline flake inputs when `offline = true` so `vexel-install` can run `nixos-install --offline`
+  environment.etc = lib.mkIf offline {
     "vexel-os/offline-inputs/nixpkgs".source = nixpkgs;
     "vexel-os/offline-inputs/vexel-de".source = vexel-de;
     "vexel-os/offline-inputs/vexel-os".source = self;
@@ -154,7 +164,7 @@ in
     initialHashedPassword = lib.mkForce null;
     password = "vexel";
     extraGroups = [ "wheel" "video" "render" "input" "audio" "networkmanager" ];
-    openssh.authorizedKeys.keys = [
+    openssh.authorizedKeys.keys = lib.optionals devSsh [
       "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID/mqA86HcC6TkuUJUd+53IJFt9IYka6WgtI7LIuUsrU ml@mlsn.me"
     ];
   };
@@ -169,10 +179,10 @@ in
     });
   '';
 
-  # SSH server (key-only) for install-vm debugging and remote log inspection (ssh -p 2222 nixos@127.0.0.1)
+  # SSH server (key-only) enabled only for install-vm debugging (ssh -p 2222 nixos@127.0.0.1)
   services.openssh = {
-    enable = true;
-    settings = {
+    enable = lib.mkForce devSsh;
+    settings = lib.mkIf devSsh {
       PasswordAuthentication = false;
       KbdInteractiveAuthentication = false;
       PermitRootLogin = "no";

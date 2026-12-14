@@ -12,6 +12,8 @@ in
       enable32Bit = lib.mkIf isX86 true;
     };
 
+    services.pipewire.alsa.support32Bit = lib.mkIf isX86 (lib.mkDefault true);
+
     programs.steam = lib.mkIf isX86 {
       enable = lib.mkDefault true;
       remotePlay.openFirewall = lib.mkDefault true;

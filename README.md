@@ -38,6 +38,11 @@ nix run .#install-vm -- --boot-disk
 ### 2. Build the Bare-Metal Live-USB ISO
 
 ```bash
+# Compact Online Live-ISO (auto-installs via cache.nixos.org + vexel-os.cachix.org)
+nix build .#iso-online
+ls -lh result/iso/*.iso
+
+# Full Offline Live-ISO (bundles Base Desktop store closure & flake inputs)
 nix build .#iso
 ls -lh result/iso/*.iso
 ```

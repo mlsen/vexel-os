@@ -9,7 +9,8 @@ in
     services.flatpak.enable = lib.mkIf cfg.profiles.desktop.flatpak (lib.mkDefault true);
 
     environment.systemPackages = with pkgs; [
-      mpv
+      # Omit default yt-dlp wrapper so mpv doesn't pull ~145 MiB of Deno + yt-dlp into Base Desktop
+      (mpv.override { youtubeSupport = false; })
       pavucontrol
       btop
       wayland-utils

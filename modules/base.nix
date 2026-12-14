@@ -71,15 +71,19 @@ in
       })
     ];
 
-    # PipeWire + WirePlumber audio
+    # PipeWire + WirePlumber audio (32-bit ALSA enabled by profiles.gaming)
     security.rtkit.enable = lib.mkDefault true;
     services.pipewire = {
       enable = lib.mkDefault true;
       alsa.enable = lib.mkDefault true;
-      alsa.support32Bit = lib.mkDefault true;
+      alsa.support32Bit = lib.mkDefault false;
       pulse.enable = lib.mkDefault true;
       wireplumber.enable = lib.mkDefault true;
     };
+
+    # Disable NixOS graphical-desktop.nix's default speech-dispatcher (~900 MiB of mbrola-voices + flite).
+    # Priority 900 beats NixOS's mkDefault (1000) while still allowing users to set `services.speechd.enable = true;`.
+    services.speechd.enable = lib.mkOverride 900 false;
 
     # Bluetooth (managed natively by VEXEL Quick Settings & vexel-settings — no GTK blueman needed)
     hardware.bluetooth = {
