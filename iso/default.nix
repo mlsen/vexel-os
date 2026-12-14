@@ -7,7 +7,11 @@
 let
   system = pkgs.stdenv.hostPlatform.system;
   baseClosure = import ./base-closure.nix { inherit self nixpkgs; };
-  diskoPkg = disko.packages.${system}.disko;
+  # Pass nixpkgs.outPath (string) instead of pkgs.path (path literal) so Nix does not
+  # copy the entire ~207 MiB nixpkgs tree a second time under a fresh store hash.
+  diskoPkg = disko.packages.${system}.disko.override {
+    path = nixpkgs.outPath;
+  };
   vexelTools = self.packages.${system}.vexel-os-tools;
 
   liveVexelKdl = pkgs.writeText "vexel-os-live.kdl" ''
