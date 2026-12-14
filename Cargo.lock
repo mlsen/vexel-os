@@ -1324,6 +1324,7 @@ name = "vexel-protocol"
 version = "0.1.0"
 dependencies = [
  "kdl",
+ "libc",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1335,7 +1336,9 @@ name = "vexel-ui"
 version = "0.1.0"
 dependencies = [
  "cosmic-text",
+ "libc",
  "png",
+ "rayon",
  "resvg",
  "serde_json",
  "tiny-skia",

@@ -105,11 +105,18 @@ in
     # Flake-native Nix configuration + VEXEL OS Cachix binary cache + nh helper
     nix.settings = {
       experimental-features = [ "nix-command" "flakes" ];
-      auto-optimise-store = lib.mkDefault true;
+      # Dedup in a periodic job (nix.optimise below) instead of hard-linking on every
+      # store write, which noticeably slows down each nixos-rebuild / nix build.
+      auto-optimise-store = lib.mkDefault false;
       extra-substituters = [ "https://vexel-os.cachix.org" ];
       extra-trusted-public-keys = [
         "vexel-os.cachix.org-1:Et6TY9vEobjXzOBvtvHmf5Xa8fxtjCssyjZy+Khfmts="
       ];
+    };
+
+    nix.optimise = {
+      automatic = lib.mkDefault true;
+      dates = lib.mkDefault [ "weekly" ];
     };
 
     programs.nh = {

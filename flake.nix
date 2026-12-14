@@ -73,10 +73,15 @@
           runtimeLibs = mkRuntimeLibs pkgs;
           fontsConf = mkFontsConf pkgs;
           vexelDePkg = vexel-de.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
+          # Only the inputs the Rust build reads: this workspace plus vexel-de's Cargo workspace
+          # (its root manifest is needed for inherited package fields) and the themes/locales the
+          # shared crates embed. Edits to modules, ISO configs, docs, mockups or Nix files no
+          # longer rebuild the tools.
           vexelOsSrc = pkgs.runCommand "vexel-os-src" { } ''
             mkdir -p $out/vexel-os $out/vexel-de
-            cp -r ${self}/. $out/vexel-os/
-            cp -r ${vexel-de}/. $out/vexel-de/
+            cp -r ${self}/Cargo.toml ${self}/Cargo.lock ${self}/crates $out/vexel-os/
+            cp -r ${vexel-de}/Cargo.toml ${vexel-de}/Cargo.lock ${vexel-de}/crates \
+              ${vexel-de}/themes ${vexel-de}/locales $out/vexel-de/
           '';
         in
         pkgs.rustPlatform.buildRustPackage {
