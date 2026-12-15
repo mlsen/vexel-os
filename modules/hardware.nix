@@ -60,8 +60,13 @@ in
     # Biometric fingerprint reader support (greetd login + vexel-lock)
     (lib.mkIf cfg.hardware.fingerprint {
       services.fprintd.enable = lib.mkDefault true;
-      security.pam.services.greetd.fprintAuth = lib.mkDefault true;
-      security.pam.services.vexel-lock.fprintAuth = lib.mkDefault true;
+      # Password first at the greeter: pam_unix runs before pam_fprintd, so a typed
+      # password logs in immediately instead of waiting for the reader to time out;
+      # an empty password falls through to the fingerprint prompt. greetd's PAM
+      # service is only a substack of "login", so the order is set there.
+      # (vexel-lock talks to fprintd directly and needs no PAM service.)
+      security.pam.services.login.rules.auth.fprintd.order =
+        config.security.pam.services.login.rules.auth.unix.order + 10;
     })
   ]);
 }

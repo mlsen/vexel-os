@@ -170,7 +170,8 @@ pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
             ));
         }
     };
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    // pam_fprintd waits up to 30 s per attempt for a finger; leave headroom.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(65)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
     let mut resp = match roundtrip(
@@ -185,7 +186,8 @@ pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
 
     let mut sent_secret = false;
     let mut last_pam_msg: Option<String> = None;
-    for _ in 0..8 {
+    // Password prompt + up to 3 fingerprint attempts with info/error messages each.
+    for _ in 0..16 {
         match resp {
             GreetdResponse::Success => {
                 let start_req = GreetdRequest::StartSession {
