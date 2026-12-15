@@ -44,6 +44,11 @@ Configure under **GitHub Repo → Settings → Secrets and variables → Actions
 git tag -a v0.1.0 -m "VEXEL OS v0.1.0"
 git push origin v0.1.0
 ```
+- For a stable release, also move the `stable` branch to the tagged commit — installed systems update from it:
+  ```bash
+  git push origin v0.1.0^{commit}:refs/heads/stable
+  ```
+  Only fast-forward `stable` to commits that were released (or are release-ready hotfixes).
 - Tags with a hyphen (e.g. `v0.1.0-rc1`) are automatically marked as **Pre-release** and do not overwrite `latest.json`.
 - Stable tags (e.g. `v0.1.0`) also update `https://<R2_PUBLIC_URL>/latest.json` with version, URLs, file sizes, and SHA256 hashes.
 

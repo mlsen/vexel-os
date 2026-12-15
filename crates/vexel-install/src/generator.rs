@@ -571,7 +571,8 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
   description = "VEXEL OS system configuration for {host}";
 
   inputs = {{
-    vexel-os.url = "github:mlsen/vexel-os";
+    # Released systems follow the `stable` branch; `main` carries unreleased development.
+    vexel-os.url = "github:mlsen/vexel-os/stable";
     # Follow vexel-os's tested nixpkgs & disko revisions so prebuilt binaries from
     # https://vexel-os.cachix.org always match without local Rust recompilation.
     nixpkgs.follows = "vexel-os/nixpkgs";
@@ -981,6 +982,7 @@ mod tests {
 
         let cfg = generate_config(&plan).unwrap();
         assert!(cfg.flake_nix.contains("nixosConfigurations.\"thinkpad\""));
+        assert!(cfg.flake_nix.contains("vexel-os.url = \"github:mlsen/vexel-os/stable\";"));
         assert!(cfg.configuration_nix.contains("vexelOs = {"));
         assert!(cfg.configuration_nix.contains("gpu = \"intel\";"));
         assert!(cfg

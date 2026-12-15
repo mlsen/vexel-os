@@ -2,7 +2,7 @@ name: Build & Push to Cachix
 
 on:
   push:
-    branches: [main]
+    branches: [main, stable]
   workflow_dispatch:
 
 concurrency:

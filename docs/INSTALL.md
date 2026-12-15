@@ -89,6 +89,7 @@ Your installed system lives cleanly in `/etc/nixos/`:
 ```
 
 ### Updating & Rolling Back
+- Installed systems track the `stable` branch of `github:mlsen/vexel-os` (see `/etc/nixos/flake.nix`); `main` carries unreleased development.
 - **GUI:** Open **VEXEL Store** → *System* tab to check for updates, rebuild, or roll back to any previous NixOS generation.
 - **CLI:**
   ```bash
