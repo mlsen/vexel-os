@@ -182,6 +182,8 @@ struct GreeterApp {
     auth_rx: Option<Receiver<AuthProgress>>,
     info_msg: String,
     user_has_fprint: bool,
+    /// Pending off-thread `fprintd-list` lookup: (username, has prints).
+    fprint_rx: Option<Receiver<(String, bool)>>,
     error_msg: String,
     error_until: Option<Instant>,
     error_shake_start: Option<Instant>,
@@ -242,9 +244,22 @@ impl GreeterApp {
         self.password_input.clear();
         self.error_msg.clear();
         self.info_msg.clear();
-        let (uname, _) = self.current_user();
-        self.user_has_fprint = user_has_enrolled_fingerprints(uname);
+        self.refresh_fprint_hint();
         self.mark_primary_dirty();
+    }
+
+    /// fprintd may need D-Bus activation (and up to the 25 s D-Bus timeout when it
+    /// hangs), so the lookup never runs on the UI thread.
+    fn refresh_fprint_hint(&mut self) {
+        self.user_has_fprint = false;
+        let (uname, _) = self.current_user();
+        let uname = uname.to_string();
+        let (tx, rx) = mpsc::channel();
+        self.fprint_rx = Some(rx);
+        std::thread::spawn(move || {
+            let has = user_has_enrolled_fingerprints(&uname);
+            let _ = tx.send((uname, has));
+        });
     }
 
     fn cycle_session(&mut self) {
@@ -1663,10 +1678,6 @@ fn main() {
     let sessions = discover_wayland_sessions(&cli.session_cmd);
     let greetd_sock = std::env::var_os("GREETD_SOCK").map(PathBuf::from);
 
-    let initial_fprint = users
-        .first()
-        .map(|u| user_has_enrolled_fingerprints(&u.username))
-        .unwrap_or(false);
 
     let mut app = GreeterApp {
         registry_state: RegistryState::new(&globals),
@@ -1698,7 +1709,8 @@ fn main() {
         checking_since: None,
         auth_rx: None,
         info_msg: String::new(),
-        user_has_fprint: initial_fprint,
+        user_has_fprint: false,
+        fprint_rx: None,
         error_msg: String::new(),
         error_until: None,
         error_shake_start: None,
@@ -1728,6 +1740,8 @@ fn main() {
         sessions = app.sessions.len(),
         "vexel-greeter active"
     );
+
+    app.refresh_fprint_hint();
 
     while !app.logged_in {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
@@ -1768,6 +1782,20 @@ fn main() {
             if ts.elapsed() >= Duration::from_secs(4) {
                 app.confirm_power = None;
                 app.mark_primary_dirty();
+            }
+        }
+
+        if let Some(rx) = &app.fprint_rx {
+            match rx.try_recv() {
+                Ok((uname, has)) => {
+                    if app.current_user().0 == uname {
+                        app.user_has_fprint = has;
+                        app.mark_primary_dirty();
+                    }
+                    app.fprint_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => app.fprint_rx = None,
             }
         }
 
@@ -1864,6 +1892,8 @@ fn main() {
             };
             let idle_ms = if app.checking || app.error_shake_start.is_some() {
                 16
+            } else if app.fprint_rx.is_some() {
+                100
             } else {
                 1000
             };

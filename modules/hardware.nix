@@ -67,6 +67,19 @@ in
       # (vexel-lock talks to fprintd directly and needs no PAM service.)
       security.pam.services.login.rules.auth.fprintd.order =
         config.security.pam.services.login.rules.auth.unix.order + 10;
+
+      # vexel-greeter runs as "greeter" and asks fprintd whether the selected
+      # user has enrolled fingers (fingerprint hint). Listing another user's
+      # prints needs setusername; only that is granted, enroll/delete still
+      # require the user's own authentication.
+      security.polkit.extraConfig = ''
+        polkit.addRule(function(action, subject) {
+          if (action.id == "net.reactivated.fprint.device.setusername" &&
+              subject.user == "greeter") {
+            return polkit.Result.YES;
+          }
+        });
+      '';
     })
   ]);
 }
