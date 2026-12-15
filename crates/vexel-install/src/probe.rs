@@ -109,6 +109,8 @@ pub struct SystemProbe {
     pub cpu_model: String,
     pub dmi_model: String,
     pub detected_hw_profile: Option<String>,
+    /// Only exact matches are applied automatically.
+    pub detected_hw_profile_exact: bool,
     pub has_tpm2: bool,
     pub has_fingerprint: bool,
     pub wifi_networks: Vec<WifiNetwork>,
@@ -128,7 +130,9 @@ impl SystemProbe {
         let (gpu_vendor, gpu_description) = detect_gpu();
         let memory_gib = detect_memory_gib();
         let cpu_model = detect_cpu_model();
-        let (dmi_model, detected_hw_profile) = detect_dmi_and_hw_profile(gpu_vendor);
+        let (dmi_model, hw_match) = detect_dmi_and_hw_profile(gpu_vendor);
+        let detected_hw_profile = hw_match.map(|m| m.attr.to_string());
+        let detected_hw_profile_exact = hw_match.is_some_and(|m| m.exact);
         let has_tpm2 = Path::new("/dev/tpmrm0").exists() || Path::new("/dev/tpm0").exists();
         let has_fingerprint = detect_fingerprint_reader();
         // Scanned asynchronously by the UI (nmcli can take seconds).
@@ -149,6 +153,7 @@ impl SystemProbe {
             cpu_model,
             dmi_model,
             detected_hw_profile,
+            detected_hw_profile_exact,
             has_tpm2,
             has_fingerprint,
             wifi_networks,
@@ -705,129 +710,197 @@ fn read_dmi_field(field: &str) -> String {
 }
 
 /// Match DMI vendor/family/product strings against verified `nixos-hardware.nixosModules.*` names.
+/// A nixos-hardware module for this machine. Only `exact` matches are enabled by
+/// default; guesses (unknown generation, family-wide modules) are offered but off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwProfileMatch {
+    pub attr: &'static str,
+    pub exact: bool,
+}
+
 pub fn match_nixos_hardware_profile(
     vendor: &str,
     family: &str,
     product: &str,
     gpu: GpuVendor,
-) -> Option<&'static str> {
+) -> Option<HwProfileMatch> {
+    let exact = |attr: &'static str| Some(HwProfileMatch { attr, exact: true });
+    let guess = |attr: &'static str| Some(HwProfileMatch { attr, exact: false });
     let v = vendor.to_ascii_lowercase();
     let f = family.to_ascii_lowercase();
     let p = product.to_ascii_lowercase();
     let all = format!("{v} {f} {p}");
 
     if all.contains("framework") {
-        if all.contains("16") {
-            if all.contains("ai 300") || all.contains("ai300") {
-                return Some(if gpu == GpuVendor::Nvidia {
+        let ai300 = all.contains("ai 300") || all.contains("ai300");
+        if all.contains("laptop 16") {
+            if ai300 {
+                return exact(if gpu == GpuVendor::Nvidia {
                     "framework-16-amd-ai-300-series-nvidia"
                 } else {
                     "framework-16-amd-ai-300-series"
                 });
             }
-            return Some("framework-16-7040-amd");
+            if all.contains("7040") {
+                return exact("framework-16-7040-amd");
+            }
+            return guess("framework");
         }
-        if all.contains("amd") || all.contains("7040") {
-            return Some("framework-13-7040-amd");
+        if all.contains("laptop 12") {
+            return exact("framework-12-13th-gen-intel");
         }
-        if all.contains("13th") {
-            return Some("framework-13th-gen-intel");
+        if ai300 {
+            return exact("framework-amd-ai-300-series");
         }
-        if all.contains("12th") {
-            return Some("framework-12th-gen-intel");
+        if all.contains("7040") {
+            return exact("framework-13-7040-amd");
         }
+        for (gen, attr) in [
+            ("13th gen", "framework-13th-gen-intel"),
+            ("12th gen", "framework-12th-gen-intel"),
+            ("11th gen", "framework-11th-gen-intel"),
+        ] {
+            if all.contains(gen) {
+                return exact(attr);
+            }
+        }
+        return guess("framework");
     }
 
     if all.contains("thinkpad") {
         if all.contains("t14s") {
             if all.contains("gen 4") && gpu == GpuVendor::Amd {
-                return Some("lenovo-thinkpad-t14s-amd-gen4");
+                return exact("lenovo-thinkpad-t14s-amd-gen4");
             }
             if all.contains("gen 1") && gpu == GpuVendor::Amd {
-                return Some("lenovo-thinkpad-t14s-amd-gen1");
+                return exact("lenovo-thinkpad-t14s-amd-gen1");
             }
-            return Some("lenovo-thinkpad-t14s");
+            return guess("lenovo-thinkpad-t14s");
         }
         if all.contains("p14s") {
             if gpu == GpuVendor::Amd {
                 if all.contains("gen 6") {
-                    return Some("lenovo-thinkpad-p14s-amd-gen6");
+                    return exact("lenovo-thinkpad-p14s-amd-gen6");
                 }
                 if all.contains("gen 5") {
-                    return Some("lenovo-thinkpad-p14s-amd-gen5");
+                    return exact("lenovo-thinkpad-p14s-amd-gen5");
                 }
                 if all.contains("gen 4") {
-                    return Some("lenovo-thinkpad-p14s-amd-gen4");
+                    return exact("lenovo-thinkpad-p14s-amd-gen4");
                 }
                 if all.contains("gen 3") {
-                    return Some("lenovo-thinkpad-p14s-amd-gen3");
+                    return exact("lenovo-thinkpad-p14s-amd-gen3");
                 }
                 if all.contains("gen 2") {
-                    return Some("lenovo-thinkpad-p14s-amd-gen2");
+                    return exact("lenovo-thinkpad-p14s-amd-gen2");
                 }
-                return Some("lenovo-thinkpad-p14s-amd-gen1");
+                if all.contains("gen 1") {
+                    return exact("lenovo-thinkpad-p14s-amd-gen1");
+                }
+                return guess("lenovo-thinkpad-p14s-amd-gen1");
             } else {
                 if all.contains("gen 5") {
-                    return Some("lenovo-thinkpad-p14s-intel-gen5");
+                    return exact("lenovo-thinkpad-p14s-intel-gen5");
                 }
                 if all.contains("gen 3") {
-                    return Some("lenovo-thinkpad-p14s-intel-gen3");
+                    return exact("lenovo-thinkpad-p14s-intel-gen3");
                 }
-                return Some("lenovo-thinkpad-p14s-intel-gen2");
+                if all.contains("gen 2") {
+                    return exact("lenovo-thinkpad-p14s-intel-gen2");
+                }
+                return guess("lenovo-thinkpad-p14s-intel-gen2");
             }
         }
         if all.contains("t14") {
             if gpu == GpuVendor::Amd {
                 if all.contains("gen 5") {
-                    return Some("lenovo-thinkpad-t14-amd-gen5");
+                    return exact("lenovo-thinkpad-t14-amd-gen5");
                 }
                 if all.contains("gen 4") {
-                    return Some("lenovo-thinkpad-t14-amd-gen4");
+                    return exact("lenovo-thinkpad-t14-amd-gen4");
                 }
                 if all.contains("gen 3") {
-                    return Some("lenovo-thinkpad-t14-amd-gen3");
+                    return exact("lenovo-thinkpad-t14-amd-gen3");
                 }
                 if all.contains("gen 2") {
-                    return Some("lenovo-thinkpad-t14-amd-gen2");
+                    return exact("lenovo-thinkpad-t14-amd-gen2");
                 }
-                return Some("lenovo-thinkpad-t14-amd-gen1");
+                if all.contains("gen 1") {
+                    return exact("lenovo-thinkpad-t14-amd-gen1");
+                }
+                return guess("lenovo-thinkpad-t14-amd-gen1");
             }
             if all.contains("gen 6") {
-                return Some("lenovo-thinkpad-t14-intel-gen6");
+                return exact("lenovo-thinkpad-t14-intel-gen6");
             }
             if all.contains("gen 1") {
-                return Some(if gpu == GpuVendor::Nvidia {
+                return exact(if gpu == GpuVendor::Nvidia {
                     "lenovo-thinkpad-t14-intel-gen1-nvidia"
                 } else {
                     "lenovo-thinkpad-t14-intel-gen1"
                 });
             }
-            return Some("lenovo-thinkpad-t14");
+            return guess("lenovo-thinkpad-t14");
         }
-        if all.contains("x1 carbon") || all.contains("x1 ") {
-            if all.contains("12th") || all.contains("gen 12") {
-                return Some("lenovo-thinkpad-x1-12th-gen");
+        if all.contains("x1 yoga") {
+            for (gen, attr) in [
+                ("gen 8", "lenovo-thinkpad-x1-yoga-8th-gen"),
+                ("8th", "lenovo-thinkpad-x1-yoga-8th-gen"),
+                ("gen 7", "lenovo-thinkpad-x1-yoga-7th-gen"),
+                ("7th", "lenovo-thinkpad-x1-yoga-7th-gen"),
+            ] {
+                if all.contains(gen) {
+                    return exact(attr);
+                }
             }
-            if all.contains("11th") || all.contains("gen 11") {
-                return Some("lenovo-thinkpad-x1-11th-gen");
+            return guess("lenovo-thinkpad-x1-yoga");
+        }
+        if all.contains("x1 nano") {
+            if all.contains("gen 1") {
+                return exact("lenovo-thinkpad-x1-nano-gen1");
             }
-            if all.contains("10th") || all.contains("gen 10") {
-                return Some("lenovo-thinkpad-x1-10th-gen");
+            return guess("lenovo-thinkpad-x1-nano");
+        }
+        if all.contains("x1 extreme") {
+            for (gen, attr) in [
+                ("gen 4", "lenovo-thinkpad-x1-extreme-gen4"),
+                ("gen 3", "lenovo-thinkpad-x1-extreme-gen3"),
+                ("gen 2", "lenovo-thinkpad-x1-extreme-gen2"),
+            ] {
+                if all.contains(gen) {
+                    return exact(attr);
+                }
             }
-            return Some("lenovo-thinkpad-x1");
+            return guess("lenovo-thinkpad-x1-extreme");
+        }
+        if all.contains("x1 carbon") {
+            for (gen, attr) in [
+                ("13", "lenovo-thinkpad-x1-13th-gen"),
+                ("12", "lenovo-thinkpad-x1-12th-gen"),
+                ("11", "lenovo-thinkpad-x1-11th-gen"),
+                ("10", "lenovo-thinkpad-x1-10th-gen"),
+                ("9", "lenovo-thinkpad-x1-9th-gen"),
+                ("7", "lenovo-thinkpad-x1-7th-gen"),
+                ("6", "lenovo-thinkpad-x1-6th-gen"),
+            ] {
+                if all.contains(&format!("gen {gen}")) || all.contains(&format!("{gen}th")) {
+                    return exact(attr);
+                }
+            }
+            return guess("lenovo-thinkpad-x1");
         }
         if all.contains("p1 ") || all.ends_with("p1") {
             if all.contains("gen 5") {
-                return Some(if gpu == GpuVendor::Nvidia {
+                return exact(if gpu == GpuVendor::Nvidia {
                     "lenovo-thinkpad-p1-gen5-nvidia"
                 } else {
                     "lenovo-thinkpad-p1-gen5"
                 });
             }
             if all.contains("gen 3") {
-                return Some("lenovo-thinkpad-p1-gen3");
+                return exact("lenovo-thinkpad-p1-gen3");
             }
-            return Some("lenovo-thinkpad-p1");
+            return guess("lenovo-thinkpad-p1");
         }
     }
 
@@ -842,7 +915,7 @@ pub fn match_nixos_hardware_profile(
             ("9350", "dell-xps-13-9350"),
         ] {
             if all.contains(model) {
-                return Some(attr);
+                return exact(attr);
             }
         }
         for (model, base, nv) in [
@@ -853,34 +926,34 @@ pub fn match_nixos_hardware_profile(
             ("7590", "dell-xps-15-7590", "dell-xps-15-7590-nvidia"),
         ] {
             if all.contains(model) {
-                return Some(if gpu == GpuVendor::Nvidia { nv } else { base });
+                return exact(if gpu == GpuVendor::Nvidia { nv } else { base });
             }
         }
     }
 
     if all.contains("zephyrus") {
         if all.contains("ga402") {
-            return Some("asus-zephyrus-ga402");
+            return exact("asus-zephyrus-ga402");
         }
         if all.contains("ga401") {
-            return Some("asus-zephyrus-ga401");
+            return exact("asus-zephyrus-ga401");
         }
         if all.contains("ga503") {
-            return Some("asus-zephyrus-ga503");
+            return exact("asus-zephyrus-ga503");
         }
         if all.contains("gu603") {
-            return Some("asus-zephyrus-gu603h");
+            return exact("asus-zephyrus-gu603h");
         }
     }
 
     if all.contains("rog ally") || all.contains("rc71l") {
-        return Some("asus-ally-rc71l");
+        return exact("asus-ally-rc71l");
     }
 
     None
 }
 
-fn detect_dmi_and_hw_profile(gpu: GpuVendor) -> (String, Option<String>) {
+fn detect_dmi_and_hw_profile(gpu: GpuVendor) -> (String, Option<HwProfileMatch>) {
     let vendor = read_dmi_field("sys_vendor");
     let family = read_dmi_field("product_family");
     let product = read_dmi_field("product_name");
@@ -889,7 +962,7 @@ fn detect_dmi_and_hw_profile(gpu: GpuVendor) -> (String, Option<String>) {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("to be filled by o.e.m."))
         .collect::<Vec<_>>()
         .join(" ");
-    let profile = match_nixos_hardware_profile(&vendor, &family, &product, gpu).map(str::to_string);
+    let profile = match_nixos_hardware_profile(&vendor, &family, &product, gpu);
     (label, profile)
 }
 
@@ -1072,7 +1145,7 @@ mod tests {
                 "21K3001AGE",
                 GpuVendor::Amd
             ),
-            Some("lenovo-thinkpad-t14-amd-gen4")
+            Some(HwProfileMatch { attr: "lenovo-thinkpad-t14-amd-gen4", exact: true })
         );
         assert_eq!(
             match_nixos_hardware_profile(
@@ -1081,19 +1154,43 @@ mod tests {
                 "AMD Ryzen 7040Series",
                 GpuVendor::Amd
             ),
-            Some("framework-13-7040-amd")
+            Some(HwProfileMatch { attr: "framework-13-7040-amd", exact: true })
         );
         assert_eq!(
             match_nixos_hardware_profile("Dell Inc.", "XPS", "XPS 15 9520", GpuVendor::Nvidia),
-            Some("dell-xps-15-9520-nvidia")
+            Some(HwProfileMatch { attr: "dell-xps-15-9520-nvidia", exact: true })
         );
         assert_eq!(
             match_nixos_hardware_profile("QEMU", "Standard PC", "Q35", GpuVendor::Auto),
             None
         );
+        let m = |v: &str, f: &str, p: &str, g| match_nixos_hardware_profile(v, f, p, g);
+        // Framework 13 with Ryzen AI 300 is not the 7040 module
+        assert_eq!(
+            m("Framework", "Laptop 13", "Laptop 13 (AMD Ryzen AI 300 Series)", GpuVendor::Amd),
+            Some(HwProfileMatch { attr: "framework-amd-ai-300-series", exact: true })
+        );
+        // X1 Yoga / Nano are not the X1 Carbon module
+        assert_eq!(
+            m("LENOVO", "ThinkPad X1 Yoga Gen 8", "21HQ", GpuVendor::Intel),
+            Some(HwProfileMatch { attr: "lenovo-thinkpad-x1-yoga-8th-gen", exact: true })
+        );
+        assert_eq!(
+            m("LENOVO", "ThinkPad X1 Nano Gen 2", "21E8", GpuVendor::Intel),
+            Some(HwProfileMatch { attr: "lenovo-thinkpad-x1-nano", exact: false })
+        );
+        assert_eq!(
+            m("LENOVO", "ThinkPad X1 Carbon Gen 11", "21HM", GpuVendor::Intel),
+            Some(HwProfileMatch { attr: "lenovo-thinkpad-x1-11th-gen", exact: true })
+        );
+        // Unknown generation is only a guess
+        assert_eq!(
+            m("LENOVO", "ThinkPad T14 Gen 7", "21XX", GpuVendor::Intel).map(|x| x.exact),
+            Some(false)
+        );
     }
 
-    #[test]
+#[test]
     fn parses_nmcli_wifi_list_deduplicated_and_sorted() {
         let raw = "CafeWifi:62:WPA2:no\nHomeNet:88:WPA2:yes\nCafeWifi:75:WPA2:no\n:90::no\nLab\\:5G:40:WPA3:no\n";
         let nets = parse_nmcli_wifi_list(raw);

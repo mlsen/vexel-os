@@ -351,7 +351,10 @@ impl WizardState {
             ..Default::default()
         };
 
-        plan.nixos_hardware_profile = probe.detected_hw_profile.clone();
+        plan.nixos_hardware_profile = probe
+            .detected_hw_profile
+            .clone()
+            .filter(|_| probe.detected_hw_profile_exact);
         plan.enable_fingerprint = probe.has_fingerprint;
         plan.enable_tpm2 = probe.has_tpm2 && plan.encrypt_luks;
         plan.swap_size_mb = ((probe.memory_gib.ceil() as u32).clamp(4, 64)) * 1024;
@@ -2416,7 +2419,13 @@ pub fn render_installer(
             let hw_r = UiRect::new(cx, y, hw_w, 30.0 * scale);
             let fp_r = UiRect::new(cx + hw_w + sub_gap, y, fp_w, 30.0 * scale);
             let hw_label = if let Some(ref prof) = state.probe.detected_hw_profile {
-                format!("nixos-hardware: {prof}")
+                if state.probe.detected_hw_profile_exact {
+                    format!("nixos-hardware: {prof}")
+                } else if de {
+                    format!("nixos-hardware: {prof} (vermutet, bitte prüfen)")
+                } else {
+                    format!("nixos-hardware: {prof} (best guess, please check)")
+                }
             } else if de {
                 "nixos-hardware: Generisch (kein Spezial-Profil nötig)".to_string()
             } else {
@@ -4039,6 +4048,7 @@ mod tests {
             cpu_model: "Intel Core i7-8565U".into(),
             dmi_model: "LENOVO ThinkPad T14 Gen 4".into(),
             detected_hw_profile: Some("lenovo-thinkpad-t14-amd-gen4".into()),
+            detected_hw_profile_exact: true,
             has_tpm2: true,
             has_fingerprint: true,
             wifi_networks: vec![],
