@@ -90,6 +90,8 @@ pub struct WifiNetwork {
     pub signal: u8,
     pub secured: bool,
     pub active: bool,
+    /// nmcli SECURITY field, e.g. `WPA2`, `WPA2 WPA3`, `WPA3`, `802.1X`.
+    pub security: String,
 }
 
 #[derive(Debug, Clone)]
@@ -129,7 +131,8 @@ impl SystemProbe {
         let (dmi_model, detected_hw_profile) = detect_dmi_and_hw_profile(gpu_vendor);
         let has_tpm2 = Path::new("/dev/tpmrm0").exists() || Path::new("/dev/tpm0").exists();
         let has_fingerprint = detect_fingerprint_reader();
-        let wifi_networks = scan_wifi_networks();
+        // Scanned asynchronously by the UI (nmcli can take seconds).
+        let wifi_networks = Vec::new();
         let disks = detect_disks().unwrap_or_default();
 
         Self {
@@ -906,15 +909,34 @@ fn detect_fingerprint_reader() -> bool {
     false
 }
 
+/// Splits one line of `nmcli -t` output: fields are separated by `:`, and `:` / `\`
+/// inside values are escaped as `\:` / `\\` (SSIDs may contain both).
+fn split_nmcli_terse(line: &str) -> Vec<String> {
+    let mut fields = vec![String::new()];
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    fields.last_mut().unwrap().push(next);
+                }
+            }
+            ':' => fields.push(String::new()),
+            _ => fields.last_mut().unwrap().push(c),
+        }
+    }
+    fields
+}
+
 pub fn parse_nmcli_wifi_list(raw: &str) -> Vec<WifiNetwork> {
     let mut nets: Vec<WifiNetwork> = Vec::new();
     for line in raw.lines() {
-        let parts: Vec<&str> = line.split(':').collect();
+        let parts = split_nmcli_terse(line);
         if parts.len() < 4 {
             continue;
         }
-        let ssid = parts[0].trim();
-        if ssid.is_empty() || ssid == "--" {
+        let ssid = parts[0].as_str();
+        if ssid.trim().is_empty() || ssid == "--" {
             continue;
         }
         let signal = parts[1].trim().parse::<u8>().unwrap_or(0);
@@ -932,6 +954,7 @@ pub fn parse_nmcli_wifi_list(raw: &str) -> Vec<WifiNetwork> {
                 signal,
                 secured,
                 active,
+                security: if secured { security.to_string() } else { String::new() },
             });
         }
     }
@@ -939,6 +962,7 @@ pub fn parse_nmcli_wifi_list(raw: &str) -> Vec<WifiNetwork> {
     nets
 }
 
+/// Blocking (seconds): call from a worker thread.
 pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
     let Ok(out) = Command::new("nmcli")
         .args(["-t", "-f", "SSID,SIGNAL,SECURITY,ACTIVE", "dev", "wifi", "list"])
@@ -952,24 +976,86 @@ pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
     parse_nmcli_wifi_list(&String::from_utf8_lossy(&out.stdout))
 }
 
-pub fn connect_wifi_network(ssid: &str, password: Option<&str>) -> Result<String, String> {
-    let mut cmd = Command::new("nmcli");
-    cmd.args(["dev", "wifi", "connect", ssid]);
-    if let Some(pw) = password.filter(|p| !p.is_empty()) {
-        cmd.args(["password", pw]);
+/// NetworkManager key management for a PSK network from nmcli's SECURITY field.
+/// Mixed WPA2/WPA3 networks use `wpa-psk`, WPA3-only ones `sae`.
+pub fn wifi_key_mgmt(security: &str) -> Result<&'static str, String> {
+    let s = security.to_ascii_uppercase();
+    if s.contains("802.1X") {
+        return Err("WPA-Enterprise (802.1X) networks are not supported in the installer".into());
     }
-    let out = cmd
+    if s.contains("WPA1") || s.contains("WPA2") {
+        Ok("wpa-psk")
+    } else if s.contains("WPA3") {
+        Ok("sae")
+    } else if s.contains("WEP") {
+        Err("WEP networks are not supported".into())
+    } else {
+        Ok("wpa-psk")
+    }
+}
+
+fn nmcli(args: &[&str]) -> Result<(), String> {
+    let out = Command::new("nmcli")
+        .args(args)
+        .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("nmcli invocation failed: {e}"))?;
     if out.status.success() {
-        Ok(format!("Connected to {ssid}"))
+        Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() {
-            format!("Failed to connect to {ssid}")
-        } else {
-            err
-        })
+        Err(if err.is_empty() { format!("nmcli exited with {}", out.status) } else { err })
+    }
+}
+
+/// Blocking (up to ~90 s): call from a worker thread.
+///
+/// The passphrase never appears on a command line (`/proc/*/cmdline` is world
+/// readable): the profile is added without secrets and activated with a 0600
+/// `passwd-file` that is wiped right after.
+pub fn connect_wifi_network(
+    ssid: &str,
+    security: &str,
+    password: Option<&str>,
+) -> Result<String, String> {
+    let Some(pw) = password.filter(|p| !p.is_empty()) else {
+        nmcli(&["dev", "wifi", "connect", ssid])?;
+        return Ok(format!("Connected to {ssid}"));
+    };
+    if pw.contains('\n') || pw.contains('\r') {
+        return Err("The Wi-Fi password must not contain line breaks".into());
+    }
+    let key_mgmt = wifi_key_mgmt(security)?;
+    const CON: &str = "vexel-install-wifi";
+    let _ = nmcli(&["connection", "delete", "id", CON]);
+    nmcli(&[
+        "connection", "add", "type", "wifi", "con-name", CON, "ifname", "*", "ssid", ssid,
+        "wifi-sec.key-mgmt", key_mgmt,
+    ])?;
+
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let secret_path = base.join(format!("vexel-wifi-{}-{nonce:x}", std::process::id()));
+    let secret = crate::runner::SecretKeyFile::write_secure(
+        &secret_path,
+        &format!("802-11-wireless-security.psk:{pw}\n"),
+    )?;
+    let path_str = secret_path.display().to_string();
+    let result = nmcli(&["--wait", "60", "connection", "up", "id", CON, "passwd-file", &path_str]);
+    drop(secret);
+    match result {
+        Ok(()) => Ok(format!("Connected to {ssid}")),
+        Err(e) => {
+            let _ = nmcli(&["connection", "delete", "id", CON]);
+            Err(e)
+        }
     }
 }
 
@@ -1009,9 +1095,14 @@ mod tests {
 
     #[test]
     fn parses_nmcli_wifi_list_deduplicated_and_sorted() {
-        let raw = "CafeWifi:62:WPA2:no\nHomeNet:88:WPA2:yes\nCafeWifi:75:WPA2:no\n:90::no\n";
+        let raw = "CafeWifi:62:WPA2:no\nHomeNet:88:WPA2:yes\nCafeWifi:75:WPA2:no\n:90::no\nLab\\:5G:40:WPA3:no\n";
         let nets = parse_nmcli_wifi_list(raw);
-        assert_eq!(nets.len(), 2);
+        assert_eq!(nets.len(), 3);
+        assert_eq!(nets[2].ssid, "Lab:5G");
+        assert_eq!(nets[2].security, "WPA3");
+        assert_eq!(wifi_key_mgmt("WPA3"), Ok("sae"));
+        assert_eq!(wifi_key_mgmt("WPA2 WPA3"), Ok("wpa-psk"));
+        assert!(wifi_key_mgmt("WPA2 802.1X").is_err());
         assert_eq!(nets[0].ssid, "HomeNet");
         assert!(nets[0].active);
         assert_eq!(nets[1].ssid, "CafeWifi");

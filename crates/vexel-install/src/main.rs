@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -46,7 +46,7 @@ use wayland_client::{
 
 use crate::generator::{generate_config, FilesystemChoice, InstallPlan, PartitionMode};
 use crate::generator::OPTIONAL_APPS;
-use crate::probe::{connect_wifi_network, scan_wifi_networks, SystemProbe};
+use crate::probe::{connect_wifi_network, scan_wifi_networks, SystemProbe, WifiNetwork};
 use crate::runner::{spawn_installation, RunnerEvent};
 use crate::ui::{
     render_installer, ActiveField, DropdownKind, HitAction, WizardState, WizardStep, KB_PRESETS,
@@ -170,6 +170,10 @@ struct InstallerApp {
     hits: Vec<(UiRect, HitAction)>,
     hovered: Option<HitAction>,
     runner_rx: Option<Receiver<RunnerEvent>>,
+    wifi_tx: Sender<WifiEvent>,
+    wifi_rx: Receiver<WifiEvent>,
+    /// A scan or connect is running on a worker thread (nmcli blocks for seconds).
+    wifi_busy: bool,
 
     text_engine: TextEngine,
     canvas: Option<Canvas>,
@@ -179,7 +183,83 @@ struct InstallerApp {
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
 }
 
+/// Results of nmcli work done off the UI thread.
+enum WifiEvent {
+    Scanned(Vec<WifiNetwork>),
+    Connected {
+        result: Result<String, String>,
+        networks: Option<Vec<WifiNetwork>>,
+    },
+}
+
 impl InstallerApp {
+
+    fn start_wifi_scan(&mut self) {
+        if self.wifi_busy {
+            return;
+        }
+        self.wifi_busy = true;
+        self.wizard.wifi_status = Some(if self.wizard.german {
+            "Suche WLAN-Netzwerke …".into()
+        } else {
+            "Scanning for Wi-Fi networks …".into()
+        });
+        let tx = self.wifi_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(WifiEvent::Scanned(scan_wifi_networks()));
+        });
+    }
+
+    fn start_wifi_connect(&mut self, net: WifiNetwork, password: Option<String>) {
+        if self.wifi_busy {
+            return;
+        }
+        self.wifi_busy = true;
+        self.wizard.wifi_status = Some(if self.wizard.german {
+            format!("Verbinde mit {} …", net.ssid)
+        } else {
+            format!("Connecting to {} …", net.ssid)
+        });
+        let tx = self.wifi_tx.clone();
+        std::thread::spawn(move || {
+            let mut password = password;
+            let result = connect_wifi_network(&net.ssid, &net.security, password.as_deref());
+            if let Some(ref mut pw) = password {
+                // Best effort: wipe the passphrase copy held by this thread.
+                unsafe {
+                    for b in pw.as_bytes_mut() {
+                        std::ptr::write_volatile(b, 0);
+                    }
+                }
+            }
+            let networks = if result.is_ok() { Some(scan_wifi_networks()) } else { None };
+            let _ = tx.send(WifiEvent::Connected { result, networks });
+        });
+    }
+
+    fn handle_wifi_event(&mut self, ev: WifiEvent) {
+        self.wifi_busy = false;
+        match ev {
+            WifiEvent::Scanned(nets) => {
+                self.wizard.probe.wifi_networks = nets;
+                self.wizard.wifi_status = None;
+            }
+            WifiEvent::Connected { result, networks } => match result {
+                Ok(msg) => {
+                    self.wizard.wifi_status = Some(msg);
+                    self.wizard.probe.network_online = true;
+                    self.wizard.plan.offline_mode = false;
+                    if let Some(nets) = networks {
+                        self.wizard.probe.wifi_networks = nets;
+                    }
+                    self.wizard.selected_wifi_ssid = None;
+                    self.wizard.focus_field(None);
+                }
+                Err(err) => self.wizard.wifi_status = Some(err),
+            },
+        }
+        self.dirty = true;
+    }
     fn handle_action(&mut self, action: HitAction) {
         self.wizard.validation_error = None;
         match action {
@@ -267,7 +347,10 @@ impl InstallerApp {
             }
             HitAction::RescanHardware => {
                 let prev_disk = self.wizard.plan.disk_device.clone();
+                let prev_wifi = std::mem::take(&mut self.wizard.probe.wifi_networks);
                 self.wizard.probe = SystemProbe::detect();
+                self.wizard.probe.wifi_networks = prev_wifi;
+                self.start_wifi_scan();
                 self.wizard.selected_disk_idx = self
                     .wizard
                     .probe
@@ -339,21 +422,13 @@ impl InstallerApp {
                 self.dirty = true;
             }
             HitAction::RescanWifi => {
-                self.wizard.probe.wifi_networks = scan_wifi_networks();
-                self.wizard.wifi_status = None;
+                self.start_wifi_scan();
                 self.dirty = true;
             }
             HitAction::SelectWifi(idx) => {
                 if let Some(net) = self.wizard.probe.wifi_networks.get(idx).cloned() {
                     if !net.secured {
-                        match connect_wifi_network(&net.ssid, None) {
-                            Ok(msg) => {
-                                self.wizard.wifi_status = Some(msg);
-                                self.wizard.probe.network_online = true;
-                                self.wizard.probe.wifi_networks = scan_wifi_networks();
-                            }
-                            Err(err) => self.wizard.wifi_status = Some(err),
-                        }
+                        self.start_wifi_connect(net, None);
                         self.wizard.selected_wifi_ssid = None;
                     } else {
                         self.wizard.selected_wifi_ssid = Some(net.ssid);
@@ -364,21 +439,13 @@ impl InstallerApp {
                 }
             }
             HitAction::ConnectWifi => {
-                if let Some(ssid) = self.wizard.selected_wifi_ssid.clone() {
+                let net = self.wizard.selected_wifi_ssid.as_deref().and_then(|ssid| {
+                    self.wizard.probe.wifi_networks.iter().find(|n| n.ssid == ssid).cloned()
+                });
+                if let Some(net) = net {
                     let pw = self.wizard.wifi_pass_input.text().to_string();
-                    match connect_wifi_network(&ssid, Some(&pw)) {
-                        Ok(msg) => {
-                            self.wizard.wifi_status = Some(msg);
-                            self.wizard.probe.network_online = true;
-                            self.wizard.plan.offline_mode = false;
-                            self.wizard.probe.wifi_networks = scan_wifi_networks();
-                            self.wizard.selected_wifi_ssid = None;
-                            self.wizard.focus_field(None);
-                        }
-                        Err(err) => {
-                            self.wizard.wifi_status = Some(err);
-                        }
-                    }
+                    self.wizard.wifi_pass_input.clear();
+                    self.start_wifi_connect(net, Some(pw));
                     self.dirty = true;
                 }
             }
@@ -1177,6 +1244,8 @@ fn main() {
         wizard.live_kb_short = short;
     }
 
+    let (wifi_tx, wifi_rx) = mpsc::channel();
+
     let mut app = InstallerApp {
         registry_state: RegistryState::new(&globals),
         compositor_state,
@@ -1199,6 +1268,9 @@ fn main() {
         hits: Vec::new(),
         hovered: None,
         runner_rx: None,
+        wifi_tx,
+        wifi_rx,
+        wifi_busy: false,
 
         text_engine: TextEngine::new(),
         canvas: None,
@@ -1207,6 +1279,8 @@ fn main() {
         modifiers: Modifiers::default(),
         key_repeater: KeyRepeater::desktop_default(),
     };
+
+    app.start_wifi_scan();
 
     while !app.exit {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
@@ -1266,6 +1340,10 @@ fn main() {
             app.dirty = true;
         }
 
+        while let Ok(ev) = app.wifi_rx.try_recv() {
+            app.handle_wifi_event(ev);
+        }
+
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
             let key = match sym {
                 Keysym::BackSpace => InputKey::BackSpace,
@@ -1293,7 +1371,13 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle_ms = if app.wizard.installing { 32 } else { 250 };
+            let idle_ms = if app.wizard.installing {
+                32
+            } else if app.wifi_busy {
+                100
+            } else {
+                250
+            };
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 {
