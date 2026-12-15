@@ -2199,6 +2199,13 @@ pub fn render_installer(
 
             if is_dual {
                 if let Some(root) = state.selected_root_partition() {
+                    let confirm_lbl = if de {
+                        format!("Bestätigen: „{}“ eintippen", root.name)
+                    } else {
+                        format!("Confirm: type \"{}\"", root.name)
+                    };
+                    draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_err, &confirm_lbl);
+                    y += 18.0 * scale;
                     let r = UiRect::new(cx, y, cw, 36.0 * scale);
                     let placeholder = if de {
                         format!("Zur Bestätigung „{}“ eintippen — wird gelöscht", root.name)
