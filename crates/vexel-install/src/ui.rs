@@ -1436,7 +1436,8 @@ pub fn render_installer(
         }
 
         WizardStep::SystemCheck => {
-            draw_header(
+            let rescan_label = if de { "↻ Neu prüfen" } else { "↻ Re-scan" };
+            let (rescan_r, header_bottom) = draw_header_with_action(
                 canvas,
                 text_engine,
                 cx,
@@ -1452,13 +1453,12 @@ pub fn render_installer(
                 } else {
                     "Automatic verification of UEFI firmware, power, network, and hardware."
                 },
+                rescan_label,
             );
-
-            let rescan_r = UiRect::new(cx + cw - 120.0 * scale, cy_top + 4.0 * scale, 120.0 * scale, 30.0 * scale);
-            draw_secondary_btn(canvas, text_engine, rescan_r, if de { "↻ Neu prüfen" } else { "↻ Re-scan" }, hovered == Some(HitAction::RescanHardware), scale, ui_font, c_surface, c_surface_alt, c_border, c_text);
+            draw_secondary_btn(canvas, text_engine, rescan_r, rescan_label, hovered == Some(HitAction::RescanHardware), scale, ui_font, c_surface, c_surface_alt, c_border, c_text);
             hits.push((rescan_r, HitAction::RescanHardware));
 
-            let mut y = cy_top + 72.0 * scale;
+            let mut y = (cy_top + 72.0 * scale).max(header_bottom + 16.0 * scale);
             let row_h = 54.0 * scale;
             let gap = 10.0 * scale;
 
@@ -1583,23 +1583,25 @@ pub fn render_installer(
 
             // Inline Wi-Fi Quick-Connect panel (helpful when installing Dev/Gaming/NVIDIA on laptops)
             let wifi_hdr_y = y + 4.0 * scale;
+            let scan_label = if de { "↻ WLAN scannen" } else { "↻ Scan Wi-Fi" };
+            let scan_w = secondary_btn_width(text_engine, scan_label, scale, ui_font, 104.0 * scale);
             draw_section_label(
                 canvas,
                 text_engine,
                 cx,
                 wifi_hdr_y,
-                cw - 110.0 * scale,
+                cw - scan_w - 12.0 * scale,
                 scale,
                 ui_font,
                 c_muted,
                 if de { "WLAN-Schnellverbindung (optional)" } else { "Quick Wi-Fi Connect (optional)" },
             );
-            let scan_r = UiRect::new(cx + cw - 104.0 * scale, wifi_hdr_y - 4.0 * scale, 104.0 * scale, 24.0 * scale);
+            let scan_r = UiRect::new(cx + cw - scan_w, wifi_hdr_y - 6.0 * scale, scan_w, 28.0 * scale);
             draw_secondary_btn(
                 canvas,
                 text_engine,
                 scan_r,
-                if de { "↻ WLAN scannen" } else { "↻ Scan Wi-Fi" },
+                scan_label,
                 hovered == Some(HitAction::RescanWifi),
                 scale,
                 ui_font,
@@ -1609,7 +1611,7 @@ pub fn render_installer(
                 c_text,
             );
             hits.push((scan_r, HitAction::RescanWifi));
-            y = wifi_hdr_y + 24.0 * scale;
+            y = wifi_hdr_y + 30.0 * scale;
 
             if state.probe.wifi_networks.is_empty() {
                 text_engine.draw_text(
@@ -2097,108 +2099,107 @@ pub fn render_installer(
             hits.push((ext4_r, HitAction::SetFsExt4));
             y += fs_h + 12.0 * scale;
 
-            let enc_r = UiRect::new(cx, y, cw, 38.0 * scale);
-            draw_checkbox_row(
+            // Storage & security options: 2x2 cards with a short explanation each.
+            let opt_colors = OptionColors {
+                surface: c_surface,
+                surface_alt: c_surface_alt,
+                border: c_border,
+                accent: c_accent,
+                text: c_text,
+                text_sec: c_text_sec,
+                accent_txt: c_accent_txt,
+            };
+            let opt_gap = 10.0 * scale;
+            let opt_w = (cw - opt_gap) / 2.0;
+            let opt_h = 50.0 * scale;
+            let enc_r = UiRect::new(cx, y, opt_w, opt_h);
+            let tpm_r = UiRect::new(cx + opt_w + opt_gap, y, opt_w, opt_h);
+            let snap_r = UiRect::new(cx, y + opt_h + opt_gap, opt_w, opt_h);
+            let hib_r = UiRect::new(cx + opt_w + opt_gap, y + opt_h + opt_gap, opt_w, opt_h);
+
+            let luks_on = state.plan.encrypt_luks && !is_dual;
+            draw_option_card(
                 canvas,
                 text_engine,
                 enc_r,
-                state.plan.encrypt_luks && !is_dual,
-                if is_dual {
-                    if de {
-                        "Verschlüsselung (LUKS2) — im Dual-Boot-Modus nicht verfügbar"
-                    } else {
-                        "Encryption (LUKS2) — not available in dual-boot mode"
-                    }
-                } else if de {
-                    "Festplatte verschlüsseln (LUKS2)"
-                } else {
-                    "Encrypt disk (LUKS2)"
+                luks_on,
+                !is_dual,
+                if de { "Festplatte verschlüsseln" } else { "Encrypt disk" },
+                match (is_dual, de) {
+                    (true, true) => "Im Dual-Boot-Modus nicht verfügbar",
+                    (true, false) => "Not available in dual-boot mode",
+                    (false, true) => "LUKS2, Passwort beim Start",
+                    (false, false) => "LUKS2, passphrase at boot",
                 },
                 !is_dual && hovered == Some(HitAction::ToggleEncrypt),
                 scale,
                 ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
+                opt_colors,
             );
             if !is_dual {
                 hits.push((enc_r, HitAction::ToggleEncrypt));
             }
-            y += 42.0 * scale;
 
-            // Compact storage feature toggles: Btrfs /home Snapshots · Hibernation (@swap) · TPM2 Auto-Unlock
-            let opt_gap = 8.0 * scale;
-            let opt_w = (cw - opt_gap * 2.0) / 3.0;
-            let opt_h = 32.0 * scale;
-            let snap_r = UiRect::new(cx, y, opt_w, opt_h);
-            let hib_r = UiRect::new(cx + opt_w + opt_gap, y, opt_w, opt_h);
-            let tpm_r = UiRect::new(cx + (opt_w + opt_gap) * 2.0, y, opt_w, opt_h);
+            draw_option_card(
+                canvas,
+                text_engine,
+                tpm_r,
+                state.plan.enable_tpm2 && luks_on,
+                luks_on,
+                if de { "TPM2-Entsperrung" } else { "TPM2 auto-unlock" },
+                match (luks_on, de) {
+                    (true, true) => "Entsperrt automatisch per TPM-Chip",
+                    (true, false) => "Unlocks automatically via TPM chip",
+                    (false, true) => "Erfordert Festplattenverschlüsselung",
+                    (false, false) => "Requires disk encryption",
+                },
+                luks_on && hovered == Some(HitAction::ToggleTpm2),
+                scale,
+                ui_font,
+                opt_colors,
+            );
+            if luks_on {
+                hits.push((tpm_r, HitAction::ToggleTpm2));
+            }
 
-            draw_checkbox_row(
+            let is_btrfs = state.plan.filesystem == FilesystemChoice::Btrfs;
+            draw_option_card(
                 canvas,
                 text_engine,
                 snap_r,
-                state.plan.enable_snapshots && state.plan.filesystem == FilesystemChoice::Btrfs,
-                "Btrfs /home Snapshots",
-                hovered == Some(HitAction::ToggleSnapshots),
+                state.plan.enable_snapshots && is_btrfs,
+                is_btrfs,
+                if de { "Snapshots von /home" } else { "/home snapshots" },
+                match (is_btrfs, de) {
+                    (true, true) => "Stündliche Sicherungspunkte",
+                    (true, false) => "Hourly restore points",
+                    (false, true) => "Nur mit Btrfs verfügbar",
+                    (false, false) => "Only available with Btrfs",
+                },
+                is_btrfs && hovered == Some(HitAction::ToggleSnapshots),
                 scale,
                 ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
+                opt_colors,
             );
-            hits.push((snap_r, HitAction::ToggleSnapshots));
+            if is_btrfs {
+                hits.push((snap_r, HitAction::ToggleSnapshots));
+            }
 
-            draw_checkbox_row(
+            draw_option_card(
                 canvas,
                 text_engine,
                 hib_r,
                 state.plan.enable_hibernation,
-                if de { "Ruhezustand (@swap)" } else { "Hibernation (@swap)" },
+                true,
+                if de { "Ruhezustand (Hibernate)" } else { "Hibernation" },
+                if de { "Swap-Datei für Suspend-to-Disk" } else { "Swap file for suspend-to-disk" },
                 hovered == Some(HitAction::ToggleHibernation),
                 scale,
                 ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
+                opt_colors,
             );
             hits.push((hib_r, HitAction::ToggleHibernation));
-
-            draw_checkbox_row(
-                canvas,
-                text_engine,
-                tpm_r,
-                state.plan.enable_tpm2 && state.plan.encrypt_luks && !is_dual,
-                if state.plan.encrypt_luks && !is_dual {
-                    "TPM2 Auto-Unlock"
-                } else if de {
-                    "TPM2 (nur mit LUKS)"
-                } else {
-                    "TPM2 (needs LUKS)"
-                },
-                state.plan.encrypt_luks && !is_dual && hovered == Some(HitAction::ToggleTpm2),
-                scale,
-                ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
-            );
-            if state.plan.encrypt_luks && !is_dual {
-                hits.push((tpm_r, HitAction::ToggleTpm2));
-            }
-            y += opt_h + 10.0 * scale;
+            y += opt_h * 2.0 + opt_gap + 12.0 * scale;
 
             if is_dual {
                 if let Some(root) = state.selected_root_partition() {
@@ -2336,38 +2337,21 @@ pub fn render_installer(
 
             let mut y = cy_top + 58.0 * scale;
 
-            // Row 1: Compact GPU preset (left) + Laptop toggle (right) on one clean line
-            let hw_gap = 12.0 * scale;
-            let gpu_area_w = (cw - hw_gap) * 0.56;
-            let lap_area_x = cx + gpu_area_w + hw_gap;
-            let lap_area_w = cw - gpu_area_w - hw_gap;
-
+            // Row 1: GPU preset across the full width
             draw_section_label(
                 canvas,
                 text_engine,
                 cx,
                 y,
-                gpu_area_w,
+                cw,
                 scale,
                 ui_font,
                 c_muted,
                 if de { "Grafikkarte (GPU)" } else { "Graphics Driver" },
             );
-            draw_section_label(
-                canvas,
-                text_engine,
-                lap_area_x,
-                y,
-                lap_area_w,
-                scale,
-                ui_font,
-                c_muted,
-                if de { "Gerätetyp" } else { "Device Type" },
-            );
             y += 18.0 * scale;
 
-            // Unified Segmented Control for GPU preset
-            let seg_r = UiRect::new(cx, y, gpu_area_w, 32.0 * scale);
+            let seg_r = UiRect::new(cx, y, cw, 32.0 * scale);
             let gpu_items = [
                 ("Auto", GpuVendor::Auto),
                 ("AMD", GpuVendor::Amd),
@@ -2391,83 +2375,92 @@ pub fn render_installer(
                 c_accent_txt,
                 &mut hits,
             );
+            y += 32.0 * scale + 14.0 * scale;
 
-            let lap_r = UiRect::new(lap_area_x, y, lap_area_w, 32.0 * scale);
-            draw_checkbox_row(
+            // Row 2: device options as cards with a short explanation each
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                cw,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Gerät" } else { "Device" },
+            );
+            y += 18.0 * scale;
+            let opt_colors = OptionColors {
+                surface: c_surface,
+                surface_alt: c_surface_alt,
+                border: c_border,
+                accent: c_accent,
+                text: c_text,
+                text_sec: c_text_sec,
+                accent_txt: c_accent_txt,
+            };
+            let opt_gap = 10.0 * scale;
+            let opt_w = (cw - opt_gap * 2.0) / 3.0;
+            let opt_h = 50.0 * scale;
+            let lap_r = UiRect::new(cx, y, opt_w, opt_h);
+            let fp_r = UiRect::new(cx + opt_w + opt_gap, y, opt_w, opt_h);
+            let hw_r = UiRect::new(cx + (opt_w + opt_gap) * 2.0, y, opt_w, opt_h);
+
+            draw_option_card(
                 canvas,
                 text_engine,
                 lap_r,
                 state.plan.laptop,
-                if de { "Laptop (Akku/Power)" } else { "Laptop (Battery/Power)" },
+                true,
+                "Laptop",
+                if de { "Akku & Energie" } else { "Battery & power" },
                 hovered == Some(HitAction::ToggleLaptop),
                 scale,
                 ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
+                opt_colors,
             );
             hits.push((lap_r, HitAction::ToggleLaptop));
-            y += 38.0 * scale;
 
-            // Optional nixos-hardware auto-detected profile & biometric fingerprint row
-            let sub_gap = 10.0 * scale;
-            let hw_w = (cw - sub_gap) * 0.62;
-            let fp_w = cw - hw_w - sub_gap;
-            let hw_r = UiRect::new(cx, y, hw_w, 30.0 * scale);
-            let fp_r = UiRect::new(cx + hw_w + sub_gap, y, fp_w, 30.0 * scale);
-            let hw_label = if let Some(ref prof) = state.probe.detected_hw_profile {
-                if state.probe.detected_hw_profile_exact {
-                    format!("nixos-hardware: {prof}")
-                } else if de {
-                    format!("nixos-hardware: {prof} (vermutet, bitte prüfen)")
-                } else {
-                    format!("nixos-hardware: {prof} (best guess, please check)")
-                }
-            } else if de {
-                "nixos-hardware: Generisch (kein Spezial-Profil nötig)".to_string()
-            } else {
-                "nixos-hardware: Generic (no quirks module needed)".to_string()
-            };
-            draw_checkbox_row(
-                canvas,
-                text_engine,
-                hw_r,
-                state.plan.nixos_hardware_profile.is_some(),
-                &hw_label,
-                hovered == Some(HitAction::ToggleNixosHwProfile),
-                scale,
-                ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
-            );
-            if state.probe.detected_hw_profile.is_some() {
-                hits.push((hw_r, HitAction::ToggleNixosHwProfile));
-            }
-            draw_checkbox_row(
+            draw_option_card(
                 canvas,
                 text_engine,
                 fp_r,
                 state.plan.enable_fingerprint,
-                if de { "Fingerabdruck (fprintd)" } else { "Fingerprint (fprintd)" },
+                true,
+                if de { "Fingerabdruck" } else { "Fingerprint" },
+                if de { "Login & Sperre" } else { "Login & lock" },
                 hovered == Some(HitAction::ToggleFingerprint),
                 scale,
                 ui_font,
-                c_surface,
-                c_surface_alt,
-                c_border,
-                c_accent,
-                c_text,
-                c_accent_txt,
+                opt_colors,
             );
             hits.push((fp_r, HitAction::ToggleFingerprint));
-            y += 38.0 * scale;
+
+            let has_hw_profile = state.probe.detected_hw_profile.is_some();
+            let hw_desc = match (&state.probe.detected_hw_profile, de) {
+                (Some(prof), _) if state.probe.detected_hw_profile_exact => prof.clone(),
+                (Some(prof), true) => format!("Vermutet: {prof}"),
+                (Some(prof), false) => format!("Guess: {prof}"),
+                (None, true) => "Nicht nötig".to_string(),
+                (None, false) => "Not needed".to_string(),
+            };
+            draw_option_card(
+                canvas,
+                text_engine,
+                hw_r,
+                state.plan.nixos_hardware_profile.is_some(),
+                has_hw_profile,
+                if de { "Hardware-Profil" } else { "Hardware profile" },
+                &hw_desc,
+                has_hw_profile && hovered == Some(HitAction::ToggleNixosHwProfile),
+                scale,
+                ui_font,
+                opt_colors,
+            );
+            if has_hw_profile {
+                hits.push((hw_r, HitAction::ToggleNixosHwProfile));
+            }
+            y += opt_h + 14.0 * scale;
 
             // Row 2: 3 side-by-side Software Profile cards with clear summary of included stack
             draw_section_label(
@@ -2981,7 +2974,14 @@ pub fn render_installer(
                     }
                 }
             } else {
-                draw_header(
+                let prev_label = if state.show_config_preview {
+                    if de { "Zurück zur Übersicht" } else { "Back to Summary" }
+                } else if de {
+                    "Konfiguration anzeigen"
+                } else {
+                    "Preview NixOS Config"
+                };
+                let (prev_btn_r, header_bottom) = draw_header_with_action(
                     canvas,
                     text_engine,
                     cx,
@@ -2997,20 +2997,13 @@ pub fn render_installer(
                     } else {
                         "Review your choices or inspect the generated NixOS flake before installing."
                     },
+                    prev_label,
                 );
-
-                let prev_btn_r = UiRect::new(cx + cw - 190.0 * scale, cy_top + 4.0 * scale, 190.0 * scale, 32.0 * scale);
                 draw_secondary_btn(
                     canvas,
                     text_engine,
                     prev_btn_r,
-                    if state.show_config_preview {
-                        if de { "Zurück zur Übersicht" } else { "Back to Summary" }
-                    } else if de {
-                        "Konfiguration anzeigen"
-                    } else {
-                        "Preview NixOS Config"
-                    },
+                    prev_label,
                     hovered == Some(HitAction::ToggleConfigPreview),
                     scale,
                     ui_font,
@@ -3021,7 +3014,7 @@ pub fn render_installer(
                 );
                 hits.push((prev_btn_r, HitAction::ToggleConfigPreview));
 
-                let mut y = cy_top + 64.0 * scale;
+                let mut y = (cy_top + 64.0 * scale).max(header_bottom + 14.0 * scale);
                 if state.show_config_preview {
                     let preview = state.preview_text();
                     let lines: Vec<&str> = preview.lines().collect();
@@ -3480,6 +3473,83 @@ fn draw_header(
     );
 }
 
+/// Width a secondary button needs for `label` (label + padding), never below `min_w`.
+fn secondary_btn_width(text_engine: &mut TextEngine, label: &str, scale: f32, font: Option<&str>, min_w: f32) -> f32 {
+    let label_w = text_engine.measure_width(
+        label,
+        TextStyle {
+            font_family: font,
+            size: 12.0 * scale,
+            ..Default::default()
+        },
+    );
+    (label_w + 32.0 * scale).max(min_w)
+}
+
+/// Page header with an action button on the right (e.g. "Re-scan"). Title and subtitle
+/// keep clear of the button (the subtitle wraps onto a second line instead of running
+/// underneath it). Returns the button rect and the y below the header.
+#[allow(clippy::too_many_arguments)]
+fn draw_header_with_action(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    x: f32,
+    y: f32,
+    w: f32,
+    scale: f32,
+    font: Option<&str>,
+    c_text: Color,
+    c_sec: Color,
+    title: &str,
+    subtitle: &str,
+    action_label: &str,
+) -> (UiRect, f32) {
+    let btn_w = secondary_btn_width(text_engine, action_label, scale, font, 120.0 * scale);
+    let btn_h = 32.0 * scale;
+    let gap = 20.0 * scale;
+    let text_w = (w - btn_w - gap).max(120.0 * scale);
+    let btn_r = UiRect::new(x + w - btn_w, y, btn_w, btn_h);
+    text_engine.draw_text_ellipsized(
+        canvas,
+        title,
+        x as i32,
+        y as i32,
+        text_w as i32,
+        (30.0 * scale) as i32,
+        TextStyle {
+            font_family: font,
+            size: 22.0 * scale,
+            bold: true,
+            color: c_text,
+            align: TextAlign::Left,
+            ..Default::default()
+        },
+    );
+    let sub_style = TextStyle {
+        font_family: font,
+        size: 13.0 * scale,
+        color: c_sec,
+        align: TextAlign::Left,
+        ..Default::default()
+    };
+    let sub_y = y + 34.0 * scale;
+    let line_h = 20.0 * scale;
+    let sub_h = text_engine
+        .measure_wrapped_height(subtitle, text_w as i32, 1.25, sub_style)
+        .clamp(line_h as i32, (2.0 * line_h) as i32);
+    text_engine.draw_text_wrapped(
+        canvas,
+        subtitle,
+        x as i32,
+        sub_y as i32,
+        text_w as i32,
+        sub_h,
+        1.25,
+        sub_style,
+    );
+    (btn_r, sub_y + sub_h as f32)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_section_label(
     canvas: &mut Canvas,
@@ -3918,6 +3988,110 @@ fn draw_primary_btn(
 }
 
 /// Design B open hairline toggle row with crisp rectangular switch (36x20, radius 5) on the right.
+/// Colors for [`draw_option_card`].
+#[derive(Clone, Copy)]
+struct OptionColors {
+    surface: Color,
+    surface_alt: Color,
+    border: Color,
+    accent: Color,
+    text: Color,
+    text_sec: Color,
+    accent_txt: Color,
+}
+
+/// Card with a title, a one-line explanation and a switch on the right. Disabled cards
+/// are dimmed (the caller does not register a hit for them).
+#[allow(clippy::too_many_arguments)]
+fn draw_option_card(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    r: UiRect,
+    checked: bool,
+    enabled: bool,
+    title: &str,
+    desc: &str,
+    hovered: bool,
+    scale: f32,
+    font: Option<&str>,
+    c: OptionColors,
+) {
+    let bg = if hovered { c.surface_alt } else { c.surface };
+    canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 7.0 * scale, bg);
+    canvas.stroke_rounded_rect(
+        r.x,
+        r.y,
+        r.w,
+        r.h,
+        7.0 * scale,
+        1.0 * scale,
+        if checked && enabled { c.accent.with_alpha(170) } else { c.border },
+    );
+
+    let sw_w = 36.0 * scale;
+    let sw_h = 20.0 * scale;
+    let sw_x = r.x + r.w - sw_w - 12.0 * scale;
+    let sw_y = r.y + (r.h - sw_h) * 0.5;
+    let on = checked && enabled;
+    let track_col = if on {
+        c.accent
+    } else {
+        Color::rgba(0, 0, 0, 45)
+    };
+    canvas.fill_rounded_rect(sw_x, sw_y, sw_w, sw_h, 5.0 * scale, track_col);
+    canvas.stroke_rounded_rect(sw_x, sw_y, sw_w, sw_h, 5.0 * scale, 1.0 * scale, if on { c.accent } else { c.border });
+    let pad = 3.0 * scale;
+    let thumb_sz = sw_h - pad * 2.0;
+    let tx = if on { sw_x + sw_w - pad - thumb_sz } else { sw_x + pad };
+    canvas.fill_rounded_rect(
+        tx,
+        sw_y + pad,
+        thumb_sz,
+        thumb_sz,
+        3.0 * scale,
+        if on { c.accent_txt } else { c.text.with_alpha(if enabled { 160 } else { 80 }) },
+    );
+
+    let text_x = r.x + 12.0 * scale;
+    let text_w = (sw_x - text_x - 10.0 * scale).max(40.0 * scale);
+    let title_col = if enabled { c.text } else { c.text.with_alpha(120) };
+    let desc_col = if enabled { c.text_sec } else { c.text_sec.with_alpha(130) };
+    let title_h = 18.0 * scale;
+    let desc_h = 16.0 * scale;
+    let top = r.y + (r.h - title_h - desc_h - 2.0 * scale) * 0.5;
+    text_engine.draw_text_ellipsized(
+        canvas,
+        title,
+        text_x as i32,
+        top as i32,
+        text_w as i32,
+        title_h as i32,
+        TextStyle {
+            font_family: font,
+            size: 12.5 * scale,
+            bold: true,
+            color: title_col,
+            align: TextAlign::Left,
+            ..Default::default()
+        },
+    );
+    text_engine.draw_text_ellipsized(
+        canvas,
+        desc,
+        text_x as i32,
+        (top + title_h + 2.0 * scale) as i32,
+        text_w as i32,
+        desc_h as i32,
+        TextStyle {
+            font_family: font,
+            size: 11.0 * scale,
+            color: desc_col,
+            align: TextAlign::Left,
+            ..Default::default()
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_checkbox_row(
     canvas: &mut Canvas,
