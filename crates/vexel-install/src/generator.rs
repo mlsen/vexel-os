@@ -302,7 +302,7 @@ impl Default for InstallPlan {
             swap_size_mb: 16384,
             enable_tpm2: false,
 
-            username: "ml".into(),
+            username: "user".into(),
             full_name: "VEXEL User".into(),
             password_hash: String::new(),
             auto_login: false,

@@ -130,7 +130,7 @@ struct Cli {
     hostname: String,
 
     /// Target username override (for CLI dry-run)
-    #[arg(long, default_value = "ml")]
+    #[arg(long, default_value = "user")]
     username: String,
 
     /// Target disk device override (for CLI dry-run)

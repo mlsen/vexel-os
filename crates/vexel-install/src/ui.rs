@@ -348,6 +348,8 @@ impl WizardState {
             gpu: probe.gpu_vendor,
             laptop: probe.is_laptop,
             offline_mode: force_offline || (probe.offline_ready && !probe.network_online),
+            // Never pre-fill an account name: the user has to choose their own.
+            username: String::new(),
             ..Default::default()
         };
 
@@ -2265,7 +2267,7 @@ pub fn render_installer(
             let hr = UiRect::new(cx, y, half, 36.0 * scale);
             let ur = UiRect::new(cx + half + 14.0 * scale, y, half, 36.0 * scale);
             let _ = state.hostname_input.render(canvas, text_engine, hr.x, hr.y, hr.w, hr.h, scale, theme, "thinkpad", 13.5 * scale, None);
-            let _ = state.username_input.render(canvas, text_engine, ur.x, ur.y, ur.w, ur.h, scale, theme, "ml", 13.5 * scale, None);
+            let _ = state.username_input.render(canvas, text_engine, ur.x, ur.y, ur.w, ur.h, scale, theme, "alex", 13.5 * scale, None);
             hits.push((hr, HitAction::FocusField(ActiveField::Hostname)));
             hits.push((ur, HitAction::FocusField(ActiveField::Username)));
             y += 52.0 * scale;
@@ -4362,6 +4364,12 @@ mod tests {
         state.luks_confirm_input.set_text("luks-pass-123");
         state.user_pass_input.set_text("user-pass-123");
         state.user_pass_confirm_input.set_text("user-pass-123");
+
+        // The account name is never pre-filled; the user step stays blocked until one is typed.
+        assert_eq!(state.username_input.text(), "");
+        state.step = WizardStep::User;
+        assert!(state.validate_current_step().is_err());
+        state.username_input.set_text("alex");
 
         for &step in &WizardStep::ORDERED {
             state.step = step;
