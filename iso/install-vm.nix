@@ -143,13 +143,18 @@ HELP
       if [ "$drm_w" -gt "$HOST_W" ]; then
         HOST_W="$drm_w"
       fi
-      if [ "$PHYS_DPI" -eq 0 ] && [ -r "$conn_dir/edid" ]; then
+      # Mixed setups (e.g. 27" 1440p next to a 28" 4K): the first connector in glob order
+      # is arbitrary, so the HiDPI panel wins. Override with --dpi if needed.
+      if [ -r "$conn_dir/edid" ]; then
         edid_w_cm="$(od -An -tu1 -j21 -N1 "$conn_dir/edid" 2>/dev/null | tr -d '[:space:]' || true)"
         case "$edid_w_cm" in
           ""|*[!0-9]*) ;;
           *)
             if [ "$edid_w_cm" -ge 18 ]; then
-              PHYS_DPI="$(( (drm_w * 254 + edid_w_cm * 50) / (edid_w_cm * 100) ))"
+              conn_dpi="$(( (drm_w * 254 + edid_w_cm * 50) / (edid_w_cm * 100) ))"
+              if [ "$conn_dpi" -gt "$PHYS_DPI" ]; then
+                PHYS_DPI="$conn_dpi"
+              fi
             fi
             ;;
         esac
