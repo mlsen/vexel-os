@@ -101,11 +101,15 @@ in
     # Fast in-RAM zram swap + periodic SSD TRIM + early OOM protection against RAM spikes
     zramSwap.enable = lib.mkDefault true;
     services.fstrim.enable = lib.mkDefault true;
+    # Only the user slices are watched: vexel-wm starts every app in its own
+    # app-vexel-*.scope, so oomd kills the offending app instead of the whole
+    # session. Root/system slices stay unmanaged so big nix-daemon builds
+    # (nixos-rebuild) are never killed halfway.
     systemd.oomd = {
       enable = lib.mkDefault true;
-      enableRootSlice = lib.mkDefault true;
+      enableRootSlice = lib.mkDefault false;
+      enableSystemSlice = lib.mkDefault false;
       enableUserSlices = lib.mkDefault true;
-      enableSystemSlice = lib.mkDefault true;
     };
 
     # Flake-native Nix configuration + VEXEL OS Cachix binary cache + nh helper
