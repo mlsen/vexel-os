@@ -7,7 +7,10 @@ use crate::generator::{
     generate_config, validate_device_path, validate_hostname, validate_password_pair,
     validate_username, FilesystemChoice, InstallPlan, PartitionMode, OPTIONAL_APPS,
 };
-use crate::probe::{format_bytes, GpuVendor, PartitionInfo, SystemProbe};
+use crate::probe::{
+    esp_partition_blocker, format_bytes, root_partition_blocker, GpuVendor, PartitionBlocker,
+    PartitionInfo, SystemProbe,
+};
 use crate::runner::InstallPhase;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +72,7 @@ pub enum ActiveField {
     WifiPass,
     LuksPass,
     LuksConfirm,
+    DualConfirm,
     Hostname,
     Username,
     FullName,
@@ -309,8 +313,12 @@ pub struct WizardState {
     pub selected_wifi_ssid: Option<String>,
     pub wifi_pass_input: TextInput,
     pub wifi_status: Option<String>,
-    pub selected_esp_idx: Option<usize>,
-    pub selected_root_idx: Option<usize>,
+    /// Dual-boot selections are kept as device paths, never as list indices, so a
+    /// rescan can never silently retarget them to another partition.
+    pub selected_esp_path: Option<String>,
+    pub selected_root_path: Option<String>,
+    /// The user must type the root partition's name before it can be formatted.
+    pub dual_confirm_input: TextInput,
     pub luks_pass_input: TextInput,
     pub luks_confirm_input: TextInput,
     pub hostname_input: TextInput,
@@ -358,22 +366,9 @@ impl WizardState {
             plan.disk_device.clear();
         }
 
-        let all_parts: Vec<&PartitionInfo> = probe
-            .disks
-            .iter()
-            .filter(|d| !d.is_boot_medium)
-            .flat_map(|d| d.partitions.iter())
-            .collect();
-        let selected_esp_idx = all_parts.iter().position(|p| {
-            p.fstype
-                .as_deref()
-                .map(|f| f.eq_ignore_ascii_case("vfat") || f.eq_ignore_ascii_case("fat32"))
-                .unwrap_or(false)
-        });
-        let selected_root_idx = all_parts
-            .iter()
-            .enumerate()
-            .position(|(i, _)| Some(i) != selected_esp_idx);
+        // The ESP is only pre-selected when it is unambiguous (it is never formatted);
+        // the root partition is never pre-selected.
+        let selected_esp_path = single_usable_esp(&probe);
 
         let german = vexel_i18n::current_locale()
             .to_ascii_lowercase()
@@ -390,6 +385,8 @@ impl WizardState {
         luks_pass.focused = false;
         let mut luks_confirm = TextInput::new_password();
         luks_confirm.focused = false;
+        let mut dual_confirm = TextInput::new();
+        dual_confirm.focused = false;
         let mut hostname_input = TextInput::with_text(&plan.host_name);
         hostname_input.focused = false;
         let mut username_input = TextInput::with_text(&plan.username);
@@ -427,8 +424,9 @@ impl WizardState {
             selected_wifi_ssid: None,
             wifi_pass_input: wifi_pass,
             wifi_status: None,
-            selected_esp_idx,
-            selected_root_idx,
+            selected_esp_path,
+            selected_root_path: None,
+            dual_confirm_input: dual_confirm,
             luks_pass_input: luks_pass,
             luks_confirm_input: luks_confirm,
             hostname_input,
@@ -473,6 +471,7 @@ impl WizardState {
         self.wifi_pass_input.focused = target == Some(ActiveField::WifiPass);
         self.luks_pass_input.focused = target == Some(ActiveField::LuksPass);
         self.luks_confirm_input.focused = target == Some(ActiveField::LuksConfirm);
+        self.dual_confirm_input.focused = target == Some(ActiveField::DualConfirm);
         self.hostname_input.focused = target == Some(ActiveField::Hostname);
         self.username_input.focused = target == Some(ActiveField::Username);
         self.fullname_input.focused = target == Some(ActiveField::FullName);
@@ -487,6 +486,7 @@ impl WizardState {
             ActiveField::WifiPass => Some(&mut self.wifi_pass_input),
             ActiveField::LuksPass => Some(&mut self.luks_pass_input),
             ActiveField::LuksConfirm => Some(&mut self.luks_confirm_input),
+            ActiveField::DualConfirm => Some(&mut self.dual_confirm_input),
             ActiveField::Hostname => Some(&mut self.hostname_input),
             ActiveField::Username => Some(&mut self.username_input),
             ActiveField::FullName => Some(&mut self.fullname_input),
@@ -569,6 +569,7 @@ impl WizardState {
     pub fn cycle_focus_in_step(&mut self, reverse: bool) {
         let fields: &[ActiveField] = match self.step {
             WizardStep::Region => &[ActiveField::KbTest],
+            WizardStep::Disk if self.is_dual_boot() => &[ActiveField::DualConfirm],
             WizardStep::Disk if self.plan.encrypt_luks => {
                 &[ActiveField::LuksPass, ActiveField::LuksConfirm]
             }
@@ -596,33 +597,111 @@ impl WizardState {
     }
 
     pub fn installable_partitions(&self) -> Vec<&PartitionInfo> {
-        self.probe
-            .disks
-            .iter()
-            .filter(|d| !d.is_boot_medium)
-            .flat_map(|d| d.partitions.iter())
-            .collect()
+        installable_partitions(&self.probe)
+    }
+
+    pub fn is_dual_boot(&self) -> bool {
+        matches!(self.plan.partition_mode, PartitionMode::ExistingPartitions { .. })
+    }
+
+    /// ESP column: every FAT partition, usable ones first. Hit indices refer to this order.
+    pub fn esp_choices(&self) -> Vec<PartChoice<'_>> {
+        let mut v: Vec<PartChoice<'_>> = self
+            .installable_partitions()
+            .into_iter()
+            .filter(|p| {
+                matches!(
+                    p.fstype.as_deref().map(str::to_ascii_lowercase).as_deref(),
+                    Some("vfat" | "fat" | "fat16" | "fat32" | "msdos")
+                ) && !p.is_mapper
+            })
+            .map(|part| PartChoice { part, blocker: esp_partition_blocker(part) })
+            .collect();
+        v.sort_by_key(|c| c.blocker.is_some());
+        v
+    }
+
+    /// Root column: every real partition except FAT ones, usable ones first.
+    pub fn root_choices(&self) -> Vec<PartChoice<'_>> {
+        let esp = self.selected_esp_path.as_deref();
+        let mut v: Vec<PartChoice<'_>> = self
+            .installable_partitions()
+            .into_iter()
+            .filter(|p| !p.is_mapper && Some(p.path.as_str()) != esp)
+            .map(|part| PartChoice { part, blocker: root_partition_blocker(part) })
+            .filter(|c| c.blocker != Some(PartitionBlocker::FatData))
+            .collect();
+        v.sort_by_key(|c| c.blocker.is_some());
+        v
+    }
+
+    pub fn select_esp_choice(&mut self, idx: usize) {
+        let path = self
+            .esp_choices()
+            .get(idx)
+            .filter(|c| c.blocker.is_none())
+            .map(|c| c.part.path.clone());
+        if let Some(path) = path {
+            if self.selected_root_path.as_deref() == Some(path.as_str()) {
+                self.selected_root_path = None;
+                self.dual_confirm_input.clear();
+            }
+            self.selected_esp_path = Some(path);
+            self.sync_dual_boot_partitions();
+        }
+    }
+
+    pub fn select_root_choice(&mut self, idx: usize) {
+        let path = self
+            .root_choices()
+            .get(idx)
+            .filter(|c| c.blocker.is_none())
+            .map(|c| c.part.path.clone());
+        if let Some(path) = path {
+            if self.selected_root_path.as_deref() != Some(path.as_str()) {
+                self.dual_confirm_input.clear();
+            }
+            self.selected_root_path = Some(path);
+            self.sync_dual_boot_partitions();
+            self.focus_field(Some(ActiveField::DualConfirm));
+        }
+    }
+
+    /// Drop selections that no longer exist or are no longer safe (e.g. after a rescan).
+    pub fn revalidate_dual_boot_selection(&mut self) {
+        let esp_ok = self.selected_esp_path.as_deref().is_some_and(|path| {
+            self.installable_partitions()
+                .into_iter()
+                .any(|p| p.path == path && esp_partition_blocker(p).is_none())
+        });
+        if !esp_ok {
+            self.selected_esp_path = single_usable_esp(&self.probe);
+        }
+        let root_ok = self.selected_root_path.as_deref().is_some_and(|path| {
+            Some(path) != self.selected_esp_path.as_deref()
+                && self
+                    .installable_partitions()
+                    .into_iter()
+                    .any(|p| p.path == path && root_partition_blocker(p).is_none())
+        });
+        if !root_ok {
+            self.selected_root_path = None;
+            self.dual_confirm_input.clear();
+        }
+        if self.is_dual_boot() {
+            self.sync_dual_boot_partitions();
+        }
+    }
+
+    pub fn selected_root_partition(&self) -> Option<&PartitionInfo> {
+        let path = self.selected_root_path.as_deref()?;
+        self.installable_partitions().into_iter().find(|p| p.path == path)
     }
 
     pub fn sync_dual_boot_partitions(&mut self) {
-        let parts: Vec<String> = self
-            .installable_partitions()
-            .into_iter()
-            .map(|p| p.path.clone())
-            .collect();
-        let esp = self
-            .selected_esp_idx
-            .and_then(|i| parts.get(i))
-            .cloned()
-            .unwrap_or_default();
-        let root = self
-            .selected_root_idx
-            .and_then(|i| parts.get(i))
-            .cloned()
-            .unwrap_or_default();
         self.plan.partition_mode = PartitionMode::ExistingPartitions {
-            esp_partition: esp,
-            root_partition: root,
+            esp_partition: self.selected_esp_path.clone().unwrap_or_default(),
+            root_partition: self.selected_root_path.clone().unwrap_or_default(),
         };
     }
 
@@ -649,6 +728,35 @@ impl WizardState {
             }
             validate_device_path(esp_partition)?;
             validate_device_path(root_partition)?;
+            let parts = self.installable_partitions();
+            let esp = parts.iter().find(|p| &p.path == esp_partition);
+            let root = parts.iter().find(|p| &p.path == root_partition);
+            let (Some(esp), Some(root)) = (esp, root) else {
+                return Err(if self.german {
+                    "Die gewählte Partition ist nicht mehr vorhanden — bitte neu scannen.".into()
+                } else {
+                    "The selected partition no longer exists — please rescan.".into()
+                });
+            };
+            if let Some(b) = esp_partition_blocker(esp) {
+                return Err(format!("{}: {}", esp.path, b.label(self.german)));
+            }
+            if let Some(b) = root_partition_blocker(root) {
+                return Err(format!("{}: {}", root.path, b.label(self.german)));
+            }
+            if !dual_confirm_matches(self.dual_confirm_input.text(), root) {
+                return Err(if self.german {
+                    format!(
+                        "Zur Bestätigung „{}“ eintippen — diese Partition wird vollständig gelöscht.",
+                        root.name
+                    )
+                } else {
+                    format!(
+                        "Type \"{}\" to confirm — this partition will be completely erased.",
+                        root.name
+                    )
+                });
+            }
             return Ok(());
         }
         let Some(idx) = self.selected_disk_idx else {
@@ -1686,8 +1794,9 @@ pub fn render_installer(
             y += mode_h + 10.0 * scale;
 
             if is_dual {
-                let parts = state.installable_partitions();
-                if parts.is_empty() {
+                let esp_choices = state.esp_choices();
+                let root_choices = state.root_choices();
+                if esp_choices.is_empty() && root_choices.is_empty() {
                     text_engine.draw_text(
                         canvas,
                         if de {
@@ -1709,7 +1818,9 @@ pub fn render_installer(
                     );
                     y += 32.0 * scale;
                 } else {
+                    const MAX_ROWS: usize = 6;
                     let col_w = (cw - 12.0 * scale) * 0.5;
+                    let root_x = cx + col_w + 12.0 * scale;
                     draw_section_label(
                         canvas,
                         text_engine,
@@ -1719,56 +1830,109 @@ pub fn render_installer(
                         scale,
                         ui_font,
                         c_muted,
-                        if de { "Vorhandene EFI-Partition (/boot, unformatiert)" } else { "Existing EFI Partition (/boot, kept)" },
+                        if de { "EFI-Partition (bleibt erhalten)" } else { "EFI partition (kept)" },
                     );
                     draw_section_label(
                         canvas,
                         text_engine,
-                        cx + col_w + 12.0 * scale,
+                        root_x,
                         y,
                         col_w,
                         scale,
                         ui_font,
-                        c_muted,
-                        if de { "Ziel-Root-Partition (/, wird formatiert)" } else { "Target Root Partition (/, formatted)" },
+                        c_err,
+                        if de { "Ziel für VEXEL (wird gelöscht)" } else { "Target for VEXEL (erased)" },
                     );
                     y += 18.0 * scale;
-                    for (pi, part) in parts.iter().take(4).enumerate() {
-                        let fs_lbl = part.fstype.as_deref().unwrap_or("raw");
-                        let lbl = format!("{} · {} ({})", part.path, format_bytes(part.size_bytes), fs_lbl);
-                        let esp_r = UiRect::new(cx, y, col_w, 28.0 * scale);
-                        let root_r = UiRect::new(cx + col_w + 12.0 * scale, y, col_w, 28.0 * scale);
-                        let esp_sel = state.selected_esp_idx == Some(pi);
-                        let root_sel = state.selected_root_idx == Some(pi);
-                        draw_secondary_btn(
-                            canvas,
-                            text_engine,
-                            esp_r,
-                            &lbl,
-                            hovered == Some(HitAction::SelectEspPart(pi)),
-                            scale,
-                            ui_font,
-                            if esp_sel { c_accent.with_alpha(40) } else { c_surface },
-                            c_surface_alt,
-                            if esp_sel { c_accent } else { c_border },
-                            c_text,
+                    let part_label = |c: &PartChoice<'_>| {
+                        let mut l = format!(
+                            "{} · {} · {}",
+                            c.part.name,
+                            format_bytes(c.part.size_bytes),
+                            c.part.fstype.as_deref().unwrap_or(if de { "leer" } else { "empty" })
                         );
-                        draw_secondary_btn(
-                            canvas,
-                            text_engine,
-                            root_r,
-                            &lbl,
-                            hovered == Some(HitAction::SelectRootPart(pi)),
-                            scale,
-                            ui_font,
-                            if root_sel { c_accent.with_alpha(40) } else { c_surface },
-                            c_surface_alt,
-                            if root_sel { c_accent } else { c_border },
-                            c_text,
-                        );
-                        hits.push((esp_r, HitAction::SelectEspPart(pi)));
-                        hits.push((root_r, HitAction::SelectRootPart(pi)));
+                        if let Some(lbl) = c.part.label.as_deref() {
+                            l.push_str(&format!(" „{lbl}“"));
+                        }
+                        if let Some(b) = c.blocker {
+                            l.push_str(&format!(" — {}", b.label(de)));
+                        }
+                        l
+                    };
+                    let rows = esp_choices.len().max(root_choices.len()).min(MAX_ROWS);
+                    for row in 0..rows {
+                        for (col_x, choice, is_esp) in [
+                            (cx, esp_choices.get(row), true),
+                            (root_x, root_choices.get(row), false),
+                        ] {
+                            let Some(c) = choice else { continue };
+                            let r = UiRect::new(col_x, y, col_w, 28.0 * scale);
+                            let selected = if is_esp {
+                                state.selected_esp_path.as_deref() == Some(c.part.path.as_str())
+                            } else {
+                                state.selected_root_path.as_deref() == Some(c.part.path.as_str())
+                            };
+                            let action = if is_esp {
+                                HitAction::SelectEspPart(row)
+                            } else {
+                                HitAction::SelectRootPart(row)
+                            };
+                            let usable = c.blocker.is_none();
+                            let accent = if is_esp { c_accent } else { c_err };
+                            draw_secondary_btn(
+                                canvas,
+                                text_engine,
+                                r,
+                                &part_label(c),
+                                usable && hovered == Some(action),
+                                scale,
+                                ui_font,
+                                if selected { accent.with_alpha(40) } else if usable { c_surface } else { c_surface.with_alpha(60) },
+                                c_surface_alt,
+                                if selected { accent } else { c_border },
+                                if usable { c_text } else { c_muted },
+                            );
+                            if usable {
+                                hits.push((r, action));
+                            }
+                        }
                         y += 32.0 * scale;
+                    }
+                    let hidden = esp_choices.len().saturating_sub(MAX_ROWS)
+                        + root_choices.len().saturating_sub(MAX_ROWS);
+                    let usable_root = root_choices.iter().any(|c| c.blocker.is_none());
+                    let note = if !usable_root {
+                        Some(if de {
+                            "Keine freie Partition ≥ 20 GiB gefunden. Lege sie vorher in Windows (Datenträgerverwaltung → Volume verkleinern) an.".to_string()
+                        } else {
+                            "No free partition ≥ 20 GiB found. Create one first in Windows (Disk Management → Shrink Volume).".to_string()
+                        })
+                    } else if hidden > 0 {
+                        Some(if de {
+                            format!("{hidden} weitere Partition(en) ausgeblendet.")
+                        } else {
+                            format!("{hidden} more partition(s) hidden.")
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(note) = note {
+                        text_engine.draw_text_ellipsized(
+                            canvas,
+                            &note,
+                            cx as i32,
+                            y as i32,
+                            cw as i32,
+                            (20.0 * scale) as i32,
+                            TextStyle {
+                                font_family: ui_font,
+                                size: 11.5 * scale,
+                                color: c_warn,
+                                align: TextAlign::Left,
+                                ..Default::default()
+                            },
+                        );
+                        y += 22.0 * scale;
                     }
                 }
             } else if state.probe.disks.is_empty() {
@@ -1935,9 +2099,19 @@ pub fn render_installer(
                 canvas,
                 text_engine,
                 enc_r,
-                state.plan.encrypt_luks,
-                if de { "Festplatte verschlüsseln (LUKS2)" } else { "Encrypt disk (LUKS2)" },
-                hovered == Some(HitAction::ToggleEncrypt),
+                state.plan.encrypt_luks && !is_dual,
+                if is_dual {
+                    if de {
+                        "Verschlüsselung (LUKS2) — im Dual-Boot-Modus nicht verfügbar"
+                    } else {
+                        "Encryption (LUKS2) — not available in dual-boot mode"
+                    }
+                } else if de {
+                    "Festplatte verschlüsseln (LUKS2)"
+                } else {
+                    "Encrypt disk (LUKS2)"
+                },
+                !is_dual && hovered == Some(HitAction::ToggleEncrypt),
                 scale,
                 ui_font,
                 c_surface,
@@ -1947,7 +2121,9 @@ pub fn render_installer(
                 c_text,
                 c_accent_txt,
             );
-            hits.push((enc_r, HitAction::ToggleEncrypt));
+            if !is_dual {
+                hits.push((enc_r, HitAction::ToggleEncrypt));
+            }
             y += 42.0 * scale;
 
             // Compact storage feature toggles: Btrfs /home Snapshots · Hibernation (@swap) · TPM2 Auto-Unlock
@@ -1998,9 +2174,15 @@ pub fn render_installer(
                 canvas,
                 text_engine,
                 tpm_r,
-                state.plan.enable_tpm2,
-                "TPM2 Auto-Unlock",
-                hovered == Some(HitAction::ToggleTpm2),
+                state.plan.enable_tpm2 && state.plan.encrypt_luks && !is_dual,
+                if state.plan.encrypt_luks && !is_dual {
+                    "TPM2 Auto-Unlock"
+                } else if de {
+                    "TPM2 (nur mit LUKS)"
+                } else {
+                    "TPM2 (needs LUKS)"
+                },
+                state.plan.encrypt_luks && !is_dual && hovered == Some(HitAction::ToggleTpm2),
                 scale,
                 ui_font,
                 c_surface,
@@ -2010,10 +2192,23 @@ pub fn render_installer(
                 c_text,
                 c_accent_txt,
             );
-            hits.push((tpm_r, HitAction::ToggleTpm2));
+            if state.plan.encrypt_luks && !is_dual {
+                hits.push((tpm_r, HitAction::ToggleTpm2));
+            }
             y += opt_h + 10.0 * scale;
 
-            if state.plan.encrypt_luks {
+            if is_dual {
+                if let Some(root) = state.selected_root_partition() {
+                    let r = UiRect::new(cx, y, cw, 36.0 * scale);
+                    let placeholder = if de {
+                        format!("Zur Bestätigung „{}“ eintippen — wird gelöscht", root.name)
+                    } else {
+                        format!("Type \"{}\" to confirm — will be erased", root.name)
+                    };
+                    state.dual_confirm_input.render(canvas, text_engine, r.x, r.y, r.w, r.h, scale, theme, &placeholder, 13.0 * scale, None);
+                    hits.push((r, HitAction::FocusField(ActiveField::DualConfirm)));
+                }
+            } else if state.plan.encrypt_luks {
                 let half = (cw - 12.0 * scale) * 0.5;
                 let r1 = UiRect::new(cx, y, half, 36.0 * scale);
                 let r2 = UiRect::new(cx + half + 12.0 * scale, y, half, 36.0 * scale);
@@ -2850,10 +3045,43 @@ pub fn render_installer(
                     let warn_h = 46.0 * scale;
                     canvas.fill_rounded_rect(cx, y, cw, warn_h, 8.0 * scale, c_err.with_alpha(32));
                     canvas.stroke_rounded_rect(cx, y, cw, warn_h, 8.0 * scale, 1.2 * scale, c_err);
-                    let warn_txt = if de {
-                        format!("ACHTUNG: Alle Daten auf {} werden vollständig gelöscht!", state.plan.disk_device)
-                    } else {
-                        format!("WARNING: All data on {} will be permanently erased!", state.plan.disk_device)
+                    let dual_parts = match &state.plan.partition_mode {
+                        PartitionMode::ExistingPartitions { esp_partition, root_partition } => {
+                            Some((esp_partition.clone(), root_partition.clone()))
+                        }
+                        PartitionMode::EraseDisk => None,
+                    };
+                    let root_desc = state.selected_root_partition().map(|p| {
+                        format!(
+                            "{} ({}, {}{})",
+                            p.path,
+                            format_bytes(p.size_bytes),
+                            p.fstype.as_deref().unwrap_or(if de { "leer" } else { "empty" }),
+                            p.label.as_deref().map(|l| format!(", „{l}“")).unwrap_or_default()
+                        )
+                    });
+                    let warn_txt = match (&dual_parts, &root_desc) {
+                        (Some(_), Some(root)) => {
+                            if de {
+                                format!("ACHTUNG: Partition {root} wird gelöscht. Alle anderen Partitionen bleiben erhalten.")
+                            } else {
+                                format!("WARNING: Partition {root} will be erased. All other partitions are kept.")
+                            }
+                        }
+                        (Some((_, root)), None) => {
+                            if de {
+                                format!("ACHTUNG: Partition {root} wird gelöscht.")
+                            } else {
+                                format!("WARNING: Partition {root} will be erased.")
+                            }
+                        }
+                        (None, _) => {
+                            if de {
+                                format!("ACHTUNG: Alle Daten auf {} werden vollständig gelöscht!", state.plan.disk_device)
+                            } else {
+                                format!("WARNING: All data on {} will be permanently erased!", state.plan.disk_device)
+                            }
+                        }
                     };
                     text_engine.draw_text_ellipsized(
                         canvas,
@@ -2904,7 +3132,17 @@ pub fn render_installer(
                         format!(" + {}", effective_extras.join(", "))
                     };
                     let summary_rows = [
-                        (if de { "Ziel-Datenträger" } else { "Target Disk" }, state.plan.disk_device.clone()),
+                        match &dual_parts {
+                            Some((esp, root)) => (
+                                "Dual-Boot",
+                                if de {
+                                    format!("Root: {root} (wird formatiert) · EFI: {esp} (bleibt)")
+                                } else {
+                                    format!("Root: {root} (formatted) · EFI: {esp} (kept)")
+                                },
+                            ),
+                            None => (if de { "Ziel-Datenträger" } else { "Target Disk" }, state.plan.disk_device.clone()),
+                        },
                         (if de { "Dateisystem" } else { "Filesystem" }, fs_desc),
                         (if de { "Computer & Benutzer" } else { "Host & User" }, format!("{} @ {} (Auto-Login: {})", state.plan.username, state.plan.host_name, if state.plan.auto_login { "On" } else { "Off" })),
                         (if de { "Region & Tastatur" } else { "Region & Keyboard" }, format!("{} · {} · {}", state.plan.locale, state.plan.time_zone, state.plan.kb_layout)),
@@ -3742,6 +3980,37 @@ fn draw_checkbox_row(
     );
 }
 
+/// One row of the dual-boot partition picker.
+pub struct PartChoice<'a> {
+    pub part: &'a PartitionInfo,
+    pub blocker: Option<PartitionBlocker>,
+}
+
+fn installable_partitions(probe: &SystemProbe) -> Vec<&PartitionInfo> {
+    probe
+        .disks
+        .iter()
+        .filter(|d| !d.is_boot_medium)
+        .flat_map(|d| d.partitions.iter())
+        .collect()
+}
+
+fn single_usable_esp(probe: &SystemProbe) -> Option<String> {
+    let mut usable = installable_partitions(probe)
+        .into_iter()
+        .filter(|p| esp_partition_blocker(p).is_none());
+    match (usable.next(), usable.next()) {
+        (Some(p), None) => Some(p.path.clone()),
+        _ => None,
+    }
+}
+
+/// Accepts the kernel name (`nvme0n1p5`) or the full path (`/dev/nvme0n1p5`).
+pub fn dual_confirm_matches(typed: &str, root: &PartitionInfo) -> bool {
+    let t = typed.trim();
+    !t.is_empty() && (t == root.name || t == root.path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3789,6 +4058,99 @@ mod tests {
                 },
             ],
         }
+    }
+
+    fn part(name: &str, gib: u64, fstype: Option<&str>, parttype: Option<&str>) -> PartitionInfo {
+        PartitionInfo {
+            name: name.into(),
+            path: format!("/dev/{name}"),
+            size_bytes: gib * 1024 * 1024 * 1024,
+            fstype: fstype.map(Into::into),
+            label: None,
+            mountpoints: vec![],
+            parttype: parttype.map(Into::into),
+            is_mapper: false,
+        }
+    }
+
+    /// Typical Windows laptop with a shrunk C: and an empty partition for Linux.
+    fn windows_probe() -> SystemProbe {
+        let mut probe = sample_probe();
+        probe.disks[0].partitions = vec![
+            PartitionInfo {
+                size_bytes: 600 * 1024 * 1024,
+                ..part("nvme0n1p1", 0, Some("vfat"), Some(crate::probe::GPT_ESP))
+            },
+            part("nvme0n1p2", 0, None, Some("e3c9e316-0b5c-4db8-817d-f92df00215ae")),
+            part("nvme0n1p3", 300, Some("ntfs"), Some("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")),
+            part("nvme0n1p4", 1, Some("ntfs"), Some("de94bba4-06d1-4d40-a16a-bfd50179d6ac")),
+            part("nvme0n1p5", 120, None, Some("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")),
+        ];
+        probe
+    }
+
+    #[test]
+    fn dual_boot_never_preselects_root_and_blocks_windows() {
+        let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
+        let mut state = WizardState::new(windows_probe(), "catppuccin-frappe".into(), true, false);
+        state.step = WizardStep::Disk;
+        state.plan.encrypt_luks = true;
+        state.plan.enable_tpm2 = true;
+
+        // Entering dual-boot: LUKS/TPM off, unambiguous ESP picked, root left empty.
+        state.plan.encrypt_luks = false;
+        state.plan.enable_tpm2 = false;
+        state.revalidate_dual_boot_selection();
+        state.sync_dual_boot_partitions();
+        assert_eq!(state.selected_esp_path.as_deref(), Some("/dev/nvme0n1p1"));
+        assert_eq!(state.selected_root_path, None);
+        assert!(state.validate_current_step().is_err());
+
+        // Only the empty partition is selectable as root; Windows, MSR and recovery are not.
+        let roots = state.root_choices();
+        let usable: Vec<&str> = roots
+            .iter()
+            .filter(|c| c.blocker.is_none())
+            .map(|c| c.part.path.as_str())
+            .collect();
+        assert_eq!(usable, vec!["/dev/nvme0n1p5"]);
+        let c_drive = roots.iter().find(|c| c.part.name == "nvme0n1p3").unwrap();
+        assert_eq!(c_drive.blocker, Some(PartitionBlocker::Windows));
+
+        // Blocked rows render without a hit box.
+        let mut canvas = Canvas::new(980, 680).unwrap();
+        let mut text = TextEngine::new();
+        let f = render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
+        assert!(f.hits.iter().any(|(_, a)| *a == HitAction::SelectRootPart(0)));
+        assert!(!f.hits.iter().any(|(_, a)| *a == HitAction::SelectRootPart(1)));
+        assert!(!f.hits.iter().any(|(_, a)| *a == HitAction::ToggleEncrypt));
+
+        // Selecting a blocked index does nothing; the usable one needs typed confirmation.
+        state.select_root_choice(1);
+        assert_eq!(state.selected_root_path, None);
+        state.select_root_choice(0);
+        assert_eq!(state.selected_root_path.as_deref(), Some("/dev/nvme0n1p5"));
+        assert!(state.validate_current_step().is_err());
+        state.dual_confirm_input.set_text("nvme0n1p3");
+        assert!(state.validate_current_step().is_err());
+        state.dual_confirm_input.set_text("nvme0n1p5");
+        assert!(state.validate_current_step().is_ok());
+
+        // A rescan where the partition got formatted as NTFS drops the selection.
+        state.probe.disks[0].partitions[4].fstype = Some("ntfs".into());
+        state.revalidate_dual_boot_selection();
+        assert_eq!(state.selected_root_path, None);
+        assert_eq!(state.dual_confirm_input.text(), "");
+        assert!(state.validate_current_step().is_err());
+    }
+
+    #[test]
+    fn small_windows_esp_is_rejected() {
+        let mut probe = windows_probe();
+        probe.disks[0].partitions[0].size_bytes = 100 * 1024 * 1024;
+        let state = WizardState::new(probe, "catppuccin-frappe".into(), true, false);
+        assert_eq!(state.selected_esp_path, None);
+        assert_eq!(state.esp_choices()[0].blocker, Some(PartitionBlocker::TooSmall));
     }
 
     #[test]

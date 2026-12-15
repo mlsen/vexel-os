@@ -677,7 +677,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     } else {
         ""
     };
-    let tpm2_block = if plan.enable_tpm2 {
+    let tpm2_block = if plan.enable_tpm2 && plan.encrypt_luks && use_disko {
         "\n    security.tpm2.enable = true;"
     } else {
         ""
@@ -689,6 +689,14 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         )
     } else {
         String::new()
+    };
+
+    // Dual-boot: show the systemd-boot menu so Windows can be picked, and keep few
+    // generations because the ESP is shared with Windows.
+    let dual_boot_block = if use_disko {
+        ""
+    } else {
+        "\n  boot.loader.timeout = 5;\n  boot.loader.systemd-boot.configurationLimit = 5;\n"
     };
 
     let configuration_nix = format!(
@@ -728,7 +736,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
       autoLoginUser = {auto_login};
     }};{snapshots_block}{tpm2_block}{hibernation_block}
   }};
-{unfree_block}{extra_pkgs_block}
+{dual_boot_block}{unfree_block}{extra_pkgs_block}
   users.users."{user}" = {{
     isNormalUser = true;
     description = "{full_name}";
@@ -759,6 +767,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         snapshots_block = snapshots_block,
         tpm2_block = tpm2_block,
         hibernation_block = hibernation_block,
+        dual_boot_block = dual_boot_block,
         unfree_block = unfree_block,
         extra_pkgs_block = extra_pkgs_block,
         user = escape_nix_str(user),
@@ -1074,6 +1083,8 @@ mod tests {
         let dcfg = generate_config(&dual).unwrap();
         assert!(!dcfg.flake_nix.contains("disko.nixosModules.disko"));
         assert!(!dcfg.configuration_nix.contains("./disko.nix"));
+        assert!(dcfg.configuration_nix.contains("boot.loader.timeout = 5;"));
+        assert!(!cfg.configuration_nix.contains("boot.loader.timeout"));
 
         // Reject identical ESP and root partition
         let bad_dual = InstallPlan {

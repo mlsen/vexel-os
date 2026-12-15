@@ -42,6 +42,10 @@ pub struct PartitionInfo {
     pub fstype: Option<String>,
     pub label: Option<String>,
     pub mountpoints: Vec<String>,
+    /// GPT partition type GUID (lowercase) or MBR type (e.g. `0xef`), if known.
+    pub parttype: Option<String>,
+    /// `true` for device-mapper children (e.g. an opened LUKS volume), never installable.
+    pub is_mapper: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,6 +181,8 @@ struct LsblkDevice {
     fstype: Option<String>,
     label: Option<String>,
     #[serde(default)]
+    parttype: Option<String>,
+    #[serde(default)]
     mountpoints: Vec<Option<String>>,
     #[serde(default)]
     mountpoint: Option<String>,
@@ -257,6 +263,12 @@ fn flatten_partitions(children: &[LsblkDevice], out: &mut Vec<PartitionInfo>) {
                 fstype: child.fstype.clone().filter(|s| !s.trim().is_empty()),
                 label: child.label.clone().filter(|s| !s.trim().is_empty()),
                 mountpoints: collect_mountpoints(child),
+                parttype: child
+                    .parttype
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty()),
+                is_mapper: dtype == "crypt",
             });
         }
         flatten_partitions(&child.children, out);
@@ -327,7 +339,7 @@ pub fn detect_disks() -> Result<Vec<DiskInfo>, String> {
             "--json",
             "--bytes",
             "--output",
-            "NAME,PATH,SIZE,MODEL,TRAN,RM,RO,TYPE,MOUNTPOINTS,FSTYPE,LABEL",
+            "NAME,PATH,SIZE,MODEL,TRAN,RM,RO,TYPE,MOUNTPOINTS,FSTYPE,LABEL,PARTTYPE",
         ])
         .output()
         .map_err(|e| format!("failed to run lsblk: {e}"))?;
@@ -339,6 +351,145 @@ pub fn detect_disks() -> Result<Vec<DiskInfo>, String> {
         ));
     }
     parse_lsblk_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// GPT type GUID of an EFI System Partition.
+pub const GPT_ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+const GPT_MS_RESERVED: &str = "e3c9e316-0b5c-4db8-817d-f92df00215ae";
+const GPT_WIN_RECOVERY: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
+/// systemd-boot keeps every kernel + initrd generation on the ESP: the default
+/// 100 MB Windows ESP fills up after the first rebuild.
+pub const MIN_DUALBOOT_ESP_BYTES: u64 = 500 * 1024 * 1024;
+pub const MIN_DUALBOOT_ROOT_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+/// Why a partition must not be used in dual-boot mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartitionBlocker {
+    Mounted,
+    Mapper,
+    Windows,
+    BitLocker,
+    Encrypted,
+    SystemPartition,
+    FatData,
+    RaidOrLvm,
+    NotEsp,
+    TooSmall,
+}
+
+impl PartitionBlocker {
+    pub fn label(self, de: bool) -> &'static str {
+        match (self, de) {
+            (Self::Mounted, true) => "eingehängt",
+            (Self::Mounted, false) => "mounted",
+            (Self::Mapper, true) => "geöffnetes Gerät",
+            (Self::Mapper, false) => "mapped device",
+            (Self::Windows, true) => "Windows (NTFS) – geschützt",
+            (Self::Windows, false) => "Windows (NTFS) – protected",
+            (Self::BitLocker, true) => "BitLocker – geschützt",
+            (Self::BitLocker, false) => "BitLocker – protected",
+            (Self::Encrypted, true) => "verschlüsselt (LUKS) – geschützt",
+            (Self::Encrypted, false) => "encrypted (LUKS) – protected",
+            (Self::SystemPartition, true) => "System-/Wiederherstellungspartition",
+            (Self::SystemPartition, false) => "system/recovery partition",
+            (Self::FatData, true) => "FAT/exFAT – geschützt",
+            (Self::FatData, false) => "FAT/exFAT – protected",
+            (Self::RaidOrLvm, true) => "RAID/LVM/ZFS-Mitglied",
+            (Self::RaidOrLvm, false) => "RAID/LVM/ZFS member",
+            (Self::NotEsp, true) => "keine EFI-Partition",
+            (Self::NotEsp, false) => "not an EFI partition",
+            (Self::TooSmall, true) => "zu klein",
+            (Self::TooSmall, false) => "too small",
+        }
+    }
+}
+
+fn fstype_lower(p: &PartitionInfo) -> String {
+    p.fstype.as_deref().unwrap_or("").trim().to_ascii_lowercase()
+}
+
+/// A partition may only be formatted as the new root if it carries nothing that
+/// looks like Windows, encrypted or otherwise in-use data.
+pub fn root_partition_blocker(p: &PartitionInfo) -> Option<PartitionBlocker> {
+    if p.is_mapper {
+        return Some(PartitionBlocker::Mapper);
+    }
+    if !p.mountpoints.is_empty() {
+        return Some(PartitionBlocker::Mounted);
+    }
+    let pt = p.parttype.as_deref().unwrap_or("");
+    if pt == GPT_ESP || pt == GPT_MS_RESERVED || pt == GPT_WIN_RECOVERY || pt == "0xef" || pt == "0x27" {
+        return Some(PartitionBlocker::SystemPartition);
+    }
+    match fstype_lower(p).as_str() {
+        "ntfs" | "ntfs3" => return Some(PartitionBlocker::Windows),
+        "bitlocker" => return Some(PartitionBlocker::BitLocker),
+        "crypto_luks" => return Some(PartitionBlocker::Encrypted),
+        "vfat" | "fat" | "fat16" | "fat32" | "msdos" | "exfat" => {
+            return Some(PartitionBlocker::FatData)
+        }
+        "lvm2_member" | "linux_raid_member" | "zfs_member" | "bcache" => {
+            return Some(PartitionBlocker::RaidOrLvm)
+        }
+        "swap" | "iso9660" | "udf" => return Some(PartitionBlocker::SystemPartition),
+        _ => {}
+    }
+    if p.size_bytes < MIN_DUALBOOT_ROOT_BYTES {
+        return Some(PartitionBlocker::TooSmall);
+    }
+    None
+}
+
+/// The ESP is kept (not formatted) but must really be an ESP and large enough
+/// for systemd-boot's kernels.
+pub fn esp_partition_blocker(p: &PartitionInfo) -> Option<PartitionBlocker> {
+    if p.is_mapper {
+        return Some(PartitionBlocker::Mapper);
+    }
+    if !p.mountpoints.is_empty() {
+        return Some(PartitionBlocker::Mounted);
+    }
+    if !matches!(fstype_lower(p).as_str(), "vfat" | "fat" | "fat16" | "fat32" | "msdos") {
+        return Some(PartitionBlocker::NotEsp);
+    }
+    match p.parttype.as_deref() {
+        Some(pt) if pt != GPT_ESP && pt != "0xef" => return Some(PartitionBlocker::NotEsp),
+        _ => {}
+    }
+    if p.size_bytes < MIN_DUALBOOT_ESP_BYTES {
+        return Some(PartitionBlocker::TooSmall);
+    }
+    None
+}
+
+/// Fresh `lsblk` view of a single partition, used for the last-moment safety
+/// check right before anything is formatted.
+pub fn probe_partition(path: &str) -> Result<PartitionInfo, String> {
+    let out = Command::new("lsblk")
+        .args([
+            "--json",
+            "--bytes",
+            "--output",
+            "NAME,PATH,SIZE,TYPE,MOUNTPOINTS,FSTYPE,LABEL,PARTTYPE",
+            path,
+        ])
+        .output()
+        .map_err(|e| format!("failed to run lsblk: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "lsblk {path} exited with {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    let parsed: LsblkRoot = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("lsblk JSON parse error: {e}"))?;
+    let mut parts = Vec::new();
+    flatten_partitions(&parsed.blockdevices, &mut parts);
+    parts
+        .into_iter()
+        .find(|p| p.path == path)
+        .ok_or_else(|| format!("{path} is not a partition"))
 }
 
 pub fn detect_gpu_from_lspci(output: &str) -> (GpuVendor, String) {

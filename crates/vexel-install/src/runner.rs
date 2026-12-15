@@ -525,6 +525,23 @@ fn run_installation_blocking(
         } => {
             drop(luks_passphrase);
             let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
+            // Last-moment safety net: re-read both partitions from the kernel and refuse
+            // anything that looks like Windows, BitLocker, LUKS or a mounted filesystem,
+            // even if the UI state was stale.
+            let root_now = crate::probe::probe_partition(root_partition)?;
+            if let Some(b) = crate::probe::root_partition_blocker(&root_now) {
+                return Err(format!(
+                    "Refusing to format {root_partition}: {}",
+                    b.label(false)
+                ));
+            }
+            let esp_now = crate::probe::probe_partition(esp_partition)?;
+            if let Some(b) = crate::probe::esp_partition_blocker(&esp_now) {
+                return Err(format!(
+                    "Refusing to use {esp_partition} as EFI partition: {}",
+                    b.label(false)
+                ));
+            }
             let _ = tx.send(RunnerEvent::Log(format!(
                 "Dual-boot mode: formatting {} ({}) and preserving ESP {}",
                 root_partition,

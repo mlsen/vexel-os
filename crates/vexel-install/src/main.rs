@@ -282,6 +282,7 @@ impl InstallerApp {
                             .position(|d| !d.is_boot_medium)
                     });
                 self.wizard.sync_inputs_to_plan();
+                self.wizard.revalidate_dual_boot_selection();
                 self.dirty = true;
             }
             HitAction::ToggleDropdown(kind) => {
@@ -387,17 +388,20 @@ impl InstallerApp {
             }
             HitAction::SetPartModeDualBoot => {
                 self.wizard.plan.encrypt_luks = false;
+                self.wizard.plan.enable_tpm2 = false;
+                self.wizard.luks_pass_input.clear();
+                self.wizard.luks_confirm_input.clear();
+                self.wizard.focus_field(None);
+                self.wizard.revalidate_dual_boot_selection();
                 self.wizard.sync_dual_boot_partitions();
                 self.dirty = true;
             }
             HitAction::SelectEspPart(idx) => {
-                self.wizard.selected_esp_idx = Some(idx);
-                self.wizard.sync_dual_boot_partitions();
+                self.wizard.select_esp_choice(idx);
                 self.dirty = true;
             }
             HitAction::SelectRootPart(idx) => {
-                self.wizard.selected_root_idx = Some(idx);
-                self.wizard.sync_dual_boot_partitions();
+                self.wizard.select_root_choice(idx);
                 self.dirty = true;
             }
             HitAction::ToggleSnapshots => {
@@ -408,7 +412,7 @@ impl InstallerApp {
                 self.wizard.plan.enable_hibernation = !self.wizard.plan.enable_hibernation;
                 self.dirty = true;
             }
-            HitAction::ToggleTpm2 => {
+            HitAction::ToggleTpm2 if self.wizard.plan.encrypt_luks && !self.wizard.is_dual_boot() => {
                 self.wizard.plan.enable_tpm2 = !self.wizard.plan.enable_tpm2;
                 self.dirty = true;
             }
@@ -429,15 +433,19 @@ impl InstallerApp {
                 self.wizard.plan.filesystem = FilesystemChoice::Ext4;
                 self.dirty = true;
             }
-            HitAction::ToggleEncrypt => {
+            HitAction::ToggleEncrypt if !self.wizard.is_dual_boot() => {
                 self.wizard.plan.encrypt_luks = !self.wizard.plan.encrypt_luks;
                 if self.wizard.plan.encrypt_luks {
+                    self.wizard.plan.enable_tpm2 = self.wizard.probe.has_tpm2;
                     self.wizard.focus_field(Some(ActiveField::LuksPass));
                 } else {
+                    self.wizard.plan.enable_tpm2 = false;
                     self.wizard.focus_field(None);
                 }
                 self.dirty = true;
             }
+            // Encryption and TPM2 are locked in dual-boot mode / without LUKS.
+            HitAction::ToggleEncrypt | HitAction::ToggleTpm2 => {}
             HitAction::ToggleAutoLogin => {
                 self.wizard.plan.auto_login = !self.wizard.plan.auto_login;
                 self.dirty = true;
