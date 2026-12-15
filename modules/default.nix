@@ -168,7 +168,14 @@
         enable = lib.mkOption {
           type = lib.types.bool;
           default = false;
-          description = "Enable TPM2 tooling and systemd-initrd support for automatic LUKS2 unlocking.";
+          description = "Enable TPM2 tooling and automatic LUKS2 unlocking in the systemd initrd. Run vexel-tpm2-enroll once after installation to bind the disk to the TPM.";
+        };
+
+        luksDevice = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "cryptroot";
+          description = "Name of the boot.initrd.luks.devices entry to unlock via TPM2 (vexel-install uses \"cryptroot\").";
         };
       };
 
@@ -176,7 +183,7 @@
         enable = lib.mkOption {
           type = lib.types.bool;
           default = false;
-          description = "Enable Secure Boot tooling (sbctl + bootspec) for signed UEFI boot.";
+          description = "Install Secure Boot tooling (sbctl) only. Boot files are not signed: lanzaboote is not integrated yet.";
         };
       };
     };
@@ -185,7 +192,7 @@
       enable = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Configure a dedicated swapfile and suspend-then-hibernate defaults.";
+        description = "Configure a swapfile and suspend-then-hibernate on laptops. The systemd initrd resumes via the HibernateLocation EFI variable, so no resume_offset is needed.";
       };
 
       swapFile = lib.mkOption {
@@ -203,13 +210,13 @@
       resumeDevice = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional block device path for kernel hibernation resume (boot.resumeDevice).";
+        description = "Optional override for boot.resumeDevice; not needed with the systemd initrd on UEFI.";
       };
 
       resumeOffset = lib.mkOption {
         type = lib.types.nullOr lib.types.ints.unsigned;
         default = null;
-        description = "Optional physical file offset for Btrfs swapfile resume (resume_offset= kernel param).";
+        description = "Optional resume_offset= override; not needed with the systemd initrd on UEFI.";
       };
     };
 

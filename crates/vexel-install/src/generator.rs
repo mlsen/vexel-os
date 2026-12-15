@@ -677,10 +677,12 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     } else {
         ""
     };
-    let tpm2_block = if plan.enable_tpm2 && plan.encrypt_luks && use_disko {
-        "\n    security.tpm2.enable = true;"
-    } else {
-        ""
+    // The LUKS device name is always recorded so TPM2 can also be switched on
+    // later from Settings; enrolling happens after install (vexel-tpm2-enroll).
+    let tpm2_block = match (plan.encrypt_luks && use_disko, plan.enable_tpm2) {
+        (true, true) => "\n    security.tpm2 = {\n      enable = true;\n      luksDevice = \"cryptroot\";\n    };",
+        (true, false) => "\n    security.tpm2.luksDevice = \"cryptroot\";",
+        (false, _) => "",
     };
     let hibernation_block = if plan.enable_hibernation {
         format!(
@@ -1067,7 +1069,9 @@ mod tests {
         assert!(cfg.flake_nix.contains("nixos-hardware.follows = \"vexel-os/nixos-hardware\";"));
         assert!(cfg.flake_nix.contains("nixos-hardware.nixosModules.\"lenovo-thinkpad-t14-amd-gen4\""));
         assert!(cfg.configuration_nix.contains("snapshots.enable = true;"));
-        assert!(cfg.configuration_nix.contains("security.tpm2.enable = true;"));
+        assert!(cfg
+            .configuration_nix
+            .contains("security.tpm2 = {\n      enable = true;\n      luksDevice = \"cryptroot\";"));
         assert!(cfg.configuration_nix.contains("fingerprint = true;"));
         assert!(cfg.configuration_nix.contains("hibernation = {"));
         assert!(cfg.disko_nix.contains("\"/@swap\""));
