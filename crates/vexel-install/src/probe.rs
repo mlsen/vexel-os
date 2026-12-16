@@ -413,7 +413,11 @@ impl PartitionBlocker {
 }
 
 fn fstype_lower(p: &PartitionInfo) -> String {
-    p.fstype.as_deref().unwrap_or("").trim().to_ascii_lowercase()
+    p.fstype
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
 }
 
 /// A partition may only be formatted as the new root if it carries nothing that
@@ -426,7 +430,12 @@ pub fn root_partition_blocker(p: &PartitionInfo) -> Option<PartitionBlocker> {
         return Some(PartitionBlocker::Mounted);
     }
     let pt = p.parttype.as_deref().unwrap_or("");
-    if pt == GPT_ESP || pt == GPT_MS_RESERVED || pt == GPT_WIN_RECOVERY || pt == "0xef" || pt == "0x27" {
+    if pt == GPT_ESP
+        || pt == GPT_MS_RESERVED
+        || pt == GPT_WIN_RECOVERY
+        || pt == "0xef"
+        || pt == "0x27"
+    {
         return Some(PartitionBlocker::SystemPartition);
     }
     match fstype_lower(p).as_str() {
@@ -457,7 +466,10 @@ pub fn esp_partition_blocker(p: &PartitionInfo) -> Option<PartitionBlocker> {
     if !p.mountpoints.is_empty() {
         return Some(PartitionBlocker::Mounted);
     }
-    if !matches!(fstype_lower(p).as_str(), "vfat" | "fat" | "fat16" | "fat32" | "msdos") {
+    if !matches!(
+        fstype_lower(p).as_str(),
+        "vfat" | "fat" | "fat16" | "fat32" | "msdos"
+    ) {
         return Some(PartitionBlocker::NotEsp);
     }
     match p.parttype.as_deref() {
@@ -490,8 +502,8 @@ pub fn probe_partition(path: &str) -> Result<PartitionInfo, String> {
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let parsed: LsblkRoot = serde_json::from_slice(&out.stdout)
-        .map_err(|e| format!("lsblk JSON parse error: {e}"))?;
+    let parsed: LsblkRoot =
+        serde_json::from_slice(&out.stdout).map_err(|e| format!("lsblk JSON parse error: {e}"))?;
     let mut parts = Vec::new();
     flatten_partitions(&parsed.blockdevices, &mut parts);
     parts
@@ -1027,18 +1039,33 @@ pub fn parse_nmcli_wifi_list(raw: &str) -> Vec<WifiNetwork> {
                 signal,
                 secured,
                 active,
-                security: if secured { security.to_string() } else { String::new() },
+                security: if secured {
+                    security.to_string()
+                } else {
+                    String::new()
+                },
             });
         }
     }
-    nets.sort_by(|a, b| b.active.cmp(&a.active).then_with(|| b.signal.cmp(&a.signal)));
+    nets.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.signal.cmp(&a.signal))
+    });
     nets
 }
 
 /// Blocking (seconds): call from a worker thread.
 pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
     let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "SSID,SIGNAL,SECURITY,ACTIVE", "dev", "wifi", "list"])
+        .args([
+            "-t",
+            "-f",
+            "SSID,SIGNAL,SECURITY,ACTIVE",
+            "dev",
+            "wifi",
+            "list",
+        ])
         .output()
     else {
         return Vec::new();
@@ -1077,7 +1104,11 @@ fn nmcli(args: &[&str]) -> Result<(), String> {
         Ok(())
     } else {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        Err(if err.is_empty() { format!("nmcli exited with {}", out.status) } else { err })
+        Err(if err.is_empty() {
+            format!("nmcli exited with {}", out.status)
+        } else {
+            err
+        })
     }
 }
 
@@ -1102,8 +1133,18 @@ pub fn connect_wifi_network(
     const CON: &str = "vexel-install-wifi";
     let _ = nmcli(&["connection", "delete", "id", CON]);
     nmcli(&[
-        "connection", "add", "type", "wifi", "con-name", CON, "ifname", "*", "ssid", ssid,
-        "wifi-sec.key-mgmt", key_mgmt,
+        "connection",
+        "add",
+        "type",
+        "wifi",
+        "con-name",
+        CON,
+        "ifname",
+        "*",
+        "ssid",
+        ssid,
+        "wifi-sec.key-mgmt",
+        key_mgmt,
     ])?;
 
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -1121,7 +1162,16 @@ pub fn connect_wifi_network(
         &format!("802-11-wireless-security.psk:{pw}\n"),
     )?;
     let path_str = secret_path.display().to_string();
-    let result = nmcli(&["--wait", "60", "connection", "up", "id", CON, "passwd-file", &path_str]);
+    let result = nmcli(&[
+        "--wait",
+        "60",
+        "connection",
+        "up",
+        "id",
+        CON,
+        "passwd-file",
+        &path_str,
+    ]);
     drop(secret);
     match result {
         Ok(()) => Ok(format!("Connected to {ssid}")),
@@ -1145,7 +1195,10 @@ mod tests {
                 "21K3001AGE",
                 GpuVendor::Amd
             ),
-            Some(HwProfileMatch { attr: "lenovo-thinkpad-t14-amd-gen4", exact: true })
+            Some(HwProfileMatch {
+                attr: "lenovo-thinkpad-t14-amd-gen4",
+                exact: true
+            })
         );
         assert_eq!(
             match_nixos_hardware_profile(
@@ -1154,11 +1207,17 @@ mod tests {
                 "AMD Ryzen 7040Series",
                 GpuVendor::Amd
             ),
-            Some(HwProfileMatch { attr: "framework-13-7040-amd", exact: true })
+            Some(HwProfileMatch {
+                attr: "framework-13-7040-amd",
+                exact: true
+            })
         );
         assert_eq!(
             match_nixos_hardware_profile("Dell Inc.", "XPS", "XPS 15 9520", GpuVendor::Nvidia),
-            Some(HwProfileMatch { attr: "dell-xps-15-9520-nvidia", exact: true })
+            Some(HwProfileMatch {
+                attr: "dell-xps-15-9520-nvidia",
+                exact: true
+            })
         );
         assert_eq!(
             match_nixos_hardware_profile("QEMU", "Standard PC", "Q35", GpuVendor::Auto),
@@ -1167,21 +1226,43 @@ mod tests {
         let m = |v: &str, f: &str, p: &str, g| match_nixos_hardware_profile(v, f, p, g);
         // Framework 13 with Ryzen AI 300 is not the 7040 module
         assert_eq!(
-            m("Framework", "Laptop 13", "Laptop 13 (AMD Ryzen AI 300 Series)", GpuVendor::Amd),
-            Some(HwProfileMatch { attr: "framework-amd-ai-300-series", exact: true })
+            m(
+                "Framework",
+                "Laptop 13",
+                "Laptop 13 (AMD Ryzen AI 300 Series)",
+                GpuVendor::Amd
+            ),
+            Some(HwProfileMatch {
+                attr: "framework-amd-ai-300-series",
+                exact: true
+            })
         );
         // X1 Yoga / Nano are not the X1 Carbon module
         assert_eq!(
             m("LENOVO", "ThinkPad X1 Yoga Gen 8", "21HQ", GpuVendor::Intel),
-            Some(HwProfileMatch { attr: "lenovo-thinkpad-x1-yoga-8th-gen", exact: true })
+            Some(HwProfileMatch {
+                attr: "lenovo-thinkpad-x1-yoga-8th-gen",
+                exact: true
+            })
         );
         assert_eq!(
             m("LENOVO", "ThinkPad X1 Nano Gen 2", "21E8", GpuVendor::Intel),
-            Some(HwProfileMatch { attr: "lenovo-thinkpad-x1-nano", exact: false })
+            Some(HwProfileMatch {
+                attr: "lenovo-thinkpad-x1-nano",
+                exact: false
+            })
         );
         assert_eq!(
-            m("LENOVO", "ThinkPad X1 Carbon Gen 11", "21HM", GpuVendor::Intel),
-            Some(HwProfileMatch { attr: "lenovo-thinkpad-x1-11th-gen", exact: true })
+            m(
+                "LENOVO",
+                "ThinkPad X1 Carbon Gen 11",
+                "21HM",
+                GpuVendor::Intel
+            ),
+            Some(HwProfileMatch {
+                attr: "lenovo-thinkpad-x1-11th-gen",
+                exact: true
+            })
         );
         // Unknown generation is only a guess
         assert_eq!(
@@ -1190,7 +1271,7 @@ mod tests {
         );
     }
 
-#[test]
+    #[test]
     fn parses_nmcli_wifi_list_deduplicated_and_sorted() {
         let raw = "CafeWifi:62:WPA2:no\nHomeNet:88:WPA2:yes\nCafeWifi:75:WPA2:no\n:90::no\nLab\\:5G:40:WPA3:no\n";
         let nets = parse_nmcli_wifi_list(raw);
@@ -1263,10 +1344,12 @@ mod tests {
         let intel = "00:02.0 VGA compatible controller [0300]: Intel Corporation WhiskeyLake-U GT2 [UHD Graphics 620] [8086:3ea0]";
         assert_eq!(detect_gpu_from_lspci(intel).0, GpuVendor::Intel);
 
-        let nvidia = "01:00.0 3D controller [0302]: NVIDIA Corporation GA106 [GeForce RTX 3060] [10de:2503]";
+        let nvidia =
+            "01:00.0 3D controller [0302]: NVIDIA Corporation GA106 [GeForce RTX 3060] [10de:2503]";
         assert_eq!(detect_gpu_from_lspci(nvidia).0, GpuVendor::Nvidia);
 
-        let virtio = "00:01.0 VGA compatible controller [0300]: Red Hat, Inc. Virtio 1.0 GPU [1af4:1050]";
+        let virtio =
+            "00:01.0 VGA compatible controller [0300]: Red Hat, Inc. Virtio 1.0 GPU [1af4:1050]";
         assert_eq!(detect_gpu_from_lspci(virtio).0, GpuVendor::Auto);
     }
 

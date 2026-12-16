@@ -8,8 +8,8 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use crate::generator::{
-    generate_config, hash_password_for_nixos, render_disko_nix_full, FilesystemChoice,
-    InstallPlan, PartitionMode,
+    generate_config, hash_password_for_nixos, render_disko_nix_full, FilesystemChoice, InstallPlan,
+    PartitionMode,
 };
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -109,11 +109,17 @@ impl InstallPhase {
         match (self, german) {
             (InstallPhase::Preparing, true) => "Vorbereitung & Passwort-Hash…",
             (InstallPhase::Preparing, false) => "Preparing & hashing credentials…",
-            (InstallPhase::Partitioning, true) => "Datenträger partitionieren & formatieren (disko)…",
+            (InstallPhase::Partitioning, true) => {
+                "Datenträger partitionieren & formatieren (disko)…"
+            }
             (InstallPhase::Partitioning, false) => "Partitioning & formatting target disk (disko)…",
             (InstallPhase::GeneratingHardwareConfig, true) => "Hardware-Konfiguration erzeugen…",
-            (InstallPhase::GeneratingHardwareConfig, false) => "Generating hardware-configuration.nix…",
-            (InstallPhase::WritingNixConfig, true) => "VEXEL OS Flake nach /mnt/etc/nixos schreiben…",
+            (InstallPhase::GeneratingHardwareConfig, false) => {
+                "Generating hardware-configuration.nix…"
+            }
+            (InstallPhase::WritingNixConfig, true) => {
+                "VEXEL OS Flake nach /mnt/etc/nixos schreiben…"
+            }
             (InstallPhase::WritingNixConfig, false) => "Writing VEXEL OS flake to /mnt/etc/nixos…",
             (InstallPhase::InstallingSystem, true) => "VEXEL OS installieren (nixos-install)…",
             (InstallPhase::InstallingSystem, false) => "Installing VEXEL OS (nixos-install)…",
@@ -315,7 +321,9 @@ fn build_privileged_invocation(
     });
     let mut full = Vec::with_capacity(args.len() + extra_env.len() + 3);
     full.push(env_bin.to_string());
-    full.push(format!("PATH=/run/wrappers/bin:/run/current-system/sw/bin:{sys_path}"));
+    full.push(format!(
+        "PATH=/run/wrappers/bin:/run/current-system/sw/bin:{sys_path}"
+    ));
     for (k, v) in extra_env {
         full.push(format!("{k}={v}"));
     }
@@ -509,11 +517,7 @@ fn run_installation_blocking(
             stream_command(
                 tx,
                 "nixos-generate-config",
-                &[
-                    "--no-filesystems".into(),
-                    "--root".into(),
-                    "/mnt".into(),
-                ],
+                &["--no-filesystems".into(), "--root".into(), "/mnt".into()],
                 &[],
                 true,
             )?;
@@ -553,7 +557,12 @@ fn run_installation_blocking(
                     stream_command(
                         tx,
                         "mkfs.btrfs",
-                        &["-f".into(), "-L".into(), "vexel-root".into(), root_partition.clone()],
+                        &[
+                            "-f".into(),
+                            "-L".into(),
+                            "vexel-root".into(),
+                            root_partition.clone(),
+                        ],
                         &[],
                         true,
                     )?;
@@ -624,7 +633,12 @@ fn run_installation_blocking(
                     stream_command(
                         tx,
                         "mkfs.ext4",
-                        &["-F".into(), "-L".into(), "vexel-root".into(), root_partition.clone()],
+                        &[
+                            "-F".into(),
+                            "-L".into(),
+                            "vexel-root".into(),
+                            root_partition.clone(),
+                        ],
                         &[],
                         true,
                     )?;
@@ -664,7 +678,12 @@ fn run_installation_blocking(
     generated.write_to_dir(staging_dir, None)?;
 
     let install_files: Vec<&str> = if use_disko {
-        vec!["flake.nix", "configuration.nix", "disko.nix", "vexel-managed.nix"]
+        vec![
+            "flake.nix",
+            "configuration.nix",
+            "disko.nix",
+            "vexel-managed.nix",
+        ]
     } else {
         vec!["flake.nix", "configuration.nix", "vexel-managed.nix"]
     };
@@ -702,10 +721,8 @@ mod tests {
 
     #[test]
     fn offline_install_args_include_all_present_override_inputs() {
-        let fake_inputs = std::env::temp_dir().join(format!(
-            "vexel-offline-inputs-test-{}",
-            std::process::id()
-        ));
+        let fake_inputs =
+            std::env::temp_dir().join(format!("vexel-offline-inputs-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&fake_inputs);
         fs::create_dir_all(fake_inputs.join("nixpkgs")).unwrap();
         fs::create_dir_all(fake_inputs.join("vexel-os")).unwrap();
@@ -735,10 +752,8 @@ mod tests {
 
     #[test]
     fn offline_install_args_canonicalize_symlink_inputs() {
-        let base = std::env::temp_dir().join(format!(
-            "vexel-offline-symlink-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("vexel-offline-symlink-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let real_store = base.join("store");
         let etc_links = base.join("etc-links");
@@ -772,10 +787,8 @@ mod tests {
 
     #[test]
     fn secret_key_file_is_removed_on_drop() {
-        let key_path = std::env::temp_dir().join(format!(
-            "vexel-luks-key-test-{}",
-            std::process::id()
-        ));
+        let key_path =
+            std::env::temp_dir().join(format!("vexel-luks-key-test-{}", std::process::id()));
         {
             let _guard = SecretKeyFile::write_secure(&key_path, "super-secret").unwrap();
             assert!(key_path.exists());
@@ -786,10 +799,8 @@ mod tests {
 
     #[test]
     fn disko_offline_passes_nix_config_via_env_not_invalid_cli_flag() {
-        let base = std::env::temp_dir().join(format!(
-            "vexel-disko-env-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("vexel-disko-env-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("nixpkgs")).unwrap();
 

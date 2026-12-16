@@ -217,7 +217,9 @@ impl GreeterApp {
     }
 
     fn current_session(&self) -> &WaylandSession {
-        &self.sessions[self.selected_session.min(self.sessions.len().saturating_sub(1))]
+        &self.sessions[self
+            .selected_session
+            .min(self.sessions.len().saturating_sub(1))]
     }
 
     fn mark_all_dirty(&mut self) {
@@ -461,8 +463,7 @@ impl GreeterApp {
             Color::from_hex_or(&self.theme.colors.surface, Color::rgba(30, 34, 45, 255));
         let c_surface_alt =
             Color::from_hex_or(&self.theme.colors.titlebar, Color::rgba(38, 43, 56, 255));
-        let c_border =
-            Color::from_hex_or(&self.theme.colors.border, Color::rgba(53, 60, 79, 255));
+        let c_border = Color::from_hex_or(&self.theme.colors.border, Color::rgba(53, 60, 79, 255));
         let c_accent =
             Color::from_hex_or(&self.theme.colors.accent, Color::rgba(76, 139, 245, 255));
         let c_accent_txt = Color::from_hex_or(&self.theme.colors.accent_text, Color::WHITE);
@@ -474,8 +475,10 @@ impl GreeterApp {
             &self.theme.colors.text_secondary,
             Color::rgba(162, 172, 192, 255),
         );
-        let c_muted =
-            Color::from_hex_or(&self.theme.colors.text_muted, Color::rgba(115, 126, 150, 255));
+        let c_muted = Color::from_hex_or(
+            &self.theme.colors.text_muted,
+            Color::rgba(115, 126, 150, 255),
+        );
         let c_warn = Color::from_hex_or(&self.theme.colors.warn, Color::rgba(229, 160, 67, 255));
         let c_err = Color::from_hex_or(&self.theme.colors.err, Color::rgba(229, 91, 105, 255));
 
@@ -587,7 +590,15 @@ impl GreeterApp {
                     c_surface.with_alpha(210)
                 },
             );
-            canvas.stroke_rounded_rect(kb_x, pill_y, kb_w, pill_h, 6.0 * scale, 1.0 * scale, c_border);
+            canvas.stroke_rounded_rect(
+                kb_x,
+                pill_y,
+                kb_w,
+                pill_h,
+                6.0 * scale,
+                1.0 * scale,
+                c_border,
+            );
             self.text_engine.draw_text(
                 &mut canvas,
                 &self.kb_layout_short,
@@ -760,8 +771,12 @@ impl GreeterApp {
             if self.users.len() > 1 {
                 let arrow_w = 28.0 * scale;
                 let prev_r = UiRect::new(card_x + 24.0 * scale, name_y, arrow_w, name_h);
-                let next_r =
-                    UiRect::new(card_x + card_w - 24.0 * scale - arrow_w, name_y, arrow_w, name_h);
+                let next_r = UiRect::new(
+                    card_x + card_w - 24.0 * scale - arrow_w,
+                    name_y,
+                    arrow_w,
+                    name_h,
+                );
 
                 for (rect, lbl, target) in [
                     (prev_r, "‹", HoverTarget::UserPrev),
@@ -932,7 +947,11 @@ impl GreeterApp {
             };
             canvas.fill_rounded_rect(inp_x, btn_y, inp_w, btn_h, 8.0 * scale, btn_bg);
             let login_lbl = if self.checking {
-                if de { "Wird angemeldet…" } else { "Signing in…" }
+                if de {
+                    "Wird angemeldet…"
+                } else {
+                    "Signing in…"
+                }
             } else if de {
                 "Anmelden"
             } else {
@@ -1110,7 +1129,11 @@ impl GreeterApp {
                     rect.h,
                     7.0 * scale,
                     1.0 * scale,
-                    if confirming { c_accent_txt.with_alpha(120) } else { c_border },
+                    if confirming {
+                        c_accent_txt.with_alpha(120)
+                    } else {
+                        c_border
+                    },
                 );
                 self.text_engine.draw_text(
                     &mut canvas,
@@ -1165,19 +1188,34 @@ impl GreeterApp {
         if s.eye_btn_rect.map(|r| r.contains(px, py)).unwrap_or(false) {
             return Some(HoverTarget::EyeBtn);
         }
-        if s.login_btn_rect.map(|r| r.contains(px, py)).unwrap_or(false) {
+        if s.login_btn_rect
+            .map(|r| r.contains(px, py))
+            .unwrap_or(false)
+        {
             return Some(HoverTarget::LoginBtn);
         }
-        if s.layout_btn_rect.map(|r| r.contains(px, py)).unwrap_or(false) {
+        if s.layout_btn_rect
+            .map(|r| r.contains(px, py))
+            .unwrap_or(false)
+        {
             return Some(HoverTarget::LayoutBtn);
         }
-        if s.user_prev_rect.map(|r| r.contains(px, py)).unwrap_or(false) {
+        if s.user_prev_rect
+            .map(|r| r.contains(px, py))
+            .unwrap_or(false)
+        {
             return Some(HoverTarget::UserPrev);
         }
-        if s.user_next_rect.map(|r| r.contains(px, py)).unwrap_or(false) {
+        if s.user_next_rect
+            .map(|r| r.contains(px, py))
+            .unwrap_or(false)
+        {
             return Some(HoverTarget::UserNext);
         }
-        if s.session_btn_rect.map(|r| r.contains(px, py)).unwrap_or(false) {
+        if s.session_btn_rect
+            .map(|r| r.contains(px, py))
+            .unwrap_or(false)
+        {
             return Some(HoverTarget::SessionBtn);
         }
         for &(action, rect) in &s.power_rects {
@@ -1205,10 +1243,31 @@ impl CompositorHandler for GreeterApp {
             }
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for GreeterApp {
@@ -1219,7 +1278,12 @@ impl OutputHandler for GreeterApp {
         self.spawn_surface_for_output(output, qh);
     }
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: wl_output::WlOutput) {
+    fn output_destroyed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
         self.surfaces.retain(|s| s.wl_output != output);
         if self.active_surface_idx >= self.surfaces.len() {
             self.active_surface_idx = self.surfaces.len().saturating_sub(1);
@@ -1310,8 +1374,25 @@ impl SeatHandler for GreeterApp {
 }
 
 impl KeyboardHandler for GreeterApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.key_repeater.clear();
     }
 
@@ -1624,9 +1705,11 @@ fn read_battery_label() -> Option<String> {
                 continue;
             }
         }
-        let Ok(cap) = std::fs::read_to_string(path.join("capacity"))
-            .and_then(|s| s.trim().parse::<u8>().map_err(|_| std::io::Error::other("parse")))
-        else {
+        let Ok(cap) = std::fs::read_to_string(path.join("capacity")).and_then(|s| {
+            s.trim()
+                .parse::<u8>()
+                .map_err(|_| std::io::Error::other("parse"))
+        }) else {
             continue;
         };
         let status = std::fs::read_to_string(path.join("status")).unwrap_or_default();
@@ -1666,10 +1749,8 @@ fn main() {
         registry_queue_init(&conn).expect("failed to init wayland registry");
     let qh = event_queue.handle();
 
-    let compositor_state =
-        CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
-    let layer_shell =
-        LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1 unavailable");
+    let compositor_state = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
+    let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1 unavailable");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
 
     let theme = load_theme(cli.theme.as_deref());
@@ -1677,7 +1758,6 @@ fn main() {
     let users = discover_users();
     let sessions = discover_wayland_sessions(&cli.session_cmd);
     let greetd_sock = std::env::var_os("GREETD_SOCK").map(PathBuf::from);
-
 
     let mut app = GreeterApp {
         registry_state: RegistryState::new(&globals),

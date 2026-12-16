@@ -148,7 +148,14 @@ pub fn authenticate_and_start(
     session_cmd: &[String],
     session_env: &[String],
 ) -> AuthOutcome {
-    authenticate_and_start_with_info(sock_path, username, password, session_cmd, session_env, |_| {})
+    authenticate_and_start_with_info(
+        sock_path,
+        username,
+        password,
+        session_cmd,
+        session_env,
+        |_| {},
+    )
 }
 
 /// Variant of `authenticate_and_start` that invokes `on_info` whenever PAM emits an informational
@@ -546,7 +553,10 @@ pub fn discover_wayland_sessions(default_cmd: &str) -> Vec<WaylandSession> {
         for path in paths {
             if let Ok(content) = fs::read_to_string(&path) {
                 if let Some(sess) = parse_session_desktop(&content) {
-                    if !sessions.iter().any(|s: &WaylandSession| s.name == sess.name) {
+                    if !sessions
+                        .iter()
+                        .any(|s: &WaylandSession| s.name == sess.name)
+                    {
                         sessions.push(sess);
                     }
                 }
@@ -622,10 +632,8 @@ mod tests {
 
     #[test]
     fn greetd_ipc_roundtrip_success_flow() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "vexel-greetd-ok-{}.sock",
-            std::process::id()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("vexel-greetd-ok-{}.sock", std::process::id()));
         let _ = fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -682,10 +690,8 @@ mod tests {
 
     #[test]
     fn greetd_ipc_handles_auth_error_and_cancels() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "vexel-greetd-fail-{}.sock",
-            std::process::id()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("vexel-greetd-fail-{}.sock", std::process::id()));
         let _ = fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -716,13 +722,8 @@ mod tests {
             write_frame(&mut conn, &GreetdResponse::Success).unwrap();
         });
 
-        let outcome = authenticate_and_start(
-            &sock_path,
-            "alice",
-            "wrong",
-            &["vexel-wm".into()],
-            &[],
-        );
+        let outcome =
+            authenticate_and_start(&sock_path, "alice", "wrong", &["vexel-wm".into()], &[]);
         server.join().unwrap();
         let _ = fs::remove_file(&sock_path);
 
@@ -788,10 +789,8 @@ Exec=/nonexistent/vexel-missing-bin-xyz
 
     #[test]
     fn greetd_does_not_send_password_to_visible_prompt() {
-        let sock_path = std::env::temp_dir().join(format!(
-            "vexel-greetd-visible-{}.sock",
-            std::process::id()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("vexel-greetd-visible-{}.sock", std::process::id()));
         let _ = fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).unwrap();
 
@@ -811,13 +810,8 @@ Exec=/nonexistent/vexel-missing-bin-xyz
             write_frame(&mut conn, &GreetdResponse::Success).unwrap();
         });
 
-        let outcome = authenticate_and_start(
-            &sock_path,
-            "alice",
-            "top-secret",
-            &["vexel-wm".into()],
-            &[],
-        );
+        let outcome =
+            authenticate_and_start(&sock_path, "alice", "top-secret", &["vexel-wm".into()], &[]);
         server.join().unwrap();
         let _ = fs::remove_file(&sock_path);
         assert_eq!(outcome, AuthOutcome::Failed("OTP code:".into()));

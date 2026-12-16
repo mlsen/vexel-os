@@ -332,8 +332,7 @@ pub struct GeneratedConfig {
 
 impl GeneratedConfig {
     pub fn write_to_dir(&self, dir: &Path, offline_lock_src: Option<&Path>) -> Result<(), String> {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+        fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
 
         let files = [
             ("flake.nix", &self.flake_nix),
@@ -393,7 +392,9 @@ pub fn validate_hostname(raw: &str) -> Result<(), String> {
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err("Hostname may only contain lowercase letters (a-z), digits (0-9), and '-'.".into());
+        return Err(
+            "Hostname may only contain lowercase letters (a-z), digits (0-9), and '-'.".into(),
+        );
     }
     Ok(())
 }
@@ -563,7 +564,12 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         ""
     };
     let hw_module_line = hw_profile
-        .map(|p| format!("\n        nixos-hardware.nixosModules.\"{}\"", escape_nix_str(p)))
+        .map(|p| {
+            format!(
+                "\n        nixos-hardware.nixosModules.\"{}\"",
+                escape_nix_str(p)
+            )
+        })
         .unwrap_or_default();
 
     let flake_nix = format!(
@@ -660,11 +666,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         "{ pkgs, ... }:"
     };
 
-    let disko_import_line = if use_disko {
-        "\n    ./disko.nix"
-    } else {
-        ""
-    };
+    let disko_import_line = if use_disko { "\n    ./disko.nix" } else { "" };
     let hw_fp_line = if plan.enable_fingerprint {
         "\n      fingerprint = true;"
     } else {
@@ -808,11 +810,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
 }
 
 #[allow(dead_code)]
-pub fn render_disko_nix(
-    device: &str,
-    fs_choice: FilesystemChoice,
-    encrypt_luks: bool,
-) -> String {
+pub fn render_disko_nix(device: &str, fs_choice: FilesystemChoice, encrypt_luks: bool) -> String {
     render_disko_nix_with_keyfile(device, fs_choice, encrypt_luks, DEFAULT_LUKS_KEYFILE)
 }
 
@@ -870,12 +868,14 @@ pub fn render_disko_nix_full(
     );
     let fs_block = match fs_choice {
         FilesystemChoice::Btrfs => btrfs_block.as_str(),
-        FilesystemChoice::Ext4 => r#"{
+        FilesystemChoice::Ext4 => {
+            r#"{
               type = "filesystem";
               format = "ext4";
               mountpoint = "/";
               mountOptions = [ "noatime" ];
-            }"#,
+            }"#
+        }
     };
 
     let root_partition = if encrypt_luks {
@@ -982,15 +982,18 @@ mod tests {
 
         let cfg = generate_config(&plan).unwrap();
         assert!(cfg.flake_nix.contains("nixosConfigurations.\"thinkpad\""));
-        assert!(cfg.flake_nix.contains("vexel-os.url = \"github:mlsen/vexel-os/stable\";"));
+        assert!(cfg
+            .flake_nix
+            .contains("vexel-os.url = \"github:mlsen/vexel-os/stable\";"));
         assert!(cfg.configuration_nix.contains("vexelOs = {"));
         assert!(cfg.configuration_nix.contains("gpu = \"intel\";"));
-        assert!(cfg
-            .configuration_nix
-            .contains("initialHashedPassword = \"\\$y\\$j9T\\$testsalt\\$testhash\";")
-            || cfg
-                .configuration_nix
-                .contains("initialHashedPassword = \"$y$j9T$testsalt$testhash\";"));
+        assert!(
+            cfg.configuration_nix
+                .contains("initialHashedPassword = \"\\$y\\$j9T\\$testsalt\\$testhash\";")
+                || cfg
+                    .configuration_nix
+                    .contains("initialHashedPassword = \"$y$j9T$testsalt$testhash\";")
+        );
         assert!(cfg.disko_nix.contains("type = \"luks\";"));
         assert!(cfg.disko_nix.contains("\"/@nix\""));
 
@@ -1003,10 +1006,8 @@ mod tests {
 
     #[test]
     fn write_to_dir_emits_all_four_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "vexel-install-gen-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vexel-install-gen-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
         let plan = InstallPlan {
@@ -1032,8 +1033,12 @@ mod tests {
         };
         let cfg = generate_config(&plan).unwrap();
         assert!(cfg.configuration_nix.contains("{ pkgs, ... }:"));
-        assert!(cfg.configuration_nix.contains("nixpkgs.config.allowUnfree = true;"));
-        assert!(cfg.configuration_nix.contains("environment.systemPackages = with pkgs; ["));
+        assert!(cfg
+            .configuration_nix
+            .contains("nixpkgs.config.allowUnfree = true;"));
+        assert!(cfg
+            .configuration_nix
+            .contains("environment.systemPackages = with pkgs; ["));
         assert!(cfg.configuration_nix.contains("    discord\n"));
         assert!(cfg.configuration_nix.contains("    lutris\n"));
         assert_eq!(cfg.configuration_nix.matches("    lutris\n").count(), 1);
@@ -1068,12 +1073,16 @@ mod tests {
             ..Default::default()
         };
         let cfg = generate_config(&plan).unwrap();
-        assert!(cfg.flake_nix.contains("nixos-hardware.follows = \"vexel-os/nixos-hardware\";"));
-        assert!(cfg.flake_nix.contains("nixos-hardware.nixosModules.\"lenovo-thinkpad-t14-amd-gen4\""));
-        assert!(cfg.configuration_nix.contains("snapshots.enable = true;"));
         assert!(cfg
-            .configuration_nix
-            .contains("security.tpm2 = {\n      enable = true;\n      luksDevice = \"cryptroot\";"));
+            .flake_nix
+            .contains("nixos-hardware.follows = \"vexel-os/nixos-hardware\";"));
+        assert!(cfg
+            .flake_nix
+            .contains("nixos-hardware.nixosModules.\"lenovo-thinkpad-t14-amd-gen4\""));
+        assert!(cfg.configuration_nix.contains("snapshots.enable = true;"));
+        assert!(cfg.configuration_nix.contains(
+            "security.tpm2 = {\n      enable = true;\n      luksDevice = \"cryptroot\";"
+        ));
         assert!(cfg.configuration_nix.contains("fingerprint = true;"));
         assert!(cfg.configuration_nix.contains("hibernation = {"));
         assert!(cfg.disko_nix.contains("\"/@swap\""));

@@ -1,7 +1,10 @@
 use std::time::Instant;
 
 use vexel_protocol::Theme;
-use vexel_ui::{draw_spinner, render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextInput, TextStyle, UiRect};
+use vexel_ui::{
+    draw_spinner, render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextInput,
+    TextStyle, UiRect,
+};
 
 use crate::generator::{
     generate_config, validate_device_path, validate_hostname, validate_password_pair,
@@ -193,7 +196,10 @@ const FALLBACK_TIMEZONES: &[&str] = &[
 
 pub fn load_system_timezones() -> Vec<String> {
     let mut zones: Vec<String> = Vec::new();
-    for path in ["/usr/share/zoneinfo/zone1970.tab", "/etc/zoneinfo/zone1970.tab"] {
+    for path in [
+        "/usr/share/zoneinfo/zone1970.tab",
+        "/etc/zoneinfo/zone1970.tab",
+    ] {
         if let Ok(text) = std::fs::read_to_string(path) {
             for line in text.lines() {
                 let line = line.trim();
@@ -342,7 +348,12 @@ pub struct WizardState {
 }
 
 impl WizardState {
-    pub fn new(probe: SystemProbe, theme_id: String, show_welcome: bool, force_offline: bool) -> Self {
+    pub fn new(
+        probe: SystemProbe,
+        theme_id: String,
+        show_welcome: bool,
+        force_offline: bool,
+    ) -> Self {
         let mut plan = InstallPlan {
             theme: theme_id,
             gpu: probe.gpu_vendor,
@@ -361,10 +372,7 @@ impl WizardState {
         plan.enable_tpm2 = probe.has_tpm2 && plan.encrypt_luks;
         plan.swap_size_mb = ((probe.memory_gib.ceil() as u32).clamp(4, 64)) * 1024;
 
-        let selected_disk_idx = probe
-            .disks
-            .iter()
-            .position(|d| !d.is_boot_medium);
+        let selected_disk_idx = probe.disks.iter().position(|d| !d.is_boot_medium);
         if let Some(idx) = selected_disk_idx {
             plan.disk_device = probe.disks[idx].path.clone();
         } else {
@@ -590,7 +598,10 @@ impl WizardState {
         if fields.is_empty() {
             return;
         }
-        let next = match self.active_field.and_then(|f| fields.iter().position(|&x| x == f)) {
+        let next = match self
+            .active_field
+            .and_then(|f| fields.iter().position(|&x| x == f))
+        {
             Some(pos) => {
                 let n = fields.len() as isize;
                 let idx = (pos as isize + if reverse { -1 } else { 1 }).rem_euclid(n) as usize;
@@ -606,7 +617,10 @@ impl WizardState {
     }
 
     pub fn is_dual_boot(&self) -> bool {
-        matches!(self.plan.partition_mode, PartitionMode::ExistingPartitions { .. })
+        matches!(
+            self.plan.partition_mode,
+            PartitionMode::ExistingPartitions { .. }
+        )
     }
 
     /// ESP column: every FAT partition, usable ones first. Hit indices refer to this order.
@@ -620,7 +634,10 @@ impl WizardState {
                     Some("vfat" | "fat" | "fat16" | "fat32" | "msdos")
                 ) && !p.is_mapper
             })
-            .map(|part| PartChoice { part, blocker: esp_partition_blocker(part) })
+            .map(|part| PartChoice {
+                part,
+                blocker: esp_partition_blocker(part),
+            })
             .collect();
         v.sort_by_key(|c| c.blocker.is_some());
         v
@@ -633,7 +650,10 @@ impl WizardState {
             .installable_partitions()
             .into_iter()
             .filter(|p| !p.is_mapper && Some(p.path.as_str()) != esp)
-            .map(|part| PartChoice { part, blocker: root_partition_blocker(part) })
+            .map(|part| PartChoice {
+                part,
+                blocker: root_partition_blocker(part),
+            })
             .filter(|c| c.blocker != Some(PartitionBlocker::FatData))
             .collect();
         v.sort_by_key(|c| c.blocker.is_some());
@@ -700,7 +720,9 @@ impl WizardState {
 
     pub fn selected_root_partition(&self) -> Option<&PartitionInfo> {
         let path = self.selected_root_path.as_deref()?;
-        self.installable_partitions().into_iter().find(|p| p.path == path)
+        self.installable_partitions()
+            .into_iter()
+            .find(|p| p.path == path)
     }
 
     pub fn sync_dual_boot_partitions(&mut self) {
@@ -787,10 +809,7 @@ impl WizardState {
         }
         validate_device_path(&d.path)?;
         if self.plan.encrypt_luks {
-            validate_password_pair(
-                self.luks_pass_input.text(),
-                self.luks_confirm_input.text(),
-            )?;
+            validate_password_pair(self.luks_pass_input.text(), self.luks_confirm_input.text())?;
         }
         Ok(())
     }
@@ -868,7 +887,10 @@ pub fn render_installer(
     let c_accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
     let c_accent_txt = Color::from_hex_or(&theme.colors.accent_text, Color::WHITE);
     let c_text = Color::from_hex_or(&theme.colors.text_primary, Color::rgba(232, 236, 244, 255));
-    let c_text_sec = Color::from_hex_or(&theme.colors.text_secondary, Color::rgba(164, 174, 194, 255));
+    let c_text_sec = Color::from_hex_or(
+        &theme.colors.text_secondary,
+        Color::rgba(164, 174, 194, 255),
+    );
     let c_muted = Color::from_hex_or(&theme.colors.text_muted, Color::rgba(130, 140, 162, 255));
     let c_ok = Color::from_hex_or(&theme.colors.ok, Color::rgba(63, 207, 142, 255));
     let c_warn = Color::from_hex_or(&theme.colors.warn, Color::rgba(229, 160, 67, 255));
@@ -912,7 +934,11 @@ pub fn render_installer(
 
         text_engine.draw_text(
             canvas,
-            if de { "Willkommen bei VEXEL OS" } else { "Welcome to VEXEL OS" },
+            if de {
+                "Willkommen bei VEXEL OS"
+            } else {
+                "Welcome to VEXEL OS"
+            },
             cx as i32,
             (cy + 34.0 * scale) as i32,
             card_w as i32,
@@ -969,11 +995,19 @@ pub fn render_installer(
             try_r.h,
             6.0 * scale,
             1.0 * scale,
-            if hovered == Some(HitAction::WelcomeTry) { c_muted } else { c_border },
+            if hovered == Some(HitAction::WelcomeTry) {
+                c_muted
+            } else {
+                c_border
+            },
         );
         text_engine.draw_text(
             canvas,
-            if de { "VEXEL OS ausprobieren" } else { "Try VEXEL OS" },
+            if de {
+                "VEXEL OS ausprobieren"
+            } else {
+                "Try VEXEL OS"
+            },
             (try_r.x + 14.0 * scale) as i32,
             (try_r.y + 42.0 * scale) as i32,
             (try_r.w - 28.0 * scale) as i32,
@@ -1017,7 +1051,11 @@ pub fn render_installer(
         canvas.fill_rounded_rect(inst_r.x, inst_r.y, inst_r.w, inst_r.h, 6.0 * scale, inst_bg);
         text_engine.draw_text(
             canvas,
-            if de { "VEXEL OS installieren" } else { "Install VEXEL OS" },
+            if de {
+                "VEXEL OS installieren"
+            } else {
+                "Install VEXEL OS"
+            },
             (inst_r.x + 14.0 * scale) as i32,
             (inst_r.y + 42.0 * scale) as i32,
             (inst_r.w - 28.0 * scale) as i32,
@@ -1058,7 +1096,13 @@ pub fn render_installer(
     // ── Sidebar (left 224px — Design B bg_deep + hairline) ──
     let side_w = (224.0 * scale).min(w * 0.28);
     let foot_h = 60.0 * scale;
-    canvas.fill_rect_fast(0, (3.0 * scale) as i32, side_w as i32, h as i32, c_surface_alt);
+    canvas.fill_rect_fast(
+        0,
+        (3.0 * scale) as i32,
+        side_w as i32,
+        h as i32,
+        c_surface_alt,
+    );
     canvas.fill_rect_fast(side_w as i32, 0, 1, h as i32, c_border);
 
     text_engine.draw_text(
@@ -1079,7 +1123,11 @@ pub fn render_installer(
     );
     text_engine.draw_text(
         canvas,
-        if de { "System-Installer" } else { "System Installer" },
+        if de {
+            "System-Installer"
+        } else {
+            "System Installer"
+        },
         (20.0 * scale) as i32,
         (48.0 * scale) as i32,
         (side_w - 36.0 * scale) as i32,
@@ -1103,7 +1151,14 @@ pub fn render_installer(
         let is_hover = hovered == Some(HitAction::SelectStep(step));
 
         if is_active {
-            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5.0 * scale, c_accent.with_alpha(30));
+            canvas.fill_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                5.0 * scale,
+                c_accent.with_alpha(30),
+            );
             canvas.fill_rounded_rect(
                 rect.x,
                 rect.y + 6.0 * scale,
@@ -1113,7 +1168,14 @@ pub fn render_installer(
                 c_accent,
             );
         } else if is_hover && !state.installing {
-            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, 5.0 * scale, c_surface.with_alpha(140));
+            canvas.fill_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                5.0 * scale,
+                c_surface.with_alpha(140),
+            );
         }
 
         // Minimalist Design B step indicator
@@ -1199,9 +1261,17 @@ pub fn render_installer(
     {
         let mode_y = h - 42.0 * scale;
         let mode_lbl = if state.plan.offline_mode {
-            if de { "● Offline-Modus" } else { "● Offline Mode" }
+            if de {
+                "● Offline-Modus"
+            } else {
+                "● Offline Mode"
+            }
         } else if state.probe.network_online {
-            if de { "● Online bereit" } else { "● Online Ready" }
+            if de {
+                "● Online bereit"
+            } else {
+                "● Online Ready"
+            }
         } else if de {
             "● Kein Netzwerk"
         } else {
@@ -1252,7 +1322,11 @@ pub fn render_installer(
                 ui_font,
                 c_text,
                 c_text_sec,
-                if de { "Region, Tastatur & Design" } else { "Region, Keyboard & Theme" },
+                if de {
+                    "Region, Tastatur & Design"
+                } else {
+                    "Region, Keyboard & Theme"
+                },
                 if de {
                     "Sprache, Zeitzone, Tastaturlayout und Catppuccin-Erscheinungsbild wählen."
                 } else {
@@ -1274,7 +1348,11 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 c_muted,
-                if de { "Sprache & Region" } else { "Language & Locale" },
+                if de {
+                    "Sprache & Region"
+                } else {
+                    "Language & Locale"
+                },
             );
             draw_section_label(
                 canvas,
@@ -1346,12 +1424,21 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 c_muted,
-                if de { "Tastaturlayout" } else { "Keyboard Layout" },
+                if de {
+                    "Tastaturlayout"
+                } else {
+                    "Keyboard Layout"
+                },
             );
             y += 20.0 * scale;
 
             let live_btn_w = 148.0 * scale;
-            let kb_r = UiRect::new(cx, y, (cw - live_btn_w - 10.0 * scale).max(200.0 * scale), select_h);
+            let kb_r = UiRect::new(
+                cx,
+                y,
+                (cw - live_btn_w - 10.0 * scale).max(200.0 * scale),
+                select_h,
+            );
             draw_select_field(
                 canvas,
                 text_engine,
@@ -1392,8 +1479,24 @@ pub fn render_installer(
             y += select_h + 10.0 * scale;
 
             let test_r = UiRect::new(cx, y, cw, 34.0 * scale);
-            let test_ph = if de { "Tastatur testen (z. B. äöüß @ € / \\)…" } else { "Type here to test keyboard layout…" };
-            let _ = state.kb_test_input.render(canvas, text_engine, test_r.x, test_r.y, test_r.w, test_r.h, scale, theme, test_ph, 13.0 * scale, None);
+            let test_ph = if de {
+                "Tastatur testen (z. B. äöüß @ € / \\)…"
+            } else {
+                "Type here to test keyboard layout…"
+            };
+            let _ = state.kb_test_input.render(
+                canvas,
+                text_engine,
+                test_r.x,
+                test_r.y,
+                test_r.w,
+                test_r.h,
+                scale,
+                theme,
+                test_ph,
+                13.0 * scale,
+                None,
+            );
             hits.push((test_r, HitAction::FocusField(ActiveField::KbTest)));
             y += 50.0 * scale;
 
@@ -1407,7 +1510,11 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 c_muted,
-                if de { "Erscheinungsbild (Catppuccin)" } else { "Appearance (Catppuccin)" },
+                if de {
+                    "Erscheinungsbild (Catppuccin)"
+                } else {
+                    "Appearance (Catppuccin)"
+                },
             );
             y += 22.0 * scale;
 
@@ -1457,7 +1564,19 @@ pub fn render_installer(
                 },
                 rescan_label,
             );
-            draw_secondary_btn(canvas, text_engine, rescan_r, rescan_label, hovered == Some(HitAction::RescanHardware), scale, ui_font, c_surface, c_surface_alt, c_border, c_text);
+            draw_secondary_btn(
+                canvas,
+                text_engine,
+                rescan_r,
+                rescan_label,
+                hovered == Some(HitAction::RescanHardware),
+                scale,
+                ui_font,
+                c_surface,
+                c_surface_alt,
+                c_border,
+                c_text,
+            );
             hits.push((rescan_r, HitAction::RescanHardware));
 
             let mut y = (cy_top + 72.0 * scale).max(header_bottom + 16.0 * scale);
@@ -1469,42 +1588,103 @@ pub fn render_installer(
                     state.probe.is_uefi,
                     "UEFI Firmware",
                     if state.probe.is_uefi {
-                        if de { "UEFI-Boot erkannt (systemd-boot + GPT bereit)" } else { "UEFI boot detected (systemd-boot + GPT ready)" }.to_string()
+                        if de {
+                            "UEFI-Boot erkannt (systemd-boot + GPT bereit)"
+                        } else {
+                            "UEFI boot detected (systemd-boot + GPT ready)"
+                        }
+                        .to_string()
                     } else {
-                        if de { "Kein /sys/firmware/efi gefunden — UEFI wird für disko benötigt!" } else { "No /sys/firmware/efi detected — UEFI is required!" }.to_string()
+                        if de {
+                            "Kein /sys/firmware/efi gefunden — UEFI wird für disko benötigt!"
+                        } else {
+                            "No /sys/firmware/efi detected — UEFI is required!"
+                        }
+                        .to_string()
                     },
                 ),
                 (
                     state.probe.on_ac_power,
-                    if de { "Stromversorgung" } else { "Power Supply" },
+                    if de {
+                        "Stromversorgung"
+                    } else {
+                        "Power Supply"
+                    },
                     if state.probe.is_laptop {
-                        let pct = state.probe.battery_percent.map(|p| format!(" ({p}%)")).unwrap_or_default();
+                        let pct = state
+                            .probe
+                            .battery_percent
+                            .map(|p| format!(" ({p}%)"))
+                            .unwrap_or_default();
                         if state.probe.on_ac_power {
-                            if de { format!("Laptop am Netzteil angeschlossen{pct}") } else { format!("Laptop plugged into AC power{pct}") }
+                            if de {
+                                format!("Laptop am Netzteil angeschlossen{pct}")
+                            } else {
+                                format!("Laptop plugged into AC power{pct}")
+                            }
                         } else {
-                            if de { format!("Akkubetrieb{pct} — Netzteil empfohlen") } else { format!("Running on battery{pct} — AC power recommended") }
+                            if de {
+                                format!("Akkubetrieb{pct} — Netzteil empfohlen")
+                            } else {
+                                format!("Running on battery{pct} — AC power recommended")
+                            }
                         }
                     } else {
-                        if de { "Desktop-Netzteil (AC)" } else { "Desktop AC power" }.to_string()
+                        if de {
+                            "Desktop-Netzteil (AC)"
+                        } else {
+                            "Desktop AC power"
+                        }
+                        .to_string()
                     },
                 ),
                 (
                     state.probe.network_online || state.probe.offline_ready,
-                    if de { "Netzwerk & Offline-Closure" } else { "Network & Offline Closure" },
+                    if de {
+                        "Netzwerk & Offline-Closure"
+                    } else {
+                        "Network & Offline Closure"
+                    },
                     match (state.probe.network_online, state.probe.offline_ready) {
-                        (true, true) => if de { "Online + Offline-Closure im ISO verfügbar" } else { "Online + Offline ISO closure available" }.into(),
-                        (true, false) => if de { "Online (Pakete werden via Nix-Cache geladen)" } else { "Online (packages fetched via Nix cache)" }.into(),
-                        (false, true) => if de { "Offline — Base Desktop kann 100 % offline installiert werden!" } else { "Offline — Base Desktop can be installed 100% offline!" }.into(),
-                        (false, false) => if de { "Offline und kein Offline-ISO-Closure gefunden" } else { "Offline and no offline ISO closure detected" }.into(),
+                        (true, true) => if de {
+                            "Online + Offline-Closure im ISO verfügbar"
+                        } else {
+                            "Online + Offline ISO closure available"
+                        }
+                        .into(),
+                        (true, false) => if de {
+                            "Online (Pakete werden via Nix-Cache geladen)"
+                        } else {
+                            "Online (packages fetched via Nix cache)"
+                        }
+                        .into(),
+                        (false, true) => if de {
+                            "Offline — Base Desktop kann 100 % offline installiert werden!"
+                        } else {
+                            "Offline — Base Desktop can be installed 100% offline!"
+                        }
+                        .into(),
+                        (false, false) => if de {
+                            "Offline und kein Offline-ISO-Closure gefunden"
+                        } else {
+                            "Offline and no offline ISO closure detected"
+                        }
+                        .into(),
                     },
                 ),
                 (
                     true,
-                    if de { "Hardware-Erkennung" } else { "Detected Hardware" },
+                    if de {
+                        "Hardware-Erkennung"
+                    } else {
+                        "Detected Hardware"
+                    },
                     if state.probe.dmi_model.is_empty() {
                         format!(
                             "{} · {:.0} GiB RAM · GPU: {}",
-                            state.probe.cpu_model, state.probe.memory_gib, state.probe.gpu_description
+                            state.probe.cpu_model,
+                            state.probe.memory_gib,
+                            state.probe.gpu_description
                         )
                     } else {
                         format!(
@@ -1522,7 +1702,14 @@ pub fn render_installer(
                 canvas.fill_rounded_rect(cx, y, cw, row_h, 10.0 * scale, c_surface);
                 canvas.stroke_rounded_rect(cx, y, cw, row_h, 10.0 * scale, 1.0 * scale, c_border);
                 let dot_col = if ok { c_ok } else { c_warn };
-                canvas.fill_rounded_rect(cx + 14.0 * scale, y + (row_h - 14.0 * scale) * 0.5, 14.0 * scale, 14.0 * scale, 7.0 * scale, dot_col);
+                canvas.fill_rounded_rect(
+                    cx + 14.0 * scale,
+                    y + (row_h - 14.0 * scale) * 0.5,
+                    14.0 * scale,
+                    14.0 * scale,
+                    7.0 * scale,
+                    dot_col,
+                );
                 text_engine.draw_text(
                     canvas,
                     title,
@@ -1585,8 +1772,13 @@ pub fn render_installer(
 
             // Inline Wi-Fi Quick-Connect panel (helpful when installing Dev/Gaming/NVIDIA on laptops)
             let wifi_hdr_y = y + 4.0 * scale;
-            let scan_label = if de { "↻ WLAN scannen" } else { "↻ Scan Wi-Fi" };
-            let scan_w = secondary_btn_width(text_engine, scan_label, scale, ui_font, 104.0 * scale);
+            let scan_label = if de {
+                "↻ WLAN scannen"
+            } else {
+                "↻ Scan Wi-Fi"
+            };
+            let scan_w =
+                secondary_btn_width(text_engine, scan_label, scale, ui_font, 104.0 * scale);
             draw_section_label(
                 canvas,
                 text_engine,
@@ -1596,9 +1788,18 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 c_muted,
-                if de { "WLAN-Schnellverbindung (optional)" } else { "Quick Wi-Fi Connect (optional)" },
+                if de {
+                    "WLAN-Schnellverbindung (optional)"
+                } else {
+                    "Quick Wi-Fi Connect (optional)"
+                },
             );
-            let scan_r = UiRect::new(cx + cw - scan_w, wifi_hdr_y - 6.0 * scale, scan_w, 28.0 * scale);
+            let scan_r = UiRect::new(
+                cx + cw - scan_w,
+                wifi_hdr_y - 6.0 * scale,
+                scan_w,
+                28.0 * scale,
+            );
             draw_secondary_btn(
                 canvas,
                 text_engine,
@@ -1755,7 +1956,11 @@ pub fn render_installer(
                 ui_font,
                 c_text,
                 c_text_sec,
-                if de { "Datenträger & Verschlüsselung" } else { "Target Disk & Encryption" },
+                if de {
+                    "Datenträger & Verschlüsselung"
+                } else {
+                    "Target Disk & Encryption"
+                },
                 if de {
                     "Wähle das Ziel-Laufwerk. Das aktive Boot-Medium ist automatisch geschützt."
                 } else {
@@ -1765,7 +1970,10 @@ pub fn render_installer(
 
             let mut y = cy_top + 60.0 * scale;
             // Partitioning mode toggle: Erase Whole Disk (disko) vs Dual-Boot (Existing Partitions)
-            let is_dual = matches!(state.plan.partition_mode, PartitionMode::ExistingPartitions { .. });
+            let is_dual = matches!(
+                state.plan.partition_mode,
+                PartitionMode::ExistingPartitions { .. }
+            );
             let mode_w = (cw - 10.0 * scale) * 0.5;
             let mode_h = 30.0 * scale;
             let erase_r = UiRect::new(cx, y, mode_w, mode_h);
@@ -1774,7 +1982,11 @@ pub fn render_installer(
                 canvas,
                 text_engine,
                 erase_r,
-                if de { "Ganze Festplatte (disko)" } else { "Erase Entire Disk (disko)" },
+                if de {
+                    "Ganze Festplatte (disko)"
+                } else {
+                    "Erase Entire Disk (disko)"
+                },
                 hovered == Some(HitAction::SetPartModeErase),
                 scale,
                 ui_font,
@@ -1787,7 +1999,11 @@ pub fn render_installer(
                 canvas,
                 text_engine,
                 dual_r,
-                if de { "Dual-Boot (Bestehende Partitionen)" } else { "Dual-Boot (Existing Partitions)" },
+                if de {
+                    "Dual-Boot (Bestehende Partitionen)"
+                } else {
+                    "Dual-Boot (Existing Partitions)"
+                },
                 hovered == Some(HitAction::SetPartModeDualBoot),
                 scale,
                 ui_font,
@@ -1837,7 +2053,11 @@ pub fn render_installer(
                         scale,
                         ui_font,
                         c_muted,
-                        if de { "EFI-Partition (bleibt erhalten)" } else { "EFI partition (kept)" },
+                        if de {
+                            "EFI-Partition (bleibt erhalten)"
+                        } else {
+                            "EFI partition (kept)"
+                        },
                     );
                     draw_section_label(
                         canvas,
@@ -1848,7 +2068,11 @@ pub fn render_installer(
                         scale,
                         ui_font,
                         c_err,
-                        if de { "Ziel für VEXEL (wird gelöscht)" } else { "Target for VEXEL (erased)" },
+                        if de {
+                            "Ziel für VEXEL (wird gelöscht)"
+                        } else {
+                            "Target for VEXEL (erased)"
+                        },
                     );
                     y += 18.0 * scale;
                     let part_label = |c: &PartChoice<'_>| {
@@ -1856,7 +2080,10 @@ pub fn render_installer(
                             "{} · {} · {}",
                             c.part.name,
                             format_bytes(c.part.size_bytes),
-                            c.part.fstype.as_deref().unwrap_or(if de { "leer" } else { "empty" })
+                            c.part
+                                .fstype
+                                .as_deref()
+                                .unwrap_or(if de { "leer" } else { "empty" })
                         );
                         if let Some(lbl) = c.part.label.as_deref() {
                             l.push_str(&format!(" „{lbl}“"));
@@ -1894,7 +2121,13 @@ pub fn render_installer(
                                 usable && hovered == Some(action),
                                 scale,
                                 ui_font,
-                                if selected { accent.with_alpha(40) } else if usable { c_surface } else { c_surface.with_alpha(60) },
+                                if selected {
+                                    accent.with_alpha(40)
+                                } else if usable {
+                                    c_surface
+                                } else {
+                                    c_surface.with_alpha(60)
+                                },
                                 c_surface_alt,
                                 if selected { accent } else { c_border },
                                 if usable { c_text } else { c_muted },
@@ -1945,7 +2178,11 @@ pub fn render_installer(
             } else if state.probe.disks.is_empty() {
                 text_engine.draw_text(
                     canvas,
-                    if de { "Keine Laufwerke gefunden." } else { "No storage disks detected." },
+                    if de {
+                        "Keine Laufwerke gefunden."
+                    } else {
+                        "No storage disks detected."
+                    },
                     cx as i32,
                     y as i32,
                     cw as i32,
@@ -2031,7 +2268,14 @@ pub fn render_installer(
                         let badge_w = 136.0 * scale;
                         let bx = r.x + r.w - badge_w - 12.0 * scale;
                         let by = r.y + 15.0 * scale;
-                        canvas.fill_rounded_rect(bx, by, badge_w, 24.0 * scale, 6.0 * scale, c_warn.with_alpha(40));
+                        canvas.fill_rounded_rect(
+                            bx,
+                            by,
+                            badge_w,
+                            24.0 * scale,
+                            6.0 * scale,
+                            c_warn.with_alpha(40),
+                        );
                         text_engine.draw_text(
                             canvas,
                             if de { "Boot-Medium" } else { "Boot Medium" },
@@ -2057,7 +2301,17 @@ pub fn render_installer(
             }
 
             y += 6.0 * scale;
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Dateisystem" } else { "Filesystem" });
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                cw,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Dateisystem" } else { "Filesystem" },
+            );
             y += 20.0 * scale;
             let fs_w = (cw - 12.0 * scale) * 0.5;
             let fs_h = 54.0 * scale;
@@ -2068,7 +2322,11 @@ pub fn render_installer(
                 text_engine,
                 btrfs_r,
                 "Btrfs",
-                if de { "zstd-Kompression, Subvolumes & Snapshots" } else { "zstd compression, subvolumes & snapshots" },
+                if de {
+                    "zstd-Kompression, Subvolumes & Snapshots"
+                } else {
+                    "zstd compression, subvolumes & snapshots"
+                },
                 state.plan.filesystem == FilesystemChoice::Btrfs,
                 hovered == Some(HitAction::SetFsBtrfs),
                 scale,
@@ -2085,7 +2343,11 @@ pub fn render_installer(
                 text_engine,
                 ext4_r,
                 "ext4",
-                if de { "Klassisch, einfach & bewährt" } else { "Classic, simple & battle-tested" },
+                if de {
+                    "Klassisch, einfach & bewährt"
+                } else {
+                    "Classic, simple & battle-tested"
+                },
                 state.plan.filesystem == FilesystemChoice::Ext4,
                 hovered == Some(HitAction::SetFsExt4),
                 scale,
@@ -2126,7 +2388,11 @@ pub fn render_installer(
                 enc_r,
                 luks_on,
                 !is_dual,
-                if de { "Festplatte verschlüsseln" } else { "Encrypt disk" },
+                if de {
+                    "Festplatte verschlüsseln"
+                } else {
+                    "Encrypt disk"
+                },
                 match (is_dual, de) {
                     (true, true) => "Im Dual-Boot-Modus nicht verfügbar",
                     (true, false) => "Not available in dual-boot mode",
@@ -2148,7 +2414,11 @@ pub fn render_installer(
                 tpm_r,
                 state.plan.enable_tpm2 && luks_on,
                 luks_on,
-                if de { "TPM2-Entsperrung" } else { "TPM2 auto-unlock" },
+                if de {
+                    "TPM2-Entsperrung"
+                } else {
+                    "TPM2 auto-unlock"
+                },
                 match (luks_on, de) {
                     (true, true) => "Entsperrt automatisch per TPM-Chip",
                     (true, false) => "Unlocks automatically via TPM chip",
@@ -2171,7 +2441,11 @@ pub fn render_installer(
                 snap_r,
                 state.plan.enable_snapshots && is_btrfs,
                 is_btrfs,
-                if de { "Snapshots von /home" } else { "/home snapshots" },
+                if de {
+                    "Snapshots von /home"
+                } else {
+                    "/home snapshots"
+                },
                 match (is_btrfs, de) {
                     (true, true) => "Stündliche Sicherungspunkte",
                     (true, false) => "Hourly restore points",
@@ -2193,8 +2467,16 @@ pub fn render_installer(
                 hib_r,
                 state.plan.enable_hibernation,
                 true,
-                if de { "Ruhezustand (Hibernate)" } else { "Hibernation" },
-                if de { "Swap-Datei für Suspend-to-Disk" } else { "Swap file for suspend-to-disk" },
+                if de {
+                    "Ruhezustand (Hibernate)"
+                } else {
+                    "Hibernation"
+                },
+                if de {
+                    "Swap-Datei für Suspend-to-Disk"
+                } else {
+                    "Swap file for suspend-to-disk"
+                },
                 hovered == Some(HitAction::ToggleHibernation),
                 scale,
                 ui_font,
@@ -2210,7 +2492,17 @@ pub fn render_installer(
                     } else {
                         format!("Confirm: type \"{}\"", root.name)
                     };
-                    draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_err, &confirm_lbl);
+                    draw_section_label(
+                        canvas,
+                        text_engine,
+                        cx,
+                        y,
+                        cw,
+                        scale,
+                        ui_font,
+                        c_err,
+                        &confirm_lbl,
+                    );
                     y += 18.0 * scale;
                     let r = UiRect::new(cx, y, cw, 36.0 * scale);
                     let placeholder = if de {
@@ -2218,15 +2510,59 @@ pub fn render_installer(
                     } else {
                         format!("Type \"{}\" to confirm — will be erased", root.name)
                     };
-                    state.dual_confirm_input.render(canvas, text_engine, r.x, r.y, r.w, r.h, scale, theme, &placeholder, 13.0 * scale, None);
+                    state.dual_confirm_input.render(
+                        canvas,
+                        text_engine,
+                        r.x,
+                        r.y,
+                        r.w,
+                        r.h,
+                        scale,
+                        theme,
+                        &placeholder,
+                        13.0 * scale,
+                        None,
+                    );
                     hits.push((r, HitAction::FocusField(ActiveField::DualConfirm)));
                 }
             } else if state.plan.encrypt_luks {
                 let half = (cw - 12.0 * scale) * 0.5;
                 let r1 = UiRect::new(cx, y, half, 36.0 * scale);
                 let r2 = UiRect::new(cx + half + 12.0 * scale, y, half, 36.0 * scale);
-                let d1 = state.luks_pass_input.render(canvas, text_engine, r1.x, r1.y, r1.w, r1.h, scale, theme, if de { "LUKS2-Passphrase" } else { "LUKS2 passphrase" }, 13.0 * scale, None);
-                let d2 = state.luks_confirm_input.render(canvas, text_engine, r2.x, r2.y, r2.w, r2.h, scale, theme, if de { "Passphrase bestätigen" } else { "Confirm passphrase" }, 13.0 * scale, None);
+                let d1 = state.luks_pass_input.render(
+                    canvas,
+                    text_engine,
+                    r1.x,
+                    r1.y,
+                    r1.w,
+                    r1.h,
+                    scale,
+                    theme,
+                    if de {
+                        "LUKS2-Passphrase"
+                    } else {
+                        "LUKS2 passphrase"
+                    },
+                    13.0 * scale,
+                    None,
+                );
+                let d2 = state.luks_confirm_input.render(
+                    canvas,
+                    text_engine,
+                    r2.x,
+                    r2.y,
+                    r2.w,
+                    r2.h,
+                    scale,
+                    theme,
+                    if de {
+                        "Passphrase bestätigen"
+                    } else {
+                        "Confirm passphrase"
+                    },
+                    13.0 * scale,
+                    None,
+                );
                 hits.push((r1, HitAction::FocusField(ActiveField::LuksPass)));
                 hits.push((r2, HitAction::FocusField(ActiveField::LuksConfirm)));
                 if let Some(eye) = d1.action_rect {
@@ -2249,7 +2585,11 @@ pub fn render_installer(
                 ui_font,
                 c_text,
                 c_text_sec,
-                if de { "Benutzer & Computer" } else { "User & Computer" },
+                if de {
+                    "Benutzer & Computer"
+                } else {
+                    "User & Computer"
+                },
                 if de {
                     "Das Passwort wird lokal per yescrypt/SHA-512 gehasht — niemals Klartext."
                 } else {
@@ -2261,40 +2601,169 @@ pub fn render_installer(
             let half = (cw - 14.0 * scale) * 0.5;
 
             // Row 1: Hostname & Username
-            draw_section_label(canvas, text_engine, cx, y, half, scale, ui_font, c_muted, if de { "Computername (Hostname)" } else { "Hostname" });
-            draw_section_label(canvas, text_engine, cx + half + 14.0 * scale, y, half, scale, ui_font, c_muted, if de { "Benutzername" } else { "Username" });
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                half,
+                scale,
+                ui_font,
+                c_muted,
+                if de {
+                    "Computername (Hostname)"
+                } else {
+                    "Hostname"
+                },
+            );
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx + half + 14.0 * scale,
+                y,
+                half,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Benutzername" } else { "Username" },
+            );
             y += 22.0 * scale;
             let hr = UiRect::new(cx, y, half, 36.0 * scale);
             let ur = UiRect::new(cx + half + 14.0 * scale, y, half, 36.0 * scale);
-            let _ = state.hostname_input.render(canvas, text_engine, hr.x, hr.y, hr.w, hr.h, scale, theme, "thinkpad", 13.5 * scale, None);
-            let _ = state.username_input.render(canvas, text_engine, ur.x, ur.y, ur.w, ur.h, scale, theme, "alex", 13.5 * scale, None);
+            let _ = state.hostname_input.render(
+                canvas,
+                text_engine,
+                hr.x,
+                hr.y,
+                hr.w,
+                hr.h,
+                scale,
+                theme,
+                "thinkpad",
+                13.5 * scale,
+                None,
+            );
+            let _ = state.username_input.render(
+                canvas,
+                text_engine,
+                ur.x,
+                ur.y,
+                ur.w,
+                ur.h,
+                scale,
+                theme,
+                "alex",
+                13.5 * scale,
+                None,
+            );
             hits.push((hr, HitAction::FocusField(ActiveField::Hostname)));
             hits.push((ur, HitAction::FocusField(ActiveField::Username)));
             y += 52.0 * scale;
 
             // Row 2: Full name
-            draw_section_label(canvas, text_engine, cx, y, cw, scale, ui_font, c_muted, if de { "Vollständiger Name" } else { "Full Name" });
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                cw,
+                scale,
+                ui_font,
+                c_muted,
+                if de {
+                    "Vollständiger Name"
+                } else {
+                    "Full Name"
+                },
+            );
             y += 22.0 * scale;
             let fn_r = UiRect::new(cx, y, cw, 36.0 * scale);
-            let _ = state.fullname_input.render(canvas, text_engine, fn_r.x, fn_r.y, fn_r.w, fn_r.h, scale, theme, "VEXEL User", 13.5 * scale, None);
+            let _ = state.fullname_input.render(
+                canvas,
+                text_engine,
+                fn_r.x,
+                fn_r.y,
+                fn_r.w,
+                fn_r.h,
+                scale,
+                theme,
+                "VEXEL User",
+                13.5 * scale,
+                None,
+            );
             hits.push((fn_r, HitAction::FocusField(ActiveField::FullName)));
             y += 52.0 * scale;
 
             // Row 3: Password & Confirm
-            draw_section_label(canvas, text_engine, cx, y, half, scale, ui_font, c_muted, if de { "Passwort" } else { "Password" });
-            draw_section_label(canvas, text_engine, cx + half + 14.0 * scale, y, half, scale, ui_font, c_muted, if de { "Passwort bestätigen" } else { "Confirm Password" });
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx,
+                y,
+                half,
+                scale,
+                ui_font,
+                c_muted,
+                if de { "Passwort" } else { "Password" },
+            );
+            draw_section_label(
+                canvas,
+                text_engine,
+                cx + half + 14.0 * scale,
+                y,
+                half,
+                scale,
+                ui_font,
+                c_muted,
+                if de {
+                    "Passwort bestätigen"
+                } else {
+                    "Confirm Password"
+                },
+            );
             y += 22.0 * scale;
             let pr1 = UiRect::new(cx, y, half, 36.0 * scale);
             let pr2 = UiRect::new(cx + half + 14.0 * scale, y, half, 36.0 * scale);
-            let dp1 = state.user_pass_input.render(canvas, text_engine, pr1.x, pr1.y, pr1.w, pr1.h, scale, theme, if de { "Mind. 4 Zeichen" } else { "Min. 4 chars" }, 13.5 * scale, None);
-            let dp2 = state.user_pass_confirm_input.render(canvas, text_engine, pr2.x, pr2.y, pr2.w, pr2.h, scale, theme, if de { "Wiederholen" } else { "Repeat password" }, 13.5 * scale, None);
+            let dp1 = state.user_pass_input.render(
+                canvas,
+                text_engine,
+                pr1.x,
+                pr1.y,
+                pr1.w,
+                pr1.h,
+                scale,
+                theme,
+                if de {
+                    "Mind. 4 Zeichen"
+                } else {
+                    "Min. 4 chars"
+                },
+                13.5 * scale,
+                None,
+            );
+            let dp2 = state.user_pass_confirm_input.render(
+                canvas,
+                text_engine,
+                pr2.x,
+                pr2.y,
+                pr2.w,
+                pr2.h,
+                scale,
+                theme,
+                if de { "Wiederholen" } else { "Repeat password" },
+                13.5 * scale,
+                None,
+            );
             hits.push((pr1, HitAction::FocusField(ActiveField::UserPass)));
             hits.push((pr2, HitAction::FocusField(ActiveField::UserPassConfirm)));
             if let Some(eye) = dp1.action_rect {
                 hits.push((eye, HitAction::TogglePasswordEye(ActiveField::UserPass)));
             }
             if let Some(eye) = dp2.action_rect {
-                hits.push((eye, HitAction::TogglePasswordEye(ActiveField::UserPassConfirm)));
+                hits.push((
+                    eye,
+                    HitAction::TogglePasswordEye(ActiveField::UserPassConfirm),
+                ));
             }
             y += 54.0 * scale;
 
@@ -2304,7 +2773,11 @@ pub fn render_installer(
                 text_engine,
                 al_r,
                 state.plan.auto_login,
-                if de { "Beim Systemstart automatisch anmelden" } else { "Log in automatically on boot" },
+                if de {
+                    "Beim Systemstart automatisch anmelden"
+                } else {
+                    "Log in automatically on boot"
+                },
                 hovered == Some(HitAction::ToggleAutoLogin),
                 scale,
                 ui_font,
@@ -2349,7 +2822,11 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 c_muted,
-                if de { "Grafikkarte (GPU)" } else { "Graphics Driver" },
+                if de {
+                    "Grafikkarte (GPU)"
+                } else {
+                    "Graphics Driver"
+                },
             );
             y += 18.0 * scale;
 
@@ -2415,7 +2892,11 @@ pub fn render_installer(
                 state.plan.laptop,
                 true,
                 "Laptop",
-                if de { "Akku & Energie" } else { "Battery & power" },
+                if de {
+                    "Akku & Energie"
+                } else {
+                    "Battery & power"
+                },
                 hovered == Some(HitAction::ToggleLaptop),
                 scale,
                 ui_font,
@@ -2452,7 +2933,11 @@ pub fn render_installer(
                 hw_r,
                 state.plan.nixos_hardware_profile.is_some(),
                 has_hw_profile,
-                if de { "Hardware-Profil" } else { "Hardware profile" },
+                if de {
+                    "Hardware-Profil"
+                } else {
+                    "Hardware profile"
+                },
                 &hw_desc,
                 has_hw_profile && hovered == Some(HitAction::ToggleNixosHwProfile),
                 scale,
@@ -2474,7 +2959,11 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 c_muted,
-                if de { "Software-Profile" } else { "Software Profiles" },
+                if de {
+                    "Software-Profile"
+                } else {
+                    "Software Profiles"
+                },
             );
             y += 18.0 * scale;
 
@@ -2511,7 +3000,9 @@ pub fn render_installer(
                     Some(HitAction::ToggleProfileGaming),
                 ),
             ];
-            for (idx, (title, line1, line2, checked, active_col, action)) in profile_cards.iter().enumerate() {
+            for (idx, (title, line1, line2, checked, active_col, action)) in
+                profile_cards.iter().enumerate()
+            {
                 let r = UiRect::new(cx + idx as f32 * (card_w + card_gap), y, card_w, card_h);
                 let is_hov = action.is_some() && hovered == *action;
                 let bg = if *checked {
@@ -2525,13 +3016,36 @@ pub fn render_installer(
                 if bg.a > 0 {
                     canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, bg);
                 }
-                canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 6.0 * scale, if *checked { 1.5 * scale } else { 1.0 * scale }, border);
+                canvas.stroke_rounded_rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    6.0 * scale,
+                    if *checked { 1.5 * scale } else { 1.0 * scale },
+                    border,
+                );
 
                 let box_sz = 15.0 * scale;
                 let bx = r.x + 10.0 * scale;
                 let by = r.y + 10.0 * scale;
-                canvas.fill_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, if *checked { *active_col } else { c_bg });
-                canvas.stroke_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, 1.0 * scale, if *checked { *active_col } else { c_border });
+                canvas.fill_rounded_rect(
+                    bx,
+                    by,
+                    box_sz,
+                    box_sz,
+                    4.0 * scale,
+                    if *checked { *active_col } else { c_bg },
+                );
+                canvas.stroke_rounded_rect(
+                    bx,
+                    by,
+                    box_sz,
+                    box_sz,
+                    4.0 * scale,
+                    1.0 * scale,
+                    if *checked { *active_col } else { c_border },
+                );
                 if *checked {
                     text_engine.draw_text(
                         canvas,
@@ -2647,7 +3161,11 @@ pub fn render_installer(
                 TextStyle {
                     font_family: ui_font,
                     size: 10.5 * scale,
-                    color: if extra_selected_count > 0 { c_accent } else { c_muted },
+                    color: if extra_selected_count > 0 {
+                        c_accent
+                    } else {
+                        c_muted
+                    },
                     align: TextAlign::Right,
                     ..Default::default()
                 },
@@ -2659,7 +3177,11 @@ pub fn render_installer(
                     || state.plan.profile_gaming
                     || state.plan.gpu == GpuVendor::Nvidia
                     || extra_selected_count > 0);
-            let bottom_reserve = if offline_warn_active { 24.0 * scale } else { 4.0 * scale };
+            let bottom_reserve = if offline_warn_active {
+                24.0 * scale
+            } else {
+                4.0 * scale
+            };
             let list_h = (content_bottom - y - bottom_reserve).max(160.0 * scale);
             canvas.fill_rect(cx, y, cw, 1.0, c_border.with_alpha(145));
             canvas.fill_rect(cx, y + list_h - 1.0, cw, 1.0, c_border.with_alpha(145));
@@ -2710,8 +3232,23 @@ pub fn render_installer(
                 let bx = r.x + 10.0 * scale;
                 let by = r.y + (r.h - box_sz) * 0.5;
                 let check_col = if included { c_ok } else { c_accent };
-                canvas.fill_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, if checked { check_col } else { c_bg });
-                canvas.stroke_rounded_rect(bx, by, box_sz, box_sz, 4.0 * scale, 1.0 * scale, if checked { check_col } else { c_border });
+                canvas.fill_rounded_rect(
+                    bx,
+                    by,
+                    box_sz,
+                    box_sz,
+                    4.0 * scale,
+                    if checked { check_col } else { c_bg },
+                );
+                canvas.stroke_rounded_rect(
+                    bx,
+                    by,
+                    box_sz,
+                    box_sz,
+                    4.0 * scale,
+                    1.0 * scale,
+                    if checked { check_col } else { c_border },
+                );
                 if checked {
                     text_engine.draw_text(
                         canvas,
@@ -2732,20 +3269,29 @@ pub fn render_installer(
                 }
 
                 // Right-aligned status/recommendation badge
-                let badge: Option<(String, Color)> = if let (true, Some(prof)) = (included, app.included_in) {
-                    let lbl = prof.label(de);
-                    Some((format!("In {lbl}"), c_ok))
-                } else if let (true, Some(prof)) = (recommended, app.recommended_with) {
-                    let lbl = prof.label(de);
-                    Some((if de { format!("★ Tipp: {lbl}") } else { format!("★ Pairs w/ {lbl}") }, c_accent))
-                } else if app.unfree {
-                    Some(("Unfree".to_string(), c_muted))
-                } else {
-                    None
-                };
+                let badge: Option<(String, Color)> =
+                    if let (true, Some(prof)) = (included, app.included_in) {
+                        let lbl = prof.label(de);
+                        Some((format!("In {lbl}"), c_ok))
+                    } else if let (true, Some(prof)) = (recommended, app.recommended_with) {
+                        let lbl = prof.label(de);
+                        Some((
+                            if de {
+                                format!("★ Tipp: {lbl}")
+                            } else {
+                                format!("★ Pairs w/ {lbl}")
+                            },
+                            c_accent,
+                        ))
+                    } else if app.unfree {
+                        Some(("Unfree".to_string(), c_muted))
+                    } else {
+                        None
+                    };
 
                 let badge_reserve = if let Some((ref btxt, bcol)) = badge {
-                    let bw = ((btxt.chars().count() as f32 * 6.8 + 16.0) * scale).clamp(58.0 * scale, 136.0 * scale);
+                    let bw = ((btxt.chars().count() as f32 * 6.8 + 16.0) * scale)
+                        .clamp(58.0 * scale, 136.0 * scale);
                     let bh = 20.0 * scale;
                     let b_rx = r.x + r.w - bw - 10.0 * scale;
                     let b_ry = r.y + 6.0 * scale;
@@ -2816,15 +3362,30 @@ pub fn render_installer(
                 let track_x = cx + cw - pad_in - sb_w;
                 let track_y = y + pad_in;
                 let track_h = (list_h - pad_in * 2.0).max(20.0 * scale);
-                canvas.fill_rounded_rect(track_x, track_y, sb_w, track_h, sb_w * 0.5, c_bg.with_alpha(130));
-                let thumb_h = (track_h * (visible_rows as f32 / total_apps as f32)).max(24.0 * scale);
+                canvas.fill_rounded_rect(
+                    track_x,
+                    track_y,
+                    sb_w,
+                    track_h,
+                    sb_w * 0.5,
+                    c_bg.with_alpha(130),
+                );
+                let thumb_h =
+                    (track_h * (visible_rows as f32 / total_apps as f32)).max(24.0 * scale);
                 let frac = if max_scroll > 0 {
                     state.app_list_scroll as f32 / max_scroll as f32
                 } else {
                     0.0
                 };
                 let thumb_y = track_y + (track_h - thumb_h) * frac;
-                canvas.fill_rounded_rect(track_x, thumb_y, sb_w, thumb_h, sb_w * 0.5, c_accent.with_alpha(180));
+                canvas.fill_rounded_rect(
+                    track_x,
+                    thumb_y,
+                    sb_w,
+                    thumb_h,
+                    sb_w * 0.5,
+                    c_accent.with_alpha(180),
+                );
             }
 
             if offline_warn_active {
@@ -2864,7 +3425,11 @@ pub fn render_installer(
                     ui_font,
                     c_text,
                     c_text_sec,
-                    if de { "VEXEL OS Installation" } else { "Installing VEXEL OS" },
+                    if de {
+                        "VEXEL OS Installation"
+                    } else {
+                        "Installing VEXEL OS"
+                    },
                     phase.label(de),
                 );
 
@@ -2927,7 +3492,11 @@ pub fn render_installer(
                     text_engine,
                     log_toggle_r,
                     if state.show_live_log {
-                        if de { "▾ Live-Log ausblenden" } else { "▾ Hide Live Log" }
+                        if de {
+                            "▾ Live-Log ausblenden"
+                        } else {
+                            "▾ Hide Live Log"
+                        }
                     } else if de {
                         "▸ Live-Log anzeigen"
                     } else {
@@ -2947,7 +3516,15 @@ pub fn render_installer(
                 if state.show_live_log {
                     let log_h = (content_bottom - y).max(120.0 * scale);
                     canvas.fill_rounded_rect(cx, y, cw, log_h, 8.0 * scale, c_surface_alt);
-                    canvas.stroke_rounded_rect(cx, y, cw, log_h, 8.0 * scale, 1.0 * scale, c_border);
+                    canvas.stroke_rounded_rect(
+                        cx,
+                        y,
+                        cw,
+                        log_h,
+                        8.0 * scale,
+                        1.0 * scale,
+                        c_border,
+                    );
 
                     let line_h = 16.5 * scale;
                     let visible = ((log_h - 16.0 * scale) / line_h).max(1.0) as usize;
@@ -2968,7 +3545,11 @@ pub fn render_installer(
                                 font_family: mono_font,
                                 monospace: true,
                                 size: 11.0 * scale,
-                                color: if line.starts_with("ERROR:") { c_err } else { c_text_sec },
+                                color: if line.starts_with("ERROR:") {
+                                    c_err
+                                } else {
+                                    c_text_sec
+                                },
                                 align: TextAlign::Left,
                                 ..Default::default()
                             },
@@ -2977,7 +3558,11 @@ pub fn render_installer(
                 }
             } else {
                 let prev_label = if state.show_config_preview {
-                    if de { "Zurück zur Übersicht" } else { "Back to Summary" }
+                    if de {
+                        "Zurück zur Übersicht"
+                    } else {
+                        "Back to Summary"
+                    }
                 } else if de {
                     "Konfiguration anzeigen"
                 } else {
@@ -2993,7 +3578,11 @@ pub fn render_installer(
                     ui_font,
                     c_text,
                     c_text_sec,
-                    if de { "Zusammenfassung & Vorschau" } else { "Summary & Config Preview" },
+                    if de {
+                        "Zusammenfassung & Vorschau"
+                    } else {
+                        "Summary & Config Preview"
+                    },
                     if de {
                         "Prüfe deine Einstellungen oder inspiziere die generierte NixOS-Flake."
                     } else {
@@ -3009,9 +3598,17 @@ pub fn render_installer(
                     hovered == Some(HitAction::ToggleConfigPreview),
                     scale,
                     ui_font,
-                    if state.show_config_preview { c_surface_alt } else { c_surface },
+                    if state.show_config_preview {
+                        c_surface_alt
+                    } else {
+                        c_surface
+                    },
                     c_surface_alt,
-                    if state.show_config_preview { c_accent } else { c_border },
+                    if state.show_config_preview {
+                        c_accent
+                    } else {
+                        c_border
+                    },
                     c_text,
                 );
                 hits.push((prev_btn_r, HitAction::ToggleConfigPreview));
@@ -3022,7 +3619,15 @@ pub fn render_installer(
                     let lines: Vec<&str> = preview.lines().collect();
                     let box_h = (content_bottom - y).max(160.0 * scale);
                     canvas.fill_rounded_rect(cx, y, cw, box_h, 8.0 * scale, c_surface_alt);
-                    canvas.stroke_rounded_rect(cx, y, cw, box_h, 8.0 * scale, 1.0 * scale, c_border);
+                    canvas.stroke_rounded_rect(
+                        cx,
+                        y,
+                        cw,
+                        box_h,
+                        8.0 * scale,
+                        1.0 * scale,
+                        c_border,
+                    );
 
                     let line_h = 16.0 * scale;
                     let visible = ((box_h - 16.0 * scale) / line_h).max(1.0) as usize;
@@ -3045,7 +3650,11 @@ pub fn render_installer(
                                 font_family: mono_font,
                                 monospace: true,
                                 size: 11.0 * scale,
-                                color: if line.trim_start().starts_with('#') { c_accent } else { c_text_sec },
+                                color: if line.trim_start().starts_with('#') {
+                                    c_accent
+                                } else {
+                                    c_text_sec
+                                },
                                 align: TextAlign::Left,
                                 ..Default::default()
                             },
@@ -3057,9 +3666,10 @@ pub fn render_installer(
                     canvas.fill_rounded_rect(cx, y, cw, warn_h, 8.0 * scale, c_err.with_alpha(32));
                     canvas.stroke_rounded_rect(cx, y, cw, warn_h, 8.0 * scale, 1.2 * scale, c_err);
                     let dual_parts = match &state.plan.partition_mode {
-                        PartitionMode::ExistingPartitions { esp_partition, root_partition } => {
-                            Some((esp_partition.clone(), root_partition.clone()))
-                        }
+                        PartitionMode::ExistingPartitions {
+                            esp_partition,
+                            root_partition,
+                        } => Some((esp_partition.clone(), root_partition.clone())),
                         PartitionMode::EraseDisk => None,
                     };
                     let root_desc = state.selected_root_partition().map(|p| {
@@ -3067,8 +3677,13 @@ pub fn render_installer(
                             "{} ({}, {}{})",
                             p.path,
                             format_bytes(p.size_bytes),
-                            p.fstype.as_deref().unwrap_or(if de { "leer" } else { "empty" }),
-                            p.label.as_deref().map(|l| format!(", „{l}“")).unwrap_or_default()
+                            p.fstype
+                                .as_deref()
+                                .unwrap_or(if de { "leer" } else { "empty" }),
+                            p.label
+                                .as_deref()
+                                .map(|l| format!(", „{l}“"))
+                                .unwrap_or_default()
                         )
                     });
                     let warn_txt = match (&dual_parts, &root_desc) {
@@ -3088,9 +3703,15 @@ pub fn render_installer(
                         }
                         (None, _) => {
                             if de {
-                                format!("ACHTUNG: Alle Daten auf {} werden vollständig gelöscht!", state.plan.disk_device)
+                                format!(
+                                    "ACHTUNG: Alle Daten auf {} werden vollständig gelöscht!",
+                                    state.plan.disk_device
+                                )
                             } else {
-                                format!("WARNING: All data on {} will be permanently erased!", state.plan.disk_device)
+                                format!(
+                                    "WARNING: All data on {} will be permanently erased!",
+                                    state.plan.disk_device
+                                )
                             }
                         }
                     };
@@ -3116,7 +3737,11 @@ pub fn render_installer(
                     let fs_desc = format!(
                         "{}{}",
                         state.plan.filesystem.label(),
-                        if state.plan.encrypt_luks { " + LUKS2" } else { "" }
+                        if state.plan.encrypt_luks {
+                            " + LUKS2"
+                        } else {
+                            ""
+                        }
                     );
                     let mut profs = vec!["desktop"];
                     if state.plan.profile_dev {
@@ -3152,13 +3777,66 @@ pub fn render_installer(
                                     format!("Root: {root} (formatted) · EFI: {esp} (kept)")
                                 },
                             ),
-                            None => (if de { "Ziel-Datenträger" } else { "Target Disk" }, state.plan.disk_device.clone()),
+                            None => (
+                                if de {
+                                    "Ziel-Datenträger"
+                                } else {
+                                    "Target Disk"
+                                },
+                                state.plan.disk_device.clone(),
+                            ),
                         },
                         (if de { "Dateisystem" } else { "Filesystem" }, fs_desc),
-                        (if de { "Computer & Benutzer" } else { "Host & User" }, format!("{} @ {} (Auto-Login: {})", state.plan.username, state.plan.host_name, if state.plan.auto_login { "On" } else { "Off" })),
-                        (if de { "Region & Tastatur" } else { "Region & Keyboard" }, format!("{} · {} · {}", state.plan.locale, state.plan.time_zone, state.plan.kb_layout)),
-                        ("Hardware & Theme", format!("GPU: {} · Laptop: {} · Theme: {}", state.plan.gpu.label(), state.plan.laptop, state.plan.theme)),
-                        (if de { "Profile & Apps" } else { "Profiles & Apps" }, format!("{}{} · {}", profs.join(", "), extras_desc, if state.plan.offline_mode { "Offline ISO" } else { "Online" })),
+                        (
+                            if de {
+                                "Computer & Benutzer"
+                            } else {
+                                "Host & User"
+                            },
+                            format!(
+                                "{} @ {} (Auto-Login: {})",
+                                state.plan.username,
+                                state.plan.host_name,
+                                if state.plan.auto_login { "On" } else { "Off" }
+                            ),
+                        ),
+                        (
+                            if de {
+                                "Region & Tastatur"
+                            } else {
+                                "Region & Keyboard"
+                            },
+                            format!(
+                                "{} · {} · {}",
+                                state.plan.locale, state.plan.time_zone, state.plan.kb_layout
+                            ),
+                        ),
+                        (
+                            "Hardware & Theme",
+                            format!(
+                                "GPU: {} · Laptop: {} · Theme: {}",
+                                state.plan.gpu.label(),
+                                state.plan.laptop,
+                                state.plan.theme
+                            ),
+                        ),
+                        (
+                            if de {
+                                "Profile & Apps"
+                            } else {
+                                "Profiles & Apps"
+                            },
+                            format!(
+                                "{}{} · {}",
+                                profs.join(", "),
+                                extras_desc,
+                                if state.plan.offline_mode {
+                                    "Offline ISO"
+                                } else {
+                                    "Online"
+                                }
+                            ),
+                        ),
                     ];
 
                     let card_h = summary_rows.len() as f32 * 38.0 * scale + 16.0 * scale;
@@ -3207,7 +3885,13 @@ pub fn render_installer(
 
     // ── Bottom footer bar (Design B bg_deep + top hairline) ──
     let fy = h - foot_h;
-    canvas.fill_rect_fast(side_w as i32, fy as i32, (w - side_w) as i32, foot_h as i32, c_surface_alt);
+    canvas.fill_rect_fast(
+        side_w as i32,
+        fy as i32,
+        (w - side_w) as i32,
+        foot_h as i32,
+        c_surface_alt,
+    );
     canvas.fill_rect_fast(side_w as i32, fy as i32, (w - side_w) as i32, 1, c_border);
 
     if let Some(ref verr) = state.validation_error {
@@ -3236,12 +3920,38 @@ pub fn render_installer(
     if state.phase == Some(InstallPhase::Completed) {
         let rb_w = 170.0 * scale;
         let rb_r = UiRect::new(right_edge - rb_w, by, rb_w, btn_h);
-        draw_primary_btn(canvas, text_engine, rb_r, if de { "Jetzt neu starten" } else { "Reboot Now" }, hovered == Some(HitAction::Reboot), scale, ui_font, c_ok, c_accent_txt);
+        draw_primary_btn(
+            canvas,
+            text_engine,
+            rb_r,
+            if de {
+                "Jetzt neu starten"
+            } else {
+                "Reboot Now"
+            },
+            hovered == Some(HitAction::Reboot),
+            scale,
+            ui_font,
+            c_ok,
+            c_accent_txt,
+        );
         hits.push((rb_r, HitAction::Reboot));
 
         let cl_w = 110.0 * scale;
         let cl_r = UiRect::new(rb_r.x - cl_w - 10.0 * scale, by, cl_w, btn_h);
-        draw_secondary_btn(canvas, text_engine, cl_r, if de { "Schließen" } else { "Close" }, hovered == Some(HitAction::CloseApp), scale, ui_font, c_bg, c_surface_alt, c_border, c_text);
+        draw_secondary_btn(
+            canvas,
+            text_engine,
+            cl_r,
+            if de { "Schließen" } else { "Close" },
+            hovered == Some(HitAction::CloseApp),
+            scale,
+            ui_font,
+            c_bg,
+            c_surface_alt,
+            c_border,
+            c_text,
+        );
         hits.push((cl_r, HitAction::CloseApp));
     } else if !state.installing {
         let primary_w = 160.0 * scale;
@@ -3252,7 +3962,11 @@ pub fn render_installer(
                 canvas,
                 text_engine,
                 primary_r,
-                if de { "Jetzt installieren" } else { "Install Now" },
+                if de {
+                    "Jetzt installieren"
+                } else {
+                    "Install Now"
+                },
                 hovered == Some(HitAction::StartInstall),
                 scale,
                 ui_font,
@@ -3317,14 +4031,45 @@ pub fn render_installer(
         };
 
         // Subtle drop shadow + elevated panel
-        canvas.fill_rounded_rect(pop_x + 2.0 * scale, pop_y + 4.0 * scale, pop_w, pop_h, 8.0 * scale, Color::rgba(0, 0, 0, 120));
+        canvas.fill_rounded_rect(
+            pop_x + 2.0 * scale,
+            pop_y + 4.0 * scale,
+            pop_w,
+            pop_h,
+            8.0 * scale,
+            Color::rgba(0, 0, 0, 120),
+        );
         canvas.fill_rounded_rect(pop_x, pop_y, pop_w, pop_h, 8.0 * scale, c_surface);
-        canvas.stroke_rounded_rect(pop_x, pop_y, pop_w, pop_h, 8.0 * scale, 1.4 * scale, c_accent);
+        canvas.stroke_rounded_rect(
+            pop_x,
+            pop_y,
+            pop_w,
+            pop_h,
+            8.0 * scale,
+            1.4 * scale,
+            c_accent,
+        );
 
         // Search input
         let sr = UiRect::new(pop_x + pad_d, pop_y + pad_d, pop_w - pad_d * 2.0, search_h);
-        let ph = if de { "Tippen zum Filtern…" } else { "Type to filter…" };
-        let _ = state.dropdown_filter.render(canvas, text_engine, sr.x, sr.y, sr.w, sr.h, scale, theme, ph, 12.0 * scale, None);
+        let ph = if de {
+            "Tippen zum Filtern…"
+        } else {
+            "Type to filter…"
+        };
+        let _ = state.dropdown_filter.render(
+            canvas,
+            text_engine,
+            sr.x,
+            sr.y,
+            sr.w,
+            sr.h,
+            scale,
+            theme,
+            ph,
+            12.0 * scale,
+            None,
+        );
         hits.push((sr, HitAction::FocusField(ActiveField::DropdownFilter)));
 
         let list_y = sr.y + sr.h + 6.0 * scale;
@@ -3360,17 +4105,34 @@ pub fn render_installer(
             let end = (start + max_vis).min(total);
             for (vis_i, filt_idx) in (start..end).enumerate() {
                 let (orig_idx, ref label) = items[filt_idx];
-                let ir = UiRect::new(pop_x + pad_d, list_y + vis_i as f32 * row_h, item_w, row_h - 2.0 * scale);
+                let ir = UiRect::new(
+                    pop_x + pad_d,
+                    list_y + vis_i as f32 * row_h,
+                    item_w,
+                    row_h - 2.0 * scale,
+                );
                 let act = HitAction::SelectDropdownItem(kind, orig_idx);
                 let is_hov = hovered == Some(act);
                 let is_hl = filt_idx == state.dropdown_highlight;
                 let is_curr = match kind {
-                    DropdownKind::Locale => LOCALE_OPTIONS.get(orig_idx).is_some_and(|(c, _, _)| *c == state.plan.locale),
-                    DropdownKind::Timezone => state.timezones.get(orig_idx).is_some_and(|tz| tz == &state.plan.time_zone),
+                    DropdownKind::Locale => LOCALE_OPTIONS
+                        .get(orig_idx)
+                        .is_some_and(|(c, _, _)| *c == state.plan.locale),
+                    DropdownKind::Timezone => state
+                        .timezones
+                        .get(orig_idx)
+                        .is_some_and(|tz| tz == &state.plan.time_zone),
                     DropdownKind::Keyboard => orig_idx == state.selected_kb_preset,
                 };
                 if is_hov || is_hl {
-                    canvas.fill_rounded_rect(ir.x, ir.y, ir.w, ir.h, 5.0 * scale, c_accent.with_alpha(55));
+                    canvas.fill_rounded_rect(
+                        ir.x,
+                        ir.y,
+                        ir.w,
+                        ir.h,
+                        5.0 * scale,
+                        c_accent.with_alpha(55),
+                    );
                 } else if is_curr {
                     canvas.fill_rounded_rect(ir.x, ir.y, ir.w, ir.h, 5.0 * scale, c_surface_alt);
                 }
@@ -3413,14 +4175,28 @@ pub fn render_installer(
             if has_sb {
                 let track_x = pop_x + pop_w - pad_d - sb_w;
                 let track_h = (vis_rows as f32 * row_h - 2.0 * scale).max(20.0 * scale);
-                canvas.fill_rounded_rect(track_x, list_y, sb_w, track_h, sb_w * 0.5, c_bg.with_alpha(140));
+                canvas.fill_rounded_rect(
+                    track_x,
+                    list_y,
+                    sb_w,
+                    track_h,
+                    sb_w * 0.5,
+                    c_bg.with_alpha(140),
+                );
                 let thumb_h = (track_h * (max_vis as f32 / total as f32)).max(22.0 * scale);
                 let frac = if max_scroll > 0 {
                     state.dropdown_scroll as f32 / max_scroll as f32
                 } else {
                     0.0
                 };
-                canvas.fill_rounded_rect(track_x, list_y + (track_h - thumb_h) * frac, sb_w, thumb_h, sb_w * 0.5, c_accent.with_alpha(180));
+                canvas.fill_rounded_rect(
+                    track_x,
+                    list_y + (track_h - thumb_h) * frac,
+                    sb_w,
+                    thumb_h,
+                    sb_w * 0.5,
+                    c_accent.with_alpha(180),
+                );
             }
         }
     }
@@ -3476,7 +4252,13 @@ fn draw_header(
 }
 
 /// Width a secondary button needs for `label` (label + padding), never below `min_w`.
-fn secondary_btn_width(text_engine: &mut TextEngine, label: &str, scale: f32, font: Option<&str>, min_w: f32) -> f32 {
+fn secondary_btn_width(
+    text_engine: &mut TextEngine,
+    label: &str,
+    scale: f32,
+    font: Option<&str>,
+    min_w: f32,
+) -> f32 {
     let label_w = text_engine.measure_width(
         label,
         TextStyle {
@@ -3605,7 +4387,11 @@ fn draw_secondary_btn(
         r.h,
         5.0 * scale,
         1.0 * scale,
-        if hovered { c_text.with_alpha(150) } else { c_border },
+        if hovered {
+            c_text.with_alpha(150)
+        } else {
+            c_border
+        },
     );
     text_engine.draw_text_ellipsized(
         canvas,
@@ -3641,7 +4427,11 @@ fn draw_select_field(
     c_text: Color,
     c_muted: Color,
 ) {
-    let bg = if is_open || hovered { c_surface_alt } else { c_surface.with_alpha(90) };
+    let bg = if is_open || hovered {
+        c_surface_alt
+    } else {
+        c_surface.with_alpha(90)
+    };
     let border = if is_open {
         c_accent
     } else if hovered {
@@ -3914,26 +4704,70 @@ fn draw_theme_preview_card(
     // Mini taskbar at bottom of preview
     let tb_h = 10.0 * scale;
     canvas.fill_rounded_rect(pv_x, pv_y + pv_h - tb_h, pv_w, tb_h, 2.5 * scale, sw_mantle);
-    canvas.fill_rounded_rect(pv_x + 4.0 * scale, pv_y + pv_h - tb_h + 2.5 * scale, 10.0 * scale, 5.0 * scale, 1.5 * scale, sw_acc);
+    canvas.fill_rounded_rect(
+        pv_x + 4.0 * scale,
+        pv_y + pv_h - tb_h + 2.5 * scale,
+        10.0 * scale,
+        5.0 * scale,
+        1.5 * scale,
+        sw_acc,
+    );
     // Mini window inside preview
     let wx = pv_x + 12.0 * scale;
     let wy = pv_y + 8.0 * scale;
     let ww = (pv_w - 24.0 * scale).max(32.0 * scale);
     let wh = (pv_h - tb_h - 14.0 * scale).max(18.0 * scale);
     canvas.fill_rounded_rect(wx, wy, ww, wh, 3.5 * scale, sw_surf);
-    canvas.fill_rounded_rect(wx + 5.0 * scale, wy + 5.0 * scale, ww * 0.48, 4.0 * scale, 1.5 * scale, sw_txt.with_alpha(180));
-    canvas.fill_rounded_rect(wx + 5.0 * scale, wy + 13.0 * scale, ww * 0.34, 6.0 * scale, 2.0 * scale, sw_acc);
-    canvas.stroke_rounded_rect(pv_x, pv_y, pv_w, pv_h, 4.5 * scale, 0.8 * scale, c_border.with_alpha(140));
+    canvas.fill_rounded_rect(
+        wx + 5.0 * scale,
+        wy + 5.0 * scale,
+        ww * 0.48,
+        4.0 * scale,
+        1.5 * scale,
+        sw_txt.with_alpha(180),
+    );
+    canvas.fill_rounded_rect(
+        wx + 5.0 * scale,
+        wy + 13.0 * scale,
+        ww * 0.34,
+        6.0 * scale,
+        2.0 * scale,
+        sw_acc,
+    );
+    canvas.stroke_rounded_rect(
+        pv_x,
+        pv_y,
+        pv_w,
+        pv_h,
+        4.5 * scale,
+        0.8 * scale,
+        c_border.with_alpha(140),
+    );
 
     // Bottom label row with radio circle
     let foot_y = pv_y + pv_h + 6.0 * scale;
     let rad = 12.0 * scale;
     let rx = r.x + 10.0 * scale;
     let ry = foot_y + 3.0 * scale;
-    canvas.stroke_rounded_rect(rx, ry, rad, rad, rad * 0.5, 1.4 * scale, if active { c_accent } else { c_border });
+    canvas.stroke_rounded_rect(
+        rx,
+        ry,
+        rad,
+        rad,
+        rad * 0.5,
+        1.4 * scale,
+        if active { c_accent } else { c_border },
+    );
     if active {
         let dot = 5.5 * scale;
-        canvas.fill_rounded_rect(rx + (rad - dot) * 0.5, ry + (rad - dot) * 0.5, dot, dot, dot * 0.5, c_accent);
+        canvas.fill_rounded_rect(
+            rx + (rad - dot) * 0.5,
+            ry + (rad - dot) * 0.5,
+            dot,
+            dot,
+            dot * 0.5,
+            c_accent,
+        );
     }
     text_engine.draw_text_ellipsized(
         canvas,
@@ -4027,7 +4861,11 @@ fn draw_option_card(
         r.h,
         7.0 * scale,
         1.0 * scale,
-        if checked && enabled { c.accent.with_alpha(170) } else { c.border },
+        if checked && enabled {
+            c.accent.with_alpha(170)
+        } else {
+            c.border
+        },
     );
 
     let sw_w = 36.0 * scale;
@@ -4041,23 +4879,47 @@ fn draw_option_card(
         Color::rgba(0, 0, 0, 45)
     };
     canvas.fill_rounded_rect(sw_x, sw_y, sw_w, sw_h, 5.0 * scale, track_col);
-    canvas.stroke_rounded_rect(sw_x, sw_y, sw_w, sw_h, 5.0 * scale, 1.0 * scale, if on { c.accent } else { c.border });
+    canvas.stroke_rounded_rect(
+        sw_x,
+        sw_y,
+        sw_w,
+        sw_h,
+        5.0 * scale,
+        1.0 * scale,
+        if on { c.accent } else { c.border },
+    );
     let pad = 3.0 * scale;
     let thumb_sz = sw_h - pad * 2.0;
-    let tx = if on { sw_x + sw_w - pad - thumb_sz } else { sw_x + pad };
+    let tx = if on {
+        sw_x + sw_w - pad - thumb_sz
+    } else {
+        sw_x + pad
+    };
     canvas.fill_rounded_rect(
         tx,
         sw_y + pad,
         thumb_sz,
         thumb_sz,
         3.0 * scale,
-        if on { c.accent_txt } else { c.text.with_alpha(if enabled { 160 } else { 80 }) },
+        if on {
+            c.accent_txt
+        } else {
+            c.text.with_alpha(if enabled { 160 } else { 80 })
+        },
     );
 
     let text_x = r.x + 12.0 * scale;
     let text_w = (sw_x - text_x - 10.0 * scale).max(40.0 * scale);
-    let title_col = if enabled { c.text } else { c.text.with_alpha(120) };
-    let desc_col = if enabled { c.text_sec } else { c.text_sec.with_alpha(130) };
+    let title_col = if enabled {
+        c.text
+    } else {
+        c.text.with_alpha(120)
+    };
+    let desc_col = if enabled {
+        c.text_sec
+    } else {
+        c.text_sec.with_alpha(130)
+    };
     let title_h = 18.0 * scale;
     let desc_h = 16.0 * scale;
     let top = r.y + (r.h - title_h - desc_h - 2.0 * scale) * 0.5;
@@ -4122,7 +4984,11 @@ fn draw_checkbox_row(
     let sw_y = r.y + (r.h - sw_h) * 0.5;
 
     let track_col = if checked {
-        if hovered { c_accent.with_alpha(230) } else { c_accent }
+        if hovered {
+            c_accent.with_alpha(230)
+        } else {
+            c_accent
+        }
     } else if hovered {
         c_surface
     } else {
@@ -4151,7 +5017,11 @@ fn draw_checkbox_row(
         thumb_sz,
         thumb_sz,
         3.0 * scale,
-        if checked { c_accent_txt } else { c_text.with_alpha(160) },
+        if checked {
+            c_accent_txt
+        } else {
+            c_text.with_alpha(160)
+        },
     );
 
     text_engine.draw_text_ellipsized(
@@ -4274,10 +5144,30 @@ mod tests {
                 size_bytes: 600 * 1024 * 1024,
                 ..part("nvme0n1p1", 0, Some("vfat"), Some(crate::probe::GPT_ESP))
             },
-            part("nvme0n1p2", 0, None, Some("e3c9e316-0b5c-4db8-817d-f92df00215ae")),
-            part("nvme0n1p3", 300, Some("ntfs"), Some("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")),
-            part("nvme0n1p4", 1, Some("ntfs"), Some("de94bba4-06d1-4d40-a16a-bfd50179d6ac")),
-            part("nvme0n1p5", 120, None, Some("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7")),
+            part(
+                "nvme0n1p2",
+                0,
+                None,
+                Some("e3c9e316-0b5c-4db8-817d-f92df00215ae"),
+            ),
+            part(
+                "nvme0n1p3",
+                300,
+                Some("ntfs"),
+                Some("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"),
+            ),
+            part(
+                "nvme0n1p4",
+                1,
+                Some("ntfs"),
+                Some("de94bba4-06d1-4d40-a16a-bfd50179d6ac"),
+            ),
+            part(
+                "nvme0n1p5",
+                120,
+                None,
+                Some("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"),
+            ),
         ];
         probe
     }
@@ -4314,8 +5204,14 @@ mod tests {
         let mut canvas = Canvas::new(980, 680).unwrap();
         let mut text = TextEngine::new();
         let f = render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
-        assert!(f.hits.iter().any(|(_, a)| *a == HitAction::SelectRootPart(0)));
-        assert!(!f.hits.iter().any(|(_, a)| *a == HitAction::SelectRootPart(1)));
+        assert!(f
+            .hits
+            .iter()
+            .any(|(_, a)| *a == HitAction::SelectRootPart(0)));
+        assert!(!f
+            .hits
+            .iter()
+            .any(|(_, a)| *a == HitAction::SelectRootPart(1)));
         assert!(!f.hits.iter().any(|(_, a)| *a == HitAction::ToggleEncrypt));
 
         // Selecting a blocked index does nothing; the usable one needs typed confirmation.
@@ -4343,7 +5239,10 @@ mod tests {
         probe.disks[0].partitions[0].size_bytes = 100 * 1024 * 1024;
         let state = WizardState::new(probe, "catppuccin-frappe".into(), true, false);
         assert_eq!(state.selected_esp_path, None);
-        assert_eq!(state.esp_choices()[0].blocker, Some(PartitionBlocker::TooSmall));
+        assert_eq!(
+            state.esp_choices()[0].blocker,
+            Some(PartitionBlocker::TooSmall)
+        );
     }
 
     #[test]
@@ -4356,7 +5255,10 @@ mod tests {
         // Welcome screen must offer Try & Install
         let frame = render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
         assert!(frame.hits.iter().any(|(_, a)| *a == HitAction::WelcomeTry));
-        assert!(frame.hits.iter().any(|(_, a)| *a == HitAction::WelcomeInstall));
+        assert!(frame
+            .hits
+            .iter()
+            .any(|(_, a)| *a == HitAction::WelcomeInstall));
 
         // Render every ordered step cleanly (including LUKS fields, config preview & live log)
         state.plan.encrypt_luks = true;
@@ -4373,11 +5275,20 @@ mod tests {
 
         for &step in &WizardStep::ORDERED {
             state.step = step;
-            assert!(state.validate_current_step().is_ok(), "step {step:?} should validate");
+            assert!(
+                state.validate_current_step().is_ok(),
+                "step {step:?} should validate"
+            );
             let f = render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
-            assert!(!f.hits.is_empty(), "step {step:?} should emit interactive hit boxes");
+            assert!(
+                !f.hits.is_empty(),
+                "step {step:?} should emit interactive hit boxes"
+            );
             if step == WizardStep::HardwareProfiles {
-                assert!(f.hits.iter().any(|(_, a)| *a == HitAction::ToggleExtraApp(0)));
+                assert!(f
+                    .hits
+                    .iter()
+                    .any(|(_, a)| *a == HitAction::ToggleExtraApp(0)));
             }
             if step == WizardStep::Disk {
                 let focus_pos = f
@@ -4390,7 +5301,10 @@ mod tests {
                     .iter()
                     .position(|(_, a)| *a == HitAction::TogglePasswordEye(ActiveField::LuksPass))
                     .expect("LUKS eye hit");
-                assert!(eye_pos > focus_pos, "eye button must be pushed after input rect for rev() hit-testing");
+                assert!(
+                    eye_pos > focus_pos,
+                    "eye button must be pushed after input rect for rev() hit-testing"
+                );
             }
             if step == WizardStep::User {
                 let focus_pos = f
@@ -4403,7 +5317,10 @@ mod tests {
                     .iter()
                     .position(|(_, a)| *a == HitAction::TogglePasswordEye(ActiveField::UserPass))
                     .expect("UserPass eye hit");
-                assert!(eye_pos > focus_pos, "eye button must be pushed after input rect for rev() hit-testing");
+                assert!(
+                    eye_pos > focus_pos,
+                    "eye button must be pushed after input rect for rev() hit-testing"
+                );
             }
         }
 
@@ -4428,8 +5345,11 @@ mod tests {
         state.show_config_preview = false;
         state.installing = true;
         state.phase = Some(InstallPhase::InstallingSystem);
-        state.install_logs.push("$ nixos-install --root /mnt ...".into());
-        let progress_frame = render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
+        state
+            .install_logs
+            .push("$ nixos-install --root /mnt ...".into());
+        let progress_frame =
+            render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
         assert!(progress_frame
             .hits
             .iter()
@@ -4444,7 +5364,10 @@ mod tests {
         let filtered = state.filtered_dropdown_items(DropdownKind::Timezone);
         assert!(filtered.iter().any(|(_, z)| z == "Europe/Berlin"));
         let dd_frame = render_installer(&mut canvas, &mut text, &theme, &mut state, None, 1.0);
-        assert!(dd_frame.hits.iter().any(|(_, a)| *a == HitAction::CloseDropdown));
+        assert!(dd_frame
+            .hits
+            .iter()
+            .any(|(_, a)| *a == HitAction::CloseDropdown));
         assert!(dd_frame
             .hits
             .iter()

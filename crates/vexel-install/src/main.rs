@@ -44,8 +44,8 @@ use wayland_client::{
     Connection, QueueHandle,
 };
 
-use crate::generator::{generate_config, FilesystemChoice, InstallPlan, PartitionMode};
 use crate::generator::OPTIONAL_APPS;
+use crate::generator::{generate_config, FilesystemChoice, InstallPlan, PartitionMode};
 use crate::probe::{connect_wifi_network, scan_wifi_networks, SystemProbe, WifiNetwork};
 use crate::runner::{spawn_installation, RunnerEvent};
 use crate::ui::{
@@ -193,7 +193,6 @@ enum WifiEvent {
 }
 
 impl InstallerApp {
-
     fn start_wifi_scan(&mut self) {
         if self.wifi_busy {
             return;
@@ -232,7 +231,11 @@ impl InstallerApp {
                     }
                 }
             }
-            let networks = if result.is_ok() { Some(scan_wifi_networks()) } else { None };
+            let networks = if result.is_ok() {
+                Some(scan_wifi_networks())
+            } else {
+                None
+            };
             let _ = tx.send(WifiEvent::Connected { result, networks });
         });
     }
@@ -440,7 +443,12 @@ impl InstallerApp {
             }
             HitAction::ConnectWifi => {
                 let net = self.wizard.selected_wifi_ssid.as_deref().and_then(|ssid| {
-                    self.wizard.probe.wifi_networks.iter().find(|n| n.ssid == ssid).cloned()
+                    self.wizard
+                        .probe
+                        .wifi_networks
+                        .iter()
+                        .find(|n| n.ssid == ssid)
+                        .cloned()
                 });
                 if let Some(net) = net {
                     let pw = self.wizard.wifi_pass_input.text().to_string();
@@ -479,7 +487,9 @@ impl InstallerApp {
                 self.wizard.plan.enable_hibernation = !self.wizard.plan.enable_hibernation;
                 self.dirty = true;
             }
-            HitAction::ToggleTpm2 if self.wizard.plan.encrypt_luks && !self.wizard.is_dual_boot() => {
+            HitAction::ToggleTpm2
+                if self.wizard.plan.encrypt_luks && !self.wizard.is_dual_boot() =>
+            {
                 self.wizard.plan.enable_tpm2 = !self.wizard.plan.enable_tpm2;
                 self.dirty = true;
             }
@@ -665,10 +675,31 @@ impl CompositorHandler for InstallerApp {
             self.dirty = true;
         }
     }
-    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
     fn frame(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {}
-    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
-    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
 }
 
 impl OutputHandler for InstallerApp {
@@ -754,8 +785,25 @@ impl SeatHandler for InstallerApp {
 }
 
 impl KeyboardHandler for InstallerApp {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
         self.key_repeater.clear();
     }
 
@@ -1015,10 +1063,8 @@ impl PointerHandler for InstallerApp {
                                 self.wizard.preview_scroll =
                                     self.wizard.preview_scroll.saturating_add(delta as usize);
                             } else {
-                                self.wizard.preview_scroll = self
-                                    .wizard
-                                    .preview_scroll
-                                    .saturating_sub((-delta) as usize);
+                                self.wizard.preview_scroll =
+                                    self.wizard.preview_scroll.saturating_sub((-delta) as usize);
                             }
                             self.dirty = true;
                         } else if self.wizard.show_live_log {
@@ -1221,8 +1267,7 @@ fn main() {
         registry_queue_init(&conn).expect("failed to init wayland registry");
     let qh = event_queue.handle();
 
-    let compositor_state =
-        CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
+    let compositor_state = CompositorState::bind(&globals, &qh).expect("wl_compositor unavailable");
     let xdg_shell = XdgShell::bind(&globals, &qh).expect("xdg_wm_base unavailable");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm unavailable");
 
