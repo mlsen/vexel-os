@@ -79,12 +79,52 @@
           ${vexel-de}/themes ${vexel-de}/locales $out/vexel-de/
       '';
 
+      # What compiling the workspace needs, shared by the tools build and the clippy check.
+      mkToolsBuildEnv = pkgs: {
+        FONTCONFIG_FILE = "${mkFontsConf pkgs}";
+        XDG_CACHE_HOME = "/tmp/vexel-os-build-cache";
+        nativeBuildInputs = with pkgs; [
+          pkg-config
+          clang
+          wayland-scanner
+        ];
+        buildInputs = mkRuntimeLibs pkgs ++ (with pkgs; [
+          wayland-protocols
+        ]);
+      };
+
+      # `cargo clippy -D warnings` via crane: the dependencies are built once per Cargo.lock
+      # (`buildDepsOnly`, cached in Cachix by CI), so a check only compiles this workspace and
+      # the vexel-de crates it uses by path.
+      mkVexelOsClippy = pkgs:
+        let
+          craneLib = vexel-de.inputs.crane.mkLib pkgs;
+          env = mkToolsBuildEnv pkgs;
+          commonArgs = env // {
+            pname = "vexel-os-tools";
+            version = "0.1.0";
+            src = mkVexelOsSrc pkgs;
+            cargoToml = ./Cargo.toml;
+            cargoLock = ./Cargo.lock;
+            # The workspace lives in vexel-os/ next to its vexel-de path dependencies.
+            postUnpack = ''
+              cd "$sourceRoot/vexel-os"
+              sourceRoot="."
+            '';
+          };
+          cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+        in
+        craneLib.cargoClippy (commonArgs // {
+          inherit cargoArtifacts;
+          cargoClippyExtraArgs = "--workspace --all-targets -- -D warnings";
+        });
+
       mkVexelOsTools = pkgs:
         let
           runtimeLibs = mkRuntimeLibs pkgs;
-          fontsConf = mkFontsConf pkgs;
           vexelDePkg = vexel-de.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
           vexelOsSrc = mkVexelOsSrc pkgs;
+          env = mkToolsBuildEnv pkgs;
         in
         pkgs.rustPlatform.buildRustPackage {
           pname = "vexel-os-tools";
@@ -96,19 +136,8 @@
             lockFile = ./Cargo.lock;
           };
 
-          FONTCONFIG_FILE = "${fontsConf}";
-          XDG_CACHE_HOME = "/tmp/vexel-os-build-cache";
-
-          nativeBuildInputs = with pkgs; [
-            pkg-config
-            clang
-            wayland-scanner
-            makeWrapper
-          ];
-
-          buildInputs = runtimeLibs ++ (with pkgs; [
-            wayland-protocols
-          ]);
+          inherit (env) FONTCONFIG_FILE XDG_CACHE_HOME buildInputs;
+          nativeBuildInputs = env.nativeBuildInputs ++ [ pkgs.makeWrapper ];
 
           preCheck = ''
             export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath runtimeLibs}"
@@ -172,6 +201,9 @@
 
       checks = forAllSystems (pkgs: {
         vexel-os-tools = self.packages.${pkgs.stdenv.hostPlatform.system}.vexel-os-tools;
+
+        # `nix build .#checks.x86_64-linux.clippy`
+        clippy = mkVexelOsClippy pkgs;
 
         # `cargo fmt --check` with the dev shell's rustfmt (both from nixpkgs), over this
         # workspace's members only: no `--all`, which would also check the vexel-de crates

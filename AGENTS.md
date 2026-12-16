@@ -6,7 +6,7 @@
 - **Push only when requested** by the user, unless explicitly agreed otherwise.
 
 ## Verification & VM Debugging
-- **Local Cargo checks:** `nix develop --command cargo fmt` (CI fails on unformatted code, see `.github/workflows/fmt.yml`), `nix develop --command cargo test --workspace` and `nix flake check`.
+- **Local Cargo checks:** `nix develop --command cargo fmt`, `nix develop --command cargo clippy --workspace --all-targets -- -D warnings`, `nix develop --command cargo test --workspace` and `nix flake check`. CI (`.github/workflows/checks.yml`) fails on unformatted code or clippy warnings (`nix build .#checks.x86_64-linux.fmt` / `.clippy`).
 - **Testing against local uncommitted `vexel-de`:** pass `--override-input vexel-de path:../vexel-de` to `nix build` / `nix run`.
 - **Headless / automated UEFI VM testing (`nix run .#install-vm`):**
   - Automatically opens a QMP debug socket at `${XDG_CACHE_HOME:-$HOME/.cache}/vexel-os/install-vm/qmp.sock` (override via `--qmp-socket <PATH>` or `VEXEL_VM_QMP_SOCKET`) and logs serial output to `serial.log`.
