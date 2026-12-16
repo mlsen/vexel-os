@@ -15,17 +15,16 @@ let
   vexelTools = self.packages.${system}.vexel-os-tools;
   crane = vexel-de.inputs.crane;
 
-  liveVexelKdl = pkgs.writeText "vexel-os-live.kdl" ''
-    // VEXEL OS Live-Installer Session Configuration
+  # System layer of the live session (/etc/vexel/vexel.kdl): only what differs
+  # from VEXEL DE's built-in defaults. The user's ~/.config/vexel/vexel.kdl
+  # stays free for their own changes, layered on top.
+  liveVexelKdl = ''
+    // VEXEL OS Live-Installer session configuration (/etc/vexel/vexel.kdl)
     // Super+K switches live between US AltGr-Intl and DE keyboard layouts.
-    theme "catppuccin-frappe"
-
     input {
         keyboard {
-            model "pc105"
             layout "us,de"
             variant "altgr-intl,"
-            options "caps:escape,terminate:ctrl_alt_bksp"
         }
     }
 
@@ -40,32 +39,11 @@ let
     autostart {
         spawn "vexel-install --welcome"
     }
-
-    keybinds {
-        bind "Super+Space" { toggle-launcher; }
-        bind "Super+d" { toggle-start-menu; }
-        bind "Super+Return" { spawn "vexel-term"; }
-        bind "Super+e" { spawn "vexel-files"; }
-        bind "Super+i" { spawn "vexel-settings"; }
-        bind "Super+Left" { snap "left"; }
-        bind "Super+Right" { snap "right"; }
-        bind "Super+Up" { toggle-maximize; }
-        bind "Super+Down" { minimize-or-unmaximize; }
-        bind "Super+q" { close-focused; }
-        bind "Alt+F4" { close-focused; }
-        bind "Super+k" { switch-layout; }
-        bind "Super+Shift+r" { reload; }
-    }
   '';
 
   liveSessionWrapper = pkgs.writeShellScript "vexel-live-session" ''
     export XDG_CURRENT_DESKTOP=VEXEL
     export XDG_SESSION_TYPE=wayland
-    if [ ! -f "$HOME/.config/vexel/vexel.kdl" ]; then
-      mkdir -p "$HOME/.config/vexel"
-      cp ${liveVexelKdl} "$HOME/.config/vexel/vexel.kdl"
-      chmod 644 "$HOME/.config/vexel/vexel.kdl"
-    fi
     exec ${config.programs.vexel.package}/bin/vexel-wm >/tmp/vexel-wm.log 2>&1
   '';
 
@@ -150,17 +128,23 @@ in
   networking.wireless.enable = lib.mkForce false;
   networking.networkmanager.enable = true;
 
-  # Stage exact offline flake inputs when `offline = true` so `vexel-install` can run `nixos-install --offline`
-  environment.etc = lib.mkIf offline {
-    "vexel-os/offline-inputs/nixpkgs".source = nixpkgs;
-    "vexel-os/offline-inputs/vexel-de".source = vexel-de;
-    "vexel-os/offline-inputs/crane".source = crane;
-    "vexel-os/offline-inputs/vexel-os".source = self;
-    "vexel-os/offline-inputs/disko".source = disko;
-    "vexel-os/offline-inputs/nixos-hardware".source = nixos-hardware;
-    "vexel-os/offline-inputs/flake.lock".source = ../flake.lock;
-    "vexel-os/offline-manifest.json".source = offlineManifest;
-  };
+  environment.etc = lib.mkMerge [
+    {
+      # Overrides the installed-system default from modules/base.nix (mkDefault).
+      "vexel/vexel.kdl".text = liveVexelKdl;
+    }
+    # Stage exact offline flake inputs when `offline = true` so `vexel-install` can run `nixos-install --offline`
+    (lib.mkIf offline {
+      "vexel-os/offline-inputs/nixpkgs".source = nixpkgs;
+      "vexel-os/offline-inputs/vexel-de".source = vexel-de;
+      "vexel-os/offline-inputs/crane".source = crane;
+      "vexel-os/offline-inputs/vexel-os".source = self;
+      "vexel-os/offline-inputs/disko".source = disko;
+      "vexel-os/offline-inputs/nixos-hardware".source = nixos-hardware;
+      "vexel-os/offline-inputs/flake.lock".source = ../flake.lock;
+      "vexel-os/offline-manifest.json".source = offlineManifest;
+    })
+  ];
 
   nix.settings = {
     experimental-features = [ "nix-command" "flakes" ];
