@@ -54,7 +54,6 @@ in
       services.upower.enable = lib.mkDefault true;
       services.power-profiles-daemon.enable = lib.mkDefault true;
       services.thermald.enable = lib.mkIf isX86 (lib.mkDefault true);
-      services.fwupd.enable = lib.mkDefault true;
     })
 
     # Biometric fingerprint reader support (greetd login + vexel-lock)

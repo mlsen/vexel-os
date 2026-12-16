@@ -114,7 +114,7 @@
       laptop = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Enable laptop power, thermal, and firmware optimizations (upower, power-profiles-daemon, thermald, fwupd).";
+        description = "Enable laptop power, thermal, and firmware optimizations (upower, power-profiles-daemon, thermald).";
       };
 
       fingerprint = lib.mkOption {

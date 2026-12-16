@@ -90,6 +90,8 @@ in
       enable = lib.mkDefault true;
       powerOnBoot = lib.mkDefault true;
     };
+    # Firmware updates (BIOS, SSD, docks …) via LVFS; VEXEL Store shows and installs them.
+    services.fwupd.enable = lib.mkDefault true;
     # Printing (CUPS + mDNS printer discovery)
     services.printing.enable = lib.mkDefault true;
     services.avahi = {
