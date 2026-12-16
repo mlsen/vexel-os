@@ -87,11 +87,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797402035,
-        "narHash": "sha256-KldHu5lhnzltiqRMTgDqahHmUTXh95CW61P4K/pT/ac=",
+        "lastModified": 1797403570,
+        "narHash": "sha256-yST9MwYhV6gKYEWFjSIZQsOTTpOCv636UOjbWMfa2II=",
         "owner": "mlsen",
         "repo": "vexel-de",
-        "rev": "fd389e62224f28b4bdf4c8b626867b554e5f0df3",
+        "rev": "89861e6e2804427077f22ecdd7b7cd418613a1ee",
         "type": "github"
       },
       "original": {
