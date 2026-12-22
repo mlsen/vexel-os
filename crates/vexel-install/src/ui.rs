@@ -1210,6 +1210,30 @@ pub fn focus_stops(hits: &[(UiRect, HitAction)]) -> Vec<Vec<HitAction>> {
     stops
 }
 
+/// The two description lines on a card of the welcome page. Broken by hand: on one line the
+/// text is wider than the card and lost both ends.
+fn draw_card_lines(
+    canvas: &mut Canvas,
+    text_engine: &mut TextEngine,
+    card: UiRect,
+    lines: [&str; 2],
+    scale: f32,
+    style: TextStyle<'_>,
+) {
+    let line_h = 20.0 * scale;
+    for (i, line) in lines.into_iter().enumerate() {
+        text_engine.draw_text(
+            canvas,
+            line,
+            (card.x + 18.0 * scale) as i32,
+            (card.y + 84.0 * scale + i as f32 * line_h) as i32,
+            (card.w - 36.0 * scale) as i32,
+            line_h as i32,
+            style,
+        );
+    }
+}
+
 /// The ring around the control the keyboard acts on. Text fields mark their
 /// focus themselves (accent border and caret).
 fn draw_keyboard_focus(
@@ -1384,17 +1408,19 @@ pub fn render_installer(
                 ..Default::default()
             },
         );
-        text_engine.draw_text(
+        draw_card_lines(
             canvas,
+            text_engine,
+            try_r,
             if de {
-                "Live-Desktop testen ohne Änderungen an deinen Festplatten."
+                [
+                    "Live-Desktop testen, ohne deine",
+                    "Festplatten zu verändern.",
+                ]
             } else {
-                "Explore the live desktop without modifying any drives."
+                ["Explore the live desktop without", "modifying any drives."]
             },
-            (try_r.x + 18.0 * scale) as i32,
-            (try_r.y + 82.0 * scale) as i32,
-            (try_r.w - 36.0 * scale) as i32,
-            (46.0 * scale) as i32,
+            scale,
             TextStyle {
                 font_family: ui_font,
                 size: 12.5 * scale,
@@ -1432,17 +1458,19 @@ pub fn render_installer(
                 ..Default::default()
             },
         );
-        text_engine.draw_text(
+        draw_card_lines(
             canvas,
+            text_engine,
+            inst_r,
             if de {
-                "Geführter 6-Schritt-Assistent (Btrfs, LUKS2, Offline-fähig)."
+                [
+                    "Geführter 6-Schritt-Assistent",
+                    "(Btrfs, LUKS2, offlinefähig).",
+                ]
             } else {
-                "Guided 6-step wizard (Btrfs, LUKS2, offline capable)."
+                ["Guided 6-step wizard", "(Btrfs, LUKS2, offline capable)."]
             },
-            (inst_r.x + 18.0 * scale) as i32,
-            (inst_r.y + 82.0 * scale) as i32,
-            (inst_r.w - 36.0 * scale) as i32,
-            (46.0 * scale) as i32,
+            scale,
             TextStyle {
                 font_family: ui_font,
                 size: 12.5 * scale,
@@ -4135,10 +4163,6 @@ pub fn render_installer(
                         );
                     }
                 } else {
-                    // Destructive disk warning banner
-                    let warn_h = 46.0 * scale;
-                    canvas.fill_rounded_rect(cx, y, cw, warn_h, 8.0 * scale, c_err.with_alpha(32));
-                    canvas.stroke_rounded_rect(cx, y, cw, warn_h, 8.0 * scale, 1.2 * scale, c_err);
                     let dual_parts = match &state.plan.partition_mode {
                         PartitionMode::ExistingPartitions {
                             esp_partition,
@@ -4195,21 +4219,31 @@ pub fn render_installer(
                             }
                         }
                     };
-                    text_engine.draw_text_ellipsized(
+                    // Destructive disk warning banner. Wrapped, never cut off: "will be erased"
+                    // stands at the end, after a disk name of any length.
+                    let warn_style = TextStyle {
+                        font_family: ui_font,
+                        size: 13.0 * scale,
+                        bold: true,
+                        color: c_err,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    };
+                    let warn_w = (cw - 28.0 * scale) as i32;
+                    let text_h =
+                        text_engine.measure_wrapped_height(&warn_txt, warn_w, 1.25, warn_style);
+                    let warn_h = (text_h as f32 + 20.0 * scale).max(46.0 * scale);
+                    canvas.fill_rounded_rect(cx, y, cw, warn_h, 8.0 * scale, c_err.with_alpha(32));
+                    canvas.stroke_rounded_rect(cx, y, cw, warn_h, 8.0 * scale, 1.2 * scale, c_err);
+                    text_engine.draw_text_wrapped(
                         canvas,
                         &warn_txt,
                         (cx + 14.0 * scale) as i32,
-                        y as i32,
-                        (cw - 28.0 * scale) as i32,
-                        warn_h as i32,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 13.0 * scale,
-                            bold: true,
-                            color: c_err,
-                            align: TextAlign::Left,
-                            ..Default::default()
-                        },
+                        (y + (warn_h - text_h as f32) * 0.5) as i32,
+                        warn_w,
+                        text_h,
+                        1.25,
+                        warn_style,
                     );
                     y += warn_h + 14.0 * scale;
 
@@ -4370,9 +4404,8 @@ pub fn render_installer(
                             (cw - 220.0 * scale) as i32,
                             (34.0 * scale) as i32,
                             TextStyle {
-                                font_family: mono_font,
-                                monospace: true,
-                                size: 12.0 * scale,
+                                font_family: ui_font,
+                                size: 12.5 * scale,
                                 color: c_text,
                                 align: TextAlign::Left,
                                 ..Default::default()

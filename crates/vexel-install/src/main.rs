@@ -458,6 +458,7 @@ impl InstallerApp {
                     DropdownKind::Locale => {
                         if let Some(&(code, _, is_de)) = LOCALE_OPTIONS.get(idx) {
                             self.wizard.german = is_de;
+                            self.window.set_title(window_title(is_de));
                             self.wizard.plan.locale = code.into();
                             vexel_i18n::init_with_config(Some(if is_de { "de" } else { "en" }));
                         }
@@ -1452,6 +1453,14 @@ fn run_dry_run(cli: Cli, probe: SystemProbe, theme_id: String) {
     }
 }
 
+fn window_title(german: bool) -> &'static str {
+    if german {
+        "VEXEL OS installieren"
+    } else {
+        "Install VEXEL OS"
+    }
+}
+
 fn main() {
     vexel_ui::mem::tune_allocator();
     tracing_subscriber::fmt()
@@ -1499,7 +1508,7 @@ fn main() {
 
     let surface = compositor_state.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
-    window.set_title("Install VEXEL OS");
+    window.set_title(window_title(vexel_i18n::current_locale().starts_with("de")));
     window.set_app_id("vexel-install");
     window.set_min_size(Some((820, 580)));
     window.commit();

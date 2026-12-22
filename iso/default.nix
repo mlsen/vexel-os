@@ -56,8 +56,11 @@ let
   # installer. Nothing refers to them at run time, so no closure below contains them,
   # and offline they cannot be fetched: ckbcomp compiles the console keymap of the
   # chosen keyboard layout, the TOML generator writes greetd's config (theme, auto-login).
-  offlineBuildTools = [ pkgs.ckbcomp ]
-    ++ ((pkgs.formats.toml { }).generate "offline-build-tools.toml" { }).nativeBuildInputs;
+  # shellcheck runs over the unit that creates the swap file for hibernation. What the parts
+  # of the system itself need is in ./offline-build-inputs.nix.
+  offlineBuildTools = [ pkgs.ckbcomp pkgs.makeBinaryWrapper pkgs.shellcheck-minimal ]
+    ++ ((pkgs.formats.toml { }).generate "offline-build-tools.toml" { }).nativeBuildInputs
+    ++ import ./offline-build-inputs.nix { inherit self nixpkgs lib; };
 
   offlineManifest = pkgs.writeText "vexel-os-offline-manifest.json" (builtins.toJSON {
     distro = "VEXEL OS";

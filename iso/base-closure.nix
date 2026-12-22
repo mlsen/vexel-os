@@ -1,4 +1,4 @@
-{ self, nixpkgs, ... }:
+{ self, nixpkgs, diskoLayout ? "btrfs", ... }:
 # Canonical VEXEL OS base system evaluated solely to anchor its full closure
 # inside the Live-ISO SquashFS (`isoImage.storeContents`), enabling fast 100%
 # offline installations without downloading packages during `nixos-install`.
@@ -6,7 +6,7 @@ nixpkgs.lib.nixosSystem {
   system = "x86_64-linux";
   modules = [
     self.nixosModules.vexel-os
-    self.diskoLayouts.btrfs
+    self.diskoLayouts.${diskoLayout}
     ({ lib, ... }: {
       vexelOs = {
         enable = true;
