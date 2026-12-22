@@ -115,6 +115,37 @@
         description = "GPU driver and early-KMS preset.";
       };
 
+      # Hybrid graphics: an NVIDIA GPU next to the processor's Intel or AMD GPU.
+      # vexel-install fills this in from the PCI bus; it only applies to the
+      # "nvidia" / "nvidia-open" presets.
+      prime = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = false;
+          description = "PRIME render offload: the integrated GPU drives the screens, the NVIDIA GPU renders on request (nvidia-offload <program>).";
+        };
+
+        integratedGpu = lib.mkOption {
+          type = lib.types.enum [ "intel" "amd" ];
+          default = "intel";
+          description = "Vendor of the integrated GPU next to the NVIDIA GPU.";
+        };
+
+        integratedBusId = lib.mkOption {
+          type = lib.types.str;
+          default = "";
+          example = "PCI:0:2:0";
+          description = "PCI bus ID of the integrated GPU (decimal, as hardware.nvidia.prime.intelBusId / amdgpuBusId expect it).";
+        };
+
+        nvidiaBusId = lib.mkOption {
+          type = lib.types.str;
+          default = "";
+          example = "PCI:1:0:0";
+          description = "PCI bus ID of the NVIDIA GPU (decimal, as hardware.nvidia.prime.nvidiaBusId expects it).";
+        };
+      };
+
       laptop = lib.mkOption {
         type = lib.types.bool;
         default = false;

@@ -358,6 +358,7 @@ impl WizardState {
         let mut plan = InstallPlan {
             theme: theme_id,
             gpu: probe.gpu_vendor,
+            gpu_prime: probe.gpu_prime.clone(),
             laptop: probe.is_laptop,
             offline_mode: force_offline || (probe.offline_ready && !probe.network_online),
             // Never pre-fill an account name: the user has to choose their own.
@@ -3896,8 +3897,14 @@ pub fn render_installer(
                         (
                             "Hardware & Theme",
                             format!(
-                                "GPU: {} · Laptop: {} · Theme: {}",
+                                "GPU: {}{} · Laptop: {} · Theme: {}",
                                 state.plan.gpu.label(),
+                                // Hybrid machine: the integrated GPU drives the screens.
+                                match state.plan.prime_offload().map(|p| p.integrated) {
+                                    Some(GpuVendor::Amd) => " + PRIME (AMD)",
+                                    Some(_) => " + PRIME (Intel)",
+                                    None => "",
+                                },
                                 match (state.plan.laptop, de) {
                                     (true, true) => "ja",
                                     (true, false) => "yes",
@@ -5184,6 +5191,7 @@ mod tests {
             offline_ready: true,
             offline_inputs_dir: PathBuf::from("/etc/vexel-os/offline-inputs"),
             gpu_vendor: GpuVendor::Intel,
+            gpu_prime: None,
             gpu_description: "Intel UHD Graphics 620".into(),
             memory_gib: 16.0,
             cpu_model: "Intel Core i7-8565U".into(),

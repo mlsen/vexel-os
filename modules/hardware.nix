@@ -3,6 +3,10 @@ let
   cfg = config.vexelOs;
   isX86 = pkgs.stdenv.hostPlatform.isx86_64;
   gpu = cfg.hardware.gpu;
+  isNvidia = gpu == "nvidia" || gpu == "nvidia-open";
+  prime = cfg.hardware.prime;
+  # Hybrid graphics: the NVIDIA driver plus the integrated GPU's own setup.
+  primeWith = vendor: isNvidia && prime.enable && prime.integratedGpu == vendor;
 in
 {
   config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -19,7 +23,7 @@ in
     }
 
     # Intel / Auto VA-API & QSV hardware video acceleration
-    (lib.mkIf ((gpu == "intel" || gpu == "auto") && isX86) {
+    (lib.mkIf ((gpu == "intel" || gpu == "auto" || primeWith "intel") && isX86) {
       hardware.graphics.extraPackages = with pkgs; [
         intel-media-driver
         vpl-gpu-rt
@@ -31,14 +35,37 @@ in
       boot.initrd.kernelModules = [ "amdgpu" ];
       services.xserver.videoDrivers = [ "amdgpu" ];
     })
+    # ... also next to an NVIDIA GPU: the built-in panel hangs on the AMD GPU.
+    (lib.mkIf (primeWith "amd") {
+      boot.initrd.kernelModules = [ "amdgpu" ];
+    })
 
     # Intel early KMS
-    (lib.mkIf (gpu == "intel") {
+    (lib.mkIf (gpu == "intel" || primeWith "intel") {
       boot.initrd.kernelModules = [ "i915" ];
     })
 
+    # PRIME render offload on hybrid machines (Intel/AMD iGPU + NVIDIA dGPU): the
+    # integrated GPU drives the screens, `nvidia-offload <program>` renders on NVIDIA.
+    (lib.mkIf (isNvidia && prime.enable) {
+      assertions = [
+        {
+          assertion = prime.integratedBusId != "" && prime.nvidiaBusId != "";
+          message = "vexelOs.hardware.prime.enable needs integratedBusId and nvidiaBusId (see `lspci -D`; decimal, e.g. \"PCI:1:0:0\").";
+        }
+      ];
+      hardware.nvidia.prime = {
+        # Not mkDefault: nixpkgs itself defines this option at that priority.
+        offload.enable = true;
+        offload.enableOffloadCmd = lib.mkDefault true;
+        nvidiaBusId = prime.nvidiaBusId;
+        intelBusId = lib.mkIf (prime.integratedGpu == "intel") prime.integratedBusId;
+        amdgpuBusId = lib.mkIf (prime.integratedGpu == "amd") prime.integratedBusId;
+      };
+    })
+
     # NVIDIA proprietary / open kernel modules + Wayland KMS modesetting
-    (lib.mkIf (gpu == "nvidia" || gpu == "nvidia-open") {
+    (lib.mkIf isNvidia {
       nixpkgs.config.allowUnfree = lib.mkDefault true;
       services.xserver.videoDrivers = [ "nvidia" ];
       hardware.nvidia = {

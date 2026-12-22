@@ -123,6 +123,8 @@ pub struct SystemProbe {
     pub offline_ready: bool,
     pub offline_inputs_dir: PathBuf,
     pub gpu_vendor: GpuVendor,
+    /// PRIME render offload for an NVIDIA GPU next to an integrated one.
+    pub gpu_prime: Option<PrimeOffload>,
     pub gpu_description: String,
     pub memory_gib: f32,
     pub cpu_model: String,
@@ -146,10 +148,15 @@ impl SystemProbe {
             .unwrap_or_else(|| PathBuf::from(DEFAULT_OFFLINE_INPUTS_DIR));
         let offline_ready = offline_inputs_dir.join("nixpkgs").exists()
             && offline_inputs_dir.join("vexel-os").exists();
-        let (gpu_vendor, gpu_description) = detect_gpu();
+        let GpuDetection {
+            vendor: gpu_vendor,
+            prime: gpu_prime,
+            vendors: gpu_vendors,
+            description: gpu_description,
+        } = detect_gpu();
         let memory_gib = detect_memory_gib();
         let cpu_model = detect_cpu_model();
-        let (dmi_model, hw_match) = detect_dmi_and_hw_profile(gpu_vendor);
+        let (dmi_model, hw_match) = detect_dmi_and_hw_profile(gpu_vendors);
         let detected_hw_profile = hw_match.map(|m| m.attr.to_string());
         let detected_hw_profile_exact = hw_match.is_some_and(|m| m.exact);
         let has_tpm2 = Path::new("/dev/tpmrm0").exists() || Path::new("/dev/tpm0").exists();
@@ -167,6 +174,7 @@ impl SystemProbe {
             offline_ready,
             offline_inputs_dir,
             gpu_vendor,
+            gpu_prime,
             gpu_description,
             memory_gib,
             cpu_model,
@@ -582,8 +590,107 @@ pub fn probe_partition(path: &str) -> Result<PartitionInfo, String> {
         .ok_or_else(|| format!("{path} is not a partition"))
 }
 
-pub fn detect_gpu_from_lspci(output: &str) -> (GpuVendor, String) {
-    let mut gpus: Vec<(GpuVendor, String)> = Vec::new();
+/// One graphics adapter as the PCI bus lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuDevice {
+    /// [`GpuVendor::Auto`] stands for everything without a preset of its own
+    /// (virtio, QXL, VMware, Matrox, ...).
+    pub vendor: GpuVendor,
+    /// `(domain, bus, device, function)`, when the source told.
+    pub pci_address: Option<(u32, u32, u32, u32)>,
+    pub description: String,
+}
+
+impl GpuDevice {
+    /// The address the way `hardware.nvidia.prime.*BusId` wants it: decimal,
+    /// `PCI:<bus>[@<domain>]:<device>:<function>` (lspci and sysfs print hex).
+    pub fn prime_bus_id(&self) -> Option<String> {
+        let (domain, bus, dev, func) = self.pci_address?;
+        Some(if domain == 0 {
+            format!("PCI:{bus}:{dev}:{func}")
+        } else {
+            format!("PCI:{bus}@{domain}:{dev}:{func}")
+        })
+    }
+}
+
+/// PRIME render offload of a hybrid machine: the integrated GPU drives the
+/// screens, the NVIDIA GPU renders on request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimeOffload {
+    /// [`GpuVendor::Intel`] or [`GpuVendor::Amd`].
+    pub integrated: GpuVendor,
+    pub integrated_bus_id: String,
+    pub nvidia_bus_id: String,
+}
+
+/// Which GPU vendors a machine has; a hybrid laptop has two.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GpuVendors {
+    pub amd: bool,
+    pub intel: bool,
+    pub nvidia: bool,
+}
+
+impl From<GpuVendor> for GpuVendors {
+    fn from(v: GpuVendor) -> Self {
+        Self {
+            amd: v == GpuVendor::Amd,
+            intel: v == GpuVendor::Intel,
+            nvidia: v == GpuVendor::Nvidia,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuDetection {
+    /// The driver preset for the installed system.
+    pub vendor: GpuVendor,
+    /// Set on NVIDIA machines that also have an Intel or AMD GPU.
+    pub prime: Option<PrimeOffload>,
+    pub vendors: GpuVendors,
+    pub description: String,
+}
+
+fn gpu_vendor_from_pci_id(vendor_id: u32) -> GpuVendor {
+    match vendor_id {
+        0x10de => GpuVendor::Nvidia,
+        0x1002 | 0x1022 => GpuVendor::Amd,
+        0x8086 => GpuVendor::Intel,
+        _ => GpuVendor::Auto,
+    }
+}
+
+/// `0000:01:00.0` or `01:00.0` (hex, as lspci and sysfs print it).
+fn parse_pci_address(s: &str) -> Option<(u32, u32, u32, u32)> {
+    let (rest, func) = s.trim().rsplit_once('.')?;
+    let mut parts: Vec<&str> = rest.split(':').collect();
+    let dev = parts.pop()?;
+    let bus = parts.pop()?;
+    let domain = parts.pop().unwrap_or("0");
+    if !parts.is_empty() {
+        return None;
+    }
+    let hex = |v: &str| u32::from_str_radix(v, 16).ok();
+    Some((hex(domain)?, hex(bus)?, hex(dev)?, hex(func)?))
+}
+
+/// The `[vvvv:dddd]` at the end of an `lspci -nn` line (the class code earlier
+/// in the line is `[cccc]`, without a colon).
+fn lspci_vendor_id(line: &str) -> Option<u32> {
+    line.match_indices('[').rev().find_map(|(i, _)| {
+        let inner = line[i + 1..].split(']').next()?;
+        let (vendor, device) = inner.split_once(':')?;
+        (vendor.len() == 4 && device.len() == 4)
+            .then(|| u32::from_str_radix(vendor, 16).ok())
+            .flatten()
+    })
+}
+
+/// Every display adapter in the output of `lspci -nn` (PCI classes 0300 VGA,
+/// 0302 3D, 0380 display), in bus order.
+pub fn parse_lspci_gpus(output: &str) -> Vec<GpuDevice> {
+    let mut gpus = Vec::new();
     for line in output.lines() {
         let lower = line.to_ascii_lowercase();
         let is_gpu = lower.contains("vga compatible controller")
@@ -592,54 +699,136 @@ pub fn detect_gpu_from_lspci(output: &str) -> (GpuVendor, String) {
         if !is_gpu {
             continue;
         }
-        let desc = line
+        let description = line
             .split_once(": ")
             .map(|(_, rest)| rest.trim().to_string())
             .unwrap_or_else(|| line.trim().to_string());
-        let vendor = if lower.contains("[10de:") || lower.contains("nvidia") {
-            GpuVendor::Nvidia
-        } else if lower.contains("[1002:")
-            || lower.contains("amd/ati")
-            || lower.contains("advanced micro devices")
-            || lower.contains("radeon")
-        {
-            GpuVendor::Amd
-        } else if lower.contains("[8086:") || lower.contains("intel") {
-            GpuVendor::Intel
-        } else {
-            GpuVendor::Auto
+        // The numeric vendor ID decides; names are only the fallback for output
+        // without IDs (plain `lspci`).
+        let vendor = match lspci_vendor_id(line).map(gpu_vendor_from_pci_id) {
+            Some(v) => v,
+            None if lower.contains("nvidia") => GpuVendor::Nvidia,
+            None if lower.contains("amd/ati")
+                || lower.contains("advanced micro devices")
+                || lower.contains("radeon") =>
+            {
+                GpuVendor::Amd
+            }
+            None if lower.contains("intel") => GpuVendor::Intel,
+            None => GpuVendor::Auto,
         };
-        gpus.push((vendor, desc));
+        let pci_address = line.split_whitespace().next().and_then(parse_pci_address);
+        gpus.push(GpuDevice {
+            vendor,
+            pci_address,
+            description,
+        });
     }
-
-    if gpus.is_empty() {
-        return (GpuVendor::Auto, "Generic / Virtual GPU".into());
-    }
-
-    // Prefer discrete GPU vendor if present, otherwise first detected GPU
-    let chosen_vendor = gpus
-        .iter()
-        .find(|(v, _)| *v == GpuVendor::Amd)
-        .or_else(|| gpus.iter().find(|(v, _)| *v == GpuVendor::Nvidia))
-        .or_else(|| gpus.iter().find(|(v, _)| *v == GpuVendor::Intel))
-        .map(|(v, _)| *v)
-        .unwrap_or(GpuVendor::Auto);
-
-    let summary = gpus
-        .iter()
-        .map(|(_, d)| d.as_str())
-        .collect::<Vec<_>>()
-        .join(" + ");
-    (chosen_vendor, summary)
+    gpus
 }
 
-fn detect_gpu() -> (GpuVendor, String) {
-    match Command::new("lspci").arg("-nn").output() {
-        Ok(out) if out.status.success() => {
-            detect_gpu_from_lspci(&String::from_utf8_lossy(&out.stdout))
+/// The same from sysfs (`/sys/bus/pci/devices`), for a system without `lspci`.
+pub fn read_sysfs_gpus(pci_devices_dir: &Path) -> Vec<GpuDevice> {
+    let read_hex = |path: PathBuf| {
+        let raw = fs::read_to_string(path).ok()?;
+        u32::from_str_radix(raw.trim().trim_start_matches("0x"), 16).ok()
+    };
+    let mut gpus = Vec::new();
+    let Ok(entries) = fs::read_dir(pci_devices_dir) else {
+        return gpus;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        // Base class 0x03 = display controller.
+        if read_hex(dir.join("class")).map(|c| c >> 16) != Some(0x03) {
+            continue;
         }
-        _ => (GpuVendor::Auto, "Generic / Unknown GPU".into()),
+        let Some(vendor_id) = read_hex(dir.join("vendor")) else {
+            continue;
+        };
+        let device_id = read_hex(dir.join("device")).unwrap_or(0);
+        let vendor = gpu_vendor_from_pci_id(vendor_id);
+        let name = entry.file_name().to_string_lossy().into_owned();
+        gpus.push(GpuDevice {
+            vendor,
+            pci_address: parse_pci_address(&name),
+            description: format!(
+                "{} [{vendor_id:04x}:{device_id:04x}]",
+                match vendor {
+                    GpuVendor::Nvidia => "NVIDIA",
+                    GpuVendor::Amd => "AMD",
+                    GpuVendor::Intel => "Intel",
+                    GpuVendor::Auto => "GPU",
+                }
+            ),
+        });
     }
+    gpus.sort_by_key(|g| g.pci_address);
+    gpus
+}
+
+/// Picks the driver preset for a set of GPUs. NVIDIA wins whenever it is there:
+/// without its driver the card does next to nothing, while the Intel or AMD GPU
+/// next to it works out of the box. On such a hybrid machine the integrated GPU
+/// keeps driving the screens and NVIDIA is set up for PRIME render offload.
+pub fn choose_gpu_setup(gpus: &[GpuDevice]) -> GpuDetection {
+    if gpus.is_empty() {
+        return GpuDetection {
+            vendor: GpuVendor::Auto,
+            prime: None,
+            vendors: GpuVendors::default(),
+            description: "Generic / Virtual GPU".into(),
+        };
+    }
+    let first = |v: GpuVendor| gpus.iter().find(|g| g.vendor == v);
+    let vendors = GpuVendors {
+        amd: first(GpuVendor::Amd).is_some(),
+        intel: first(GpuVendor::Intel).is_some(),
+        nvidia: first(GpuVendor::Nvidia).is_some(),
+    };
+    let vendor = if vendors.nvidia {
+        GpuVendor::Nvidia
+    } else if vendors.amd {
+        GpuVendor::Amd
+    } else if vendors.intel {
+        GpuVendor::Intel
+    } else {
+        GpuVendor::Auto
+    };
+    // Intel next to NVIDIA is always the processor's GPU; AMD next to NVIDIA is,
+    // in practice, a Ryzen's.
+    let prime = first(GpuVendor::Nvidia).and_then(|nvidia| {
+        let integrated = first(GpuVendor::Intel).or_else(|| first(GpuVendor::Amd))?;
+        Some(PrimeOffload {
+            integrated: integrated.vendor,
+            integrated_bus_id: integrated.prime_bus_id()?,
+            nvidia_bus_id: nvidia.prime_bus_id()?,
+        })
+    });
+    let description = gpus
+        .iter()
+        .map(|g| g.description.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    GpuDetection {
+        vendor,
+        prime,
+        vendors,
+        description,
+    }
+}
+
+fn detect_gpu() -> GpuDetection {
+    let from_lspci = match Command::new("lspci").args(["-D", "-nn"]).output() {
+        Ok(out) if out.status.success() => parse_lspci_gpus(&String::from_utf8_lossy(&out.stdout)),
+        _ => Vec::new(),
+    };
+    let gpus = if from_lspci.is_empty() {
+        read_sysfs_gpus(Path::new("/sys/bus/pci/devices"))
+    } else {
+        from_lspci
+    };
+    choose_gpu_setup(&gpus)
 }
 
 fn detect_power_and_laptop() -> (bool, bool, Option<u8>) {
@@ -804,8 +993,11 @@ pub fn match_nixos_hardware_profile(
     vendor: &str,
     family: &str,
     product: &str,
-    gpu: GpuVendor,
+    gpus: impl Into<GpuVendors>,
 ) -> Option<HwProfileMatch> {
+    // "AMD" picks the AMD variant of a model line, "NVIDIA" the variant with a
+    // dedicated GPU; a hybrid machine is both.
+    let gpus = gpus.into();
     let exact = |attr: &'static str| Some(HwProfileMatch { attr, exact: true });
     let guess = |attr: &'static str| Some(HwProfileMatch { attr, exact: false });
     let v = vendor.to_ascii_lowercase();
@@ -817,7 +1009,7 @@ pub fn match_nixos_hardware_profile(
         let ai300 = all.contains("ai 300") || all.contains("ai300");
         if all.contains("laptop 16") {
             if ai300 {
-                return exact(if gpu == GpuVendor::Nvidia {
+                return exact(if gpus.nvidia {
                     "framework-16-amd-ai-300-series-nvidia"
                 } else {
                     "framework-16-amd-ai-300-series"
@@ -851,16 +1043,16 @@ pub fn match_nixos_hardware_profile(
 
     if all.contains("thinkpad") {
         if all.contains("t14s") {
-            if all.contains("gen 4") && gpu == GpuVendor::Amd {
+            if all.contains("gen 4") && gpus.amd {
                 return exact("lenovo-thinkpad-t14s-amd-gen4");
             }
-            if all.contains("gen 1") && gpu == GpuVendor::Amd {
+            if all.contains("gen 1") && gpus.amd {
                 return exact("lenovo-thinkpad-t14s-amd-gen1");
             }
             return guess("lenovo-thinkpad-t14s");
         }
         if all.contains("p14s") {
-            if gpu == GpuVendor::Amd {
+            if gpus.amd {
                 if all.contains("gen 6") {
                     return exact("lenovo-thinkpad-p14s-amd-gen6");
                 }
@@ -894,7 +1086,7 @@ pub fn match_nixos_hardware_profile(
             }
         }
         if all.contains("t14") {
-            if gpu == GpuVendor::Amd {
+            if gpus.amd {
                 if all.contains("gen 5") {
                     return exact("lenovo-thinkpad-t14-amd-gen5");
                 }
@@ -916,7 +1108,7 @@ pub fn match_nixos_hardware_profile(
                 return exact("lenovo-thinkpad-t14-intel-gen6");
             }
             if all.contains("gen 1") {
-                return exact(if gpu == GpuVendor::Nvidia {
+                return exact(if gpus.nvidia {
                     "lenovo-thinkpad-t14-intel-gen1-nvidia"
                 } else {
                     "lenovo-thinkpad-t14-intel-gen1"
@@ -973,7 +1165,7 @@ pub fn match_nixos_hardware_profile(
         }
         if all.contains("p1 ") || all.ends_with("p1") {
             if all.contains("gen 5") {
-                return exact(if gpu == GpuVendor::Nvidia {
+                return exact(if gpus.nvidia {
                     "lenovo-thinkpad-p1-gen5-nvidia"
                 } else {
                     "lenovo-thinkpad-p1-gen5"
@@ -1008,7 +1200,7 @@ pub fn match_nixos_hardware_profile(
             ("7590", "dell-xps-15-7590", "dell-xps-15-7590-nvidia"),
         ] {
             if all.contains(model) {
-                return exact(if gpu == GpuVendor::Nvidia { nv } else { base });
+                return exact(if gpus.nvidia { nv } else { base });
             }
         }
     }
@@ -1035,7 +1227,7 @@ pub fn match_nixos_hardware_profile(
     None
 }
 
-fn detect_dmi_and_hw_profile(gpu: GpuVendor) -> (String, Option<HwProfileMatch>) {
+fn detect_dmi_and_hw_profile(gpus: GpuVendors) -> (String, Option<HwProfileMatch>) {
     let vendor = read_dmi_field("sys_vendor");
     let family = read_dmi_field("product_family");
     let product = read_dmi_field("product_name");
@@ -1044,7 +1236,7 @@ fn detect_dmi_and_hw_profile(gpu: GpuVendor) -> (String, Option<HwProfileMatch>)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("to be filled by o.e.m."))
         .collect::<Vec<_>>()
         .join(" ");
-    let profile = match_nixos_hardware_profile(&vendor, &family, &product, gpu);
+    let profile = match_nixos_hardware_profile(&vendor, &family, &product, gpus);
     (label, profile)
 }
 
@@ -1444,21 +1636,169 @@ mod tests {
         assert!(verify_target_disk(&resized, "/dev/sdb", Some(&want)).is_err());
     }
 
+    const LSPCI_AMD_IGPU: &str = "0000:06:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Rembrandt [Radeon 680M] [1002:1681] (rev c8)";
+    const LSPCI_AMD_DGPU: &str = "0000:03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 21 [Radeon RX 6800] [1002:73bf]";
+    const LSPCI_INTEL: &str = "0000:00:02.0 VGA compatible controller [0300]: Intel Corporation WhiskeyLake-U GT2 [UHD Graphics 620] [8086:3ea0]";
+    const LSPCI_NVIDIA: &str = "0000:01:00.0 3D controller [0302]: NVIDIA Corporation GA106 [GeForce RTX 3060] [10de:2503] (rev a1)";
+    const LSPCI_VIRTIO: &str =
+        "0000:00:01.0 VGA compatible controller [0300]: Red Hat, Inc. Virtio 1.0 GPU [1af4:1050]";
+    /// Not a GPU, but full of the words and IDs the parser looks for.
+    const LSPCI_NOISE: &str = "\
+0000:00:00.0 Host bridge [0600]: Advanced Micro Devices, Inc. [AMD] Family 19h Root Complex [1022:14b5]
+0000:01:00.1 Audio device [0403]: NVIDIA Corporation Device [10de:228e] (rev a1)
+0000:00:1f.3 Audio device [0403]: Intel Corporation Cannon Point-LP High Definition Audio Controller [8086:9dc8]";
+
+    fn detect(lines: &[&str]) -> GpuDetection {
+        let mut text = String::from(LSPCI_NOISE);
+        for line in lines {
+            text.push('\n');
+            text.push_str(line);
+        }
+        choose_gpu_setup(&parse_lspci_gpus(&text))
+    }
+
     #[test]
-    fn lspci_gpu_detection_handles_amd_intel_nvidia_and_qemu() {
-        let amd = "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 21 [Radeon RX 6800] [1002:73bf]";
-        assert_eq!(detect_gpu_from_lspci(amd).0, GpuVendor::Amd);
+    fn single_gpu_machines_get_their_vendor_and_no_prime() {
+        for (line, vendor) in [
+            (LSPCI_AMD_DGPU, GpuVendor::Amd),
+            (LSPCI_AMD_IGPU, GpuVendor::Amd),
+            (LSPCI_INTEL, GpuVendor::Intel),
+            (LSPCI_NVIDIA, GpuVendor::Nvidia),
+        ] {
+            let got = detect(&[line]);
+            assert_eq!(got.vendor, vendor, "{line}");
+            assert_eq!(got.prime, None, "{line}");
+        }
+    }
 
-        let intel = "00:02.0 VGA compatible controller [0300]: Intel Corporation WhiskeyLake-U GT2 [UHD Graphics 620] [8086:3ea0]";
-        assert_eq!(detect_gpu_from_lspci(intel).0, GpuVendor::Intel);
+    #[test]
+    fn amd_igpu_with_nvidia_dgpu_is_nvidia_with_prime_offload() {
+        // The Ryzen + GeForce laptop: bus order lists NVIDIA first, the AMD iGPU later.
+        let got = detect(&[LSPCI_NVIDIA, LSPCI_AMD_IGPU]);
+        assert_eq!(got.vendor, GpuVendor::Nvidia);
+        assert_eq!(
+            got.prime,
+            Some(PrimeOffload {
+                integrated: GpuVendor::Amd,
+                integrated_bus_id: "PCI:6:0:0".into(),
+                nvidia_bus_id: "PCI:1:0:0".into(),
+            })
+        );
+        assert!(got.vendors.amd && got.vendors.nvidia && !got.vendors.intel);
+        assert!(got.description.contains("Radeon 680M"));
+        assert!(got.description.contains("GeForce RTX 3060"));
+        // The order of the lines must not matter.
+        assert_eq!(
+            detect(&[LSPCI_AMD_IGPU, LSPCI_NVIDIA]).vendor,
+            GpuVendor::Nvidia
+        );
+    }
 
+    #[test]
+    fn intel_igpu_with_nvidia_dgpu_is_nvidia_with_prime_offload() {
+        let got = detect(&[LSPCI_INTEL, LSPCI_NVIDIA]);
+        assert_eq!(got.vendor, GpuVendor::Nvidia);
+        assert_eq!(
+            got.prime,
+            Some(PrimeOffload {
+                integrated: GpuVendor::Intel,
+                integrated_bus_id: "PCI:0:2:0".into(),
+                nvidia_bus_id: "PCI:1:0:0".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn virtual_machines_and_gpu_less_systems_stay_on_auto() {
+        let vm = detect(&[LSPCI_VIRTIO]);
+        assert_eq!(vm.vendor, GpuVendor::Auto);
+        assert_eq!(vm.prime, None);
+        assert!(vm.description.contains("Virtio"));
+
+        let none = detect(&[]);
+        assert_eq!(none.vendor, GpuVendor::Auto);
+        assert_eq!(none.prime, None);
+
+        // A passed-through NVIDIA card next to the virtual adapter: the driver, no PRIME.
+        let passthrough = detect(&[LSPCI_VIRTIO, LSPCI_NVIDIA]);
+        assert_eq!(passthrough.vendor, GpuVendor::Nvidia);
+        assert_eq!(passthrough.prime, None);
+    }
+
+    #[test]
+    fn prime_bus_ids_are_decimal_and_keep_a_non_zero_domain() {
+        // lspci prints hex: bus 0x65 is 101, device 0x1f is 31.
         let nvidia =
-            "01:00.0 3D controller [0302]: NVIDIA Corporation GA106 [GeForce RTX 3060] [10de:2503]";
-        assert_eq!(detect_gpu_from_lspci(nvidia).0, GpuVendor::Nvidia);
+            "0000:65:00.0 VGA compatible controller [0300]: NVIDIA Corporation TU104 [10de:1e87]";
+        let intel = "10000:00:1f.0 Display controller [0380]: Intel Corporation Device [8086:a780]";
+        let got = choose_gpu_setup(&parse_lspci_gpus(&format!("{nvidia}\n{intel}")));
+        let prime = got.prime.expect("hybrid");
+        assert_eq!(prime.nvidia_bus_id, "PCI:101:0:0");
+        assert_eq!(prime.integrated_bus_id, "PCI:0@65536:31:0");
+    }
 
-        let virtio =
-            "00:01.0 VGA compatible controller [0300]: Red Hat, Inc. Virtio 1.0 GPU [1af4:1050]";
-        assert_eq!(detect_gpu_from_lspci(virtio).0, GpuVendor::Auto);
+    #[test]
+    fn lspci_without_numeric_ids_falls_back_to_names() {
+        let plain = "\
+00:02.0 VGA compatible controller: Intel Corporation UHD Graphics 620 (rev 07)
+01:00.0 3D controller: NVIDIA Corporation GP108M [GeForce MX150] (rev a1)";
+        let got = choose_gpu_setup(&parse_lspci_gpus(plain));
+        assert_eq!(got.vendor, GpuVendor::Nvidia);
+        assert_eq!(
+            got.prime.map(|p| (p.integrated_bus_id, p.nvidia_bus_id)),
+            Some(("PCI:0:2:0".into(), "PCI:1:0:0".into()))
+        );
+    }
+
+    #[test]
+    fn sysfs_fallback_finds_the_same_hybrid_setup() {
+        let root =
+            std::env::temp_dir().join(format!("vexel-sysfs-gpu-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (addr, class, vendor, device) in [
+            ("0000:00:00.0", "0x060000", "0x1022", "0x14b5"),
+            ("0000:01:00.0", "0x030200", "0x10de", "0x2503"),
+            ("0000:01:00.1", "0x040300", "0x10de", "0x228e"),
+            ("0000:06:00.0", "0x030000", "0x1002", "0x1681"),
+        ] {
+            let dir = root.join(addr);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("class"), format!("{class}\n")).unwrap();
+            fs::write(dir.join("vendor"), format!("{vendor}\n")).unwrap();
+            fs::write(dir.join("device"), format!("{device}\n")).unwrap();
+        }
+        let gpus = read_sysfs_gpus(&root);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(gpus.len(), 2);
+        let got = choose_gpu_setup(&gpus);
+        assert_eq!(got.vendor, GpuVendor::Nvidia);
+        assert_eq!(
+            got.prime,
+            Some(PrimeOffload {
+                integrated: GpuVendor::Amd,
+                integrated_bus_id: "PCI:6:0:0".into(),
+                nvidia_bus_id: "PCI:1:0:0".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn hybrid_machines_match_both_the_amd_and_the_nvidia_profile_variants() {
+        let hybrid = GpuVendors {
+            amd: true,
+            intel: false,
+            nvidia: true,
+        };
+        assert_eq!(
+            match_nixos_hardware_profile("Framework", "Laptop 16", "AMD Ryzen AI 300", hybrid)
+                .map(|m| m.attr),
+            Some("framework-16-amd-ai-300-series-nvidia")
+        );
+        assert_eq!(
+            match_nixos_hardware_profile("LENOVO", "ThinkPad P14s Gen 5", "21ME", hybrid)
+                .map(|m| m.attr),
+            Some("lenovo-thinkpad-p14s-amd-gen5")
+        );
     }
 
     #[test]

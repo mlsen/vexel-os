@@ -350,6 +350,7 @@ impl InstallerApp {
                 let prev_wifi = std::mem::take(&mut self.wizard.probe.wifi_networks);
                 self.wizard.probe = SystemProbe::detect();
                 self.wizard.probe.wifi_networks = prev_wifi;
+                self.wizard.plan.gpu_prime = self.wizard.probe.gpu_prime.clone();
                 self.start_wifi_scan();
                 self.wizard.selected_disk_idx = self
                     .wizard
@@ -1189,6 +1190,7 @@ fn run_dry_run(cli: Cli, probe: SystemProbe, theme_id: String) {
         username: cli.username,
         theme: theme_id,
         gpu: probe.gpu_vendor,
+        gpu_prime: probe.gpu_prime.clone(),
         laptop: probe.is_laptop,
         encrypt_luks: cli.encrypt,
         offline_mode: cli.offline || (probe.offline_ready && !probe.network_online),

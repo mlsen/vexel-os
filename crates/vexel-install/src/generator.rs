@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::probe::{DiskIdentity, GpuVendor};
+use crate::probe::{DiskIdentity, GpuVendor, PrimeOffload};
 
 pub const DEFAULT_STATE_VERSION: &str = "26.11";
 pub const DEFAULT_LUKS_KEYFILE: &str = "/tmp/vexel-luks.key";
@@ -275,6 +275,9 @@ pub struct InstallPlan {
     pub auto_login: bool,
 
     pub gpu: GpuVendor,
+    /// What the probe found for PRIME render offload; only written out while
+    /// `gpu` is NVIDIA (see [`InstallPlan::prime_offload`]).
+    pub gpu_prime: Option<PrimeOffload>,
     pub laptop: bool,
     pub enable_fingerprint: bool,
     pub nixos_hardware_profile: Option<String>,
@@ -285,6 +288,16 @@ pub struct InstallPlan {
 
     pub offline_mode: bool,
     pub state_version: String,
+}
+
+impl InstallPlan {
+    /// PRIME render offload applies to the NVIDIA preset only: once the user has
+    /// switched to another driver there is nothing to offload to.
+    pub fn prime_offload(&self) -> Option<&PrimeOffload> {
+        self.gpu_prime
+            .as_ref()
+            .filter(|_| self.gpu == GpuVendor::Nvidia)
+    }
 }
 
 impl Default for InstallPlan {
@@ -314,6 +327,7 @@ impl Default for InstallPlan {
             auto_login: false,
 
             gpu: GpuVendor::Auto,
+            gpu_prime: None,
             laptop: false,
             enable_fingerprint: false,
             nixos_hardware_profile: None,
@@ -795,6 +809,17 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     } else {
         ""
     };
+    let hw_prime_block = plan
+        .prime_offload()
+        .map(|prime| {
+            format!(
+                "\n      prime = {{\n        enable = true;\n        integratedGpu = \"{}\";\n        integratedBusId = \"{}\";\n        nvidiaBusId = \"{}\";\n      }};",
+                prime.integrated.as_nix_str(),
+                escape_nix_str(&prime.integrated_bus_id),
+                escape_nix_str(&prime.nvidia_bus_id)
+            )
+        })
+        .unwrap_or_default();
     let hw_profile_line = hw_profile
         .map(|p| format!("\n      nixosHardwareProfile = \"{}\";", escape_nix_str(p)))
         .unwrap_or_default();
@@ -875,7 +900,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     theme = "{theme}";
 
     hardware = {{
-      gpu = "{gpu}";
+      gpu = "{gpu}";{hw_prime_block}
       laptop = {laptop};{hw_fp_line}{hw_profile_line}
     }};
 
@@ -911,6 +936,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
         kb_options = escape_nix_str(&plan.kb_options),
         theme = escape_nix_str(&plan.theme),
         gpu = plan.gpu.as_nix_str(),
+        hw_prime_block = hw_prime_block,
         laptop = plan.laptop,
         hw_fp_line = hw_fp_line,
         hw_profile_line = hw_profile_line,
@@ -1350,5 +1376,37 @@ mod tests {
             ..Default::default()
         };
         assert!(generate_config(&bad_dual).is_err());
+    }
+    #[test]
+    fn hybrid_nvidia_plan_writes_prime_offload_and_other_presets_do_not() {
+        let mut plan = InstallPlan {
+            username: "ml".into(),
+            password_hash: "$y$j9T$testsalt$testhash".into(),
+            gpu: GpuVendor::Nvidia,
+            gpu_prime: Some(PrimeOffload {
+                integrated: GpuVendor::Amd,
+                integrated_bus_id: "PCI:6:0:0".into(),
+                nvidia_bus_id: "PCI:1:0:0".into(),
+            }),
+            ..Default::default()
+        };
+        let cfg = generate_config(&plan).unwrap().configuration_nix;
+        assert!(cfg.contains("gpu = \"nvidia\";"), "{cfg}");
+        assert!(cfg.contains("prime = {"), "{cfg}");
+        assert!(cfg.contains("integratedGpu = \"amd\";"), "{cfg}");
+        assert!(cfg.contains("integratedBusId = \"PCI:6:0:0\";"), "{cfg}");
+        assert!(cfg.contains("nvidiaBusId = \"PCI:1:0:0\";"), "{cfg}");
+
+        // The user picked the integrated GPU's driver instead: no PRIME block.
+        plan.gpu = GpuVendor::Amd;
+        let cfg = generate_config(&plan).unwrap().configuration_nix;
+        assert!(cfg.contains("gpu = \"amd\";"), "{cfg}");
+        assert!(!cfg.contains("prime"), "{cfg}");
+
+        // NVIDIA alone: the driver, no PRIME block.
+        plan.gpu = GpuVendor::Nvidia;
+        plan.gpu_prime = None;
+        let cfg = generate_config(&plan).unwrap().configuration_nix;
+        assert!(!cfg.contains("prime"), "{cfg}");
     }
 }

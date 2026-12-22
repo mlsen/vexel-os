@@ -143,7 +143,7 @@ Statt 300 Zeilen Boilerplate in `/etc/nixos/configuration.nix` sieht eine frisch
     theme = "slate-carbon";
 
     hardware = {
-      gpu = "intel";       # "auto" | "amd" | "intel" | "nvidia"
+      gpu = "intel";       # "auto" | "amd" | "intel" | "nvidia" (hybrid: plus hardware.prime)
       laptop = true;       # thermald, power-profiles-daemon, upower, lid-defaults
     };
 
