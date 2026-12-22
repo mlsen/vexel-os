@@ -46,8 +46,8 @@ use wayland_client::{
 
 use crate::greetd::{
     authenticate_and_start_with_info, current_hostname, discover_users, discover_wayland_sessions,
-    save_last_username, user_has_enrolled_fingerprints, AuthOutcome, AuthProgress, PowerAction,
-    UserAccount, WaylandSession,
+    save_last_username, user_has_enrolled_fingerprints, AuthOutcome, AuthProgress, Denial,
+    PowerAction, UserAccount, WaylandSession,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -110,9 +110,10 @@ struct Cli {
     #[arg(long)]
     theme: Option<String>,
 
-    /// Default session command to launch on successful greetd authentication
-    #[arg(long, default_value = "vexel-wm")]
-    session_cmd: String,
+    /// Command that starts the VEXEL session after a successful login (default: the
+    /// installed VEXEL DE session entry, else `vexel-wm`)
+    #[arg(long)]
+    session_cmd: Option<String>,
 
     /// Optional demo password for testing outside greetd (when GREETD_SOCK is unset)
     #[arg(long)]
@@ -391,7 +392,10 @@ impl GreeterApp {
                     if password == *expected {
                         AuthOutcome::Started
                     } else {
-                        AuthOutcome::Failed("Incorrect demo password".into())
+                        AuthOutcome::Denied {
+                            reason: Denial::WrongPassword,
+                            pam_message: None,
+                        }
                     }
                 } else {
                     AuthOutcome::Failed(
@@ -1670,6 +1674,19 @@ fn switch_wm_keyboard_layout() -> Option<String> {
     Some(info.active_short)
 }
 
+fn denial_message(reason: Denial, german: bool) -> &'static str {
+    match (reason, german) {
+        (Denial::WrongPassword, true) => "Falsches Passwort",
+        (Denial::WrongPassword, false) => "Incorrect password",
+        (Denial::TooManyTries, true) => "Zu viele Fehlversuche – bitte später erneut versuchen",
+        (Denial::TooManyTries, false) => "Too many failed attempts – try again later",
+        (Denial::AccountExpired, true) => "Dieses Konto ist abgelaufen",
+        (Denial::AccountExpired, false) => "This account has expired",
+        (Denial::NotPermitted, true) => "Anmeldung für dieses Konto nicht erlaubt",
+        (Denial::NotPermitted, false) => "Sign-in is not permitted for this account",
+    }
+}
+
 fn current_clock_strings() -> (String, String) {
     let mut now: libc::time_t = 0;
     unsafe { libc::time(&mut now) };
@@ -1756,7 +1773,7 @@ fn main() {
     let theme = load_theme(cli.theme.as_deref());
     let (clock_hm, clock_date) = current_clock_strings();
     let users = discover_users();
-    let sessions = discover_wayland_sessions(&cli.session_cmd);
+    let sessions = discover_wayland_sessions(cli.session_cmd.as_deref());
     let greetd_sock = std::env::var_os("GREETD_SOCK").map(PathBuf::from);
 
     let mut app = GreeterApp {
@@ -1913,6 +1930,16 @@ fn main() {
                         info!("greetd session started — exiting vexel-greeter");
                         app.logged_in = true;
                         break;
+                    }
+                    AuthOutcome::Denied {
+                        reason,
+                        pam_message,
+                    } => {
+                        app.error_msg = pam_message
+                            .unwrap_or_else(|| denial_message(reason, app.is_german()).into());
+                        app.error_until = Some(Instant::now() + Duration::from_secs(5));
+                        app.error_shake_start = Some(Instant::now());
+                        app.mark_primary_dirty();
                     }
                     AuthOutcome::Failed(msg) => {
                         app.error_msg = msg;

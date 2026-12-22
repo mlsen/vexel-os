@@ -107,9 +107,42 @@ fn roundtrip(stream: &mut UnixStream, req: &GreetdRequest) -> Result<GreetdRespo
     read_frame(stream)
 }
 
+/// Why PAM turned a login down, as far as greetd tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Denial {
+    WrongPassword,
+    TooManyTries,
+    AccountExpired,
+    NotPermitted,
+}
+
+impl Denial {
+    /// greetd describes an auth error only as `<pam function>: <PAM return code>`
+    /// (e.g. `pam_authenticate: AUTH_ERR`): nothing to show a user, but enough to
+    /// tell the cases apart.
+    fn from_greetd_description(description: &str) -> Self {
+        let code = description.rsplit(':').next().unwrap_or("").trim();
+        match code {
+            "MAXTRIES" => Denial::TooManyTries,
+            "ACCT_EXPIRED" => Denial::AccountExpired,
+            "PERM_DENIED" | "CRED_EXPIRED" | "CRED_INSUFFICIENT" | "SERVICE_ERR" => {
+                Denial::NotPermitted
+            }
+            _ => Denial::WrongPassword,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthOutcome {
     Started,
+    /// PAM rejected the login. `pam_message` is the last text a PAM module sent
+    /// (e.g. pam_faillock's lock notice or pam_fprintd's "Failed to match fingerprint").
+    Denied {
+        reason: Denial,
+        pam_message: Option<String>,
+    },
+    /// Anything else: greetd unreachable, session could not be started, …
     Failed(String),
 }
 
@@ -275,12 +308,16 @@ pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
                 description,
             } => {
                 let _ = roundtrip(&mut stream, &GreetdRequest::CancelSession);
+                if error_type == ErrorType::AuthError {
+                    return AuthOutcome::Denied {
+                        reason: Denial::from_greetd_description(&description),
+                        pam_message: last_pam_msg.take(),
+                    };
+                }
                 let msg = if !description.trim().is_empty() {
                     description
                 } else if let Some(pam_msg) = last_pam_msg.take() {
                     pam_msg
-                } else if error_type == ErrorType::AuthError {
-                    "Incorrect password".into()
                 } else {
                     "Authentication error".into()
                 };
@@ -511,15 +548,9 @@ pub fn split_exec_command(raw: &str) -> Vec<String> {
     cleaned
 }
 
-pub fn discover_wayland_sessions(default_cmd: &str) -> Vec<WaylandSession> {
-    let mut sessions = Vec::new();
-    let default_parts = split_exec_command(default_cmd);
-    let fallback_cmd = if default_parts.is_empty() {
-        vec!["vexel-wm".to_string()]
-    } else {
-        default_parts
-    };
-
+/// `session_cmd` is the command the distribution configured for the VEXEL session
+/// (`--session-cmd`, on VEXEL OS a wrapper honouring `vexelOs.greeter.sessionCommand`).
+pub fn discover_wayland_sessions(session_cmd: Option<&str>) -> Vec<WaylandSession> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(env_dirs) = std::env::var("VEXEL_SESSIONS_DIRS") {
         for part in env_dirs.split(':') {
@@ -538,9 +569,20 @@ pub fn discover_wayland_sessions(default_cmd: &str) -> Vec<WaylandSession> {
             dirs.push(p);
         }
     }
+    discover_wayland_sessions_in(&dirs, session_cmd)
+}
+
+fn discover_wayland_sessions_in(
+    dirs: &[PathBuf],
+    session_cmd: Option<&str>,
+) -> Vec<WaylandSession> {
+    let mut sessions = Vec::new();
+    let configured_cmd = session_cmd
+        .map(split_exec_command)
+        .filter(|parts| !parts.is_empty());
 
     for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
+        let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
         let mut paths: Vec<PathBuf> = entries
@@ -564,19 +606,24 @@ pub fn discover_wayland_sessions(default_cmd: &str) -> Vec<WaylandSession> {
         }
     }
 
-    // Ensure VEXEL DE is always first & available
+    // Ensure VEXEL DE is always first & available. A configured session command wins
+    // over the Exec line of the installed vexel.desktop, which always is plain
+    // vexel-wm: otherwise the setting only ever applied to auto-login.
     if let Some(pos) = sessions
         .iter()
         .position(|s| s.name.to_ascii_lowercase().contains("vexel"))
     {
-        let vexel = sessions.remove(pos);
+        let mut vexel = sessions.remove(pos);
+        if let Some(cmd) = configured_cmd {
+            vexel.cmd = cmd;
+        }
         sessions.insert(0, vexel);
     } else {
         sessions.insert(
             0,
             WaylandSession {
                 name: "VEXEL DE".into(),
-                cmd: fallback_cmd,
+                cmd: configured_cmd.unwrap_or_else(|| vec!["vexel-wm".to_string()]),
             },
         );
     }
@@ -712,7 +759,8 @@ mod tests {
                 &mut conn,
                 &GreetdResponse::Error {
                     error_type: ErrorType::AuthError,
-                    description: "Authentication failure".into(),
+                    // What greetd really sends for a wrong password.
+                    description: "pam_authenticate: AUTH_ERR".into(),
                 },
             )
             .unwrap();
@@ -727,10 +775,106 @@ mod tests {
         server.join().unwrap();
         let _ = fs::remove_file(&sock_path);
 
+        // The raw "pam_authenticate: AUTH_ERR" never reaches the screen.
         assert_eq!(
             outcome,
-            AuthOutcome::Failed("Authentication failure".into())
+            AuthOutcome::Denied {
+                reason: Denial::WrongPassword,
+                pam_message: None,
+            }
         );
+    }
+
+    #[test]
+    fn auth_error_keeps_the_text_a_pam_module_sent() {
+        let sock_path =
+            std::env::temp_dir().join(format!("vexel-greetd-locked-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _: GreetdRequest = read_frame(&mut conn).unwrap();
+            write_frame(
+                &mut conn,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Info,
+                    auth_message: "The account is locked due to 3 failed logins.".into(),
+                },
+            )
+            .unwrap();
+            let ack: GreetdRequest = read_frame(&mut conn).unwrap();
+            assert_eq!(
+                ack,
+                GreetdRequest::PostAuthMessageResponse { response: None }
+            );
+            write_frame(
+                &mut conn,
+                &GreetdResponse::Error {
+                    error_type: ErrorType::AuthError,
+                    description: "pam_authenticate: MAXTRIES".into(),
+                },
+            )
+            .unwrap();
+            let _: GreetdRequest = read_frame(&mut conn).unwrap();
+            write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+        });
+
+        let outcome = authenticate_and_start(&sock_path, "alice", "pw", &["vexel-wm".into()], &[]);
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+
+        assert_eq!(
+            outcome,
+            AuthOutcome::Denied {
+                reason: Denial::TooManyTries,
+                pam_message: Some("The account is locked due to 3 failed logins.".into()),
+            }
+        );
+        assert_eq!(
+            Denial::from_greetd_description("pam_acct_mgmt: ACCT_EXPIRED"),
+            Denial::AccountExpired
+        );
+        assert_eq!(
+            Denial::from_greetd_description("pam_acct_mgmt: PERM_DENIED"),
+            Denial::NotPermitted
+        );
+    }
+
+    #[test]
+    fn configured_session_command_replaces_the_desktop_entry_exec() {
+        let dir =
+            std::env::temp_dir().join(format!("vexel-greeter-sessions-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("vexel.desktop"),
+            "[Desktop Entry]\nName=VEXEL DE\nExec=/nix/store/abc-vexel-de/bin/vexel-wm\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("other.desktop"),
+            "[Desktop Entry]\nName=Other\nExec=/bin/other-wm --flag\n",
+        )
+        .unwrap();
+        let dirs = vec![dir.clone()];
+
+        // The distribution's wrapper is what starts the VEXEL session…
+        let with_cmd =
+            discover_wayland_sessions_in(&dirs, Some("/nix/store/xyz-vexel-user-session"));
+        assert_eq!(with_cmd[0].name, "VEXEL DE");
+        assert_eq!(with_cmd[0].cmd, vec!["/nix/store/xyz-vexel-user-session"]);
+        // …other sessions keep their own command.
+        assert_eq!(with_cmd[1].cmd, vec!["/bin/other-wm", "--flag"]);
+        assert_eq!(with_cmd.len(), 2);
+
+        // Without one, the desktop entry (or plain vexel-wm) is used.
+        let plain = discover_wayland_sessions_in(&dirs, None);
+        assert_eq!(plain[0].cmd, vec!["/nix/store/abc-vexel-de/bin/vexel-wm"]);
+        let none = discover_wayland_sessions_in(&[], None);
+        assert_eq!(none[0].cmd, vec!["vexel-wm"]);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
