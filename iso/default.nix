@@ -47,6 +47,13 @@ let
     exec ${config.programs.vexel.package}/bin/vexel-wm >/tmp/vexel-wm.log 2>&1
   '';
 
+  # Build-time tools of the small derivations that change with what is chosen in the
+  # installer. Nothing refers to them at run time, so no closure below contains them,
+  # and offline they cannot be fetched: ckbcomp compiles the console keymap of the
+  # chosen keyboard layout, the TOML generator writes greetd's config (theme, auto-login).
+  offlineBuildTools = [ pkgs.ckbcomp ]
+    ++ ((pkgs.formats.toml { }).generate "offline-build-tools.toml" { }).nativeBuildInputs;
+
   offlineManifest = pkgs.writeText "vexel-os-offline-manifest.json" (builtins.toJSON {
     distro = "VEXEL OS";
     stateVersion = "26.11";
@@ -80,7 +87,7 @@ in
     # In offline builds, bundle canonical base closure + disko + flake inputs for 100% offline installs.
     # In online builds (`offline = false`), vexel-install auto-detects the missing offline inputs and
     # installs online via cache.nixos.org + vexel-os.cachix.org while reusing the Live-ISO store.
-    storeContents = lib.optionals offline [
+    storeContents = lib.optionals offline ([
       baseClosure.config.system.build.toplevel
       baseClosure.config.system.build.destroyFormatMount
       diskoPkg
@@ -91,7 +98,7 @@ in
       self
       disko
       nixos-hardware
-    ];
+    ] ++ offlineBuildTools);
   };
 
   # Use VEXEL OS module for desktop/audio/hardware/branding, without bootloader/greeter on Live-ISO
