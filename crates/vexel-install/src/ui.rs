@@ -250,6 +250,20 @@ pub const KB_PRESETS: &[(&str, &str, &str)] = &[
     ("US Dvorak", "us", "dvorak"),
 ];
 
+/// What happened when the layout picked for the installation was handed to the
+/// running session. The passwords are typed in this session, so a layout that
+/// only applies to the installed system would make them differ from what the
+/// user believes to have typed (y/z, special characters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KbSessionState {
+    /// Nothing picked yet: the session still has the layout it started with.
+    Untouched,
+    Applied,
+    /// Not the live medium: the session's own configuration is left alone.
+    NotLive,
+    Failed(String),
+}
+
 pub struct ThemeSwatch {
     pub id: &'static str,
     pub label: &'static str,
@@ -309,6 +323,8 @@ pub struct WizardState {
     pub selected_disk_idx: Option<usize>,
     pub selected_kb_preset: usize,
     pub live_kb_short: String,
+    /// Whether the running session types with the layout picked above.
+    pub kb_session: KbSessionState,
 
     pub open_dropdown: Option<DropdownKind>,
     pub dropdown_filter: TextInput,
@@ -430,6 +446,7 @@ impl WizardState {
             selected_disk_idx,
             selected_kb_preset: 0,
             live_kb_short: "US".into(),
+            kb_session: KbSessionState::Untouched,
             open_dropdown: None,
             dropdown_filter,
             dropdown_scroll: 0,
@@ -1559,6 +1576,46 @@ pub fn render_installer(
                 None,
             );
             hits.push((test_r, HitAction::FocusField(ActiveField::KbTest)));
+
+            // Did the session follow the choice? The passwords are typed in it.
+            let kb_note = match &state.kb_session {
+                KbSessionState::Untouched => None,
+                KbSessionState::Applied => Some((vexel_i18n::t("install.kb.applied"), c_ok)),
+                KbSessionState::NotLive => Some((
+                    vexel_i18n::tf(
+                        "install.kb.not_live",
+                        &[("active", state.live_kb_short.as_str())],
+                    ),
+                    c_warn,
+                )),
+                KbSessionState::Failed(reason) => Some((
+                    vexel_i18n::tf(
+                        "install.kb.not_applied",
+                        &[
+                            ("reason", reason.as_str()),
+                            ("active", state.live_kb_short.as_str()),
+                        ],
+                    ),
+                    c_warn,
+                )),
+            };
+            if let Some((note, color)) = kb_note {
+                text_engine.draw_text_ellipsized(
+                    canvas,
+                    &note,
+                    cx as i32,
+                    (test_r.y + test_r.h + 1.0 * scale) as i32,
+                    cw as i32,
+                    (15.0 * scale) as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 10.5 * scale,
+                        color,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    },
+                );
+            }
             y += 50.0 * scale;
 
             // Row 3: Catppuccin Mini-Desktop Preview Swatch Cards
@@ -2826,6 +2883,25 @@ pub fn render_installer(
                     HitAction::TogglePasswordEye(ActiveField::UserPassConfirm),
                 ));
             }
+            // Which layout the password is being typed with (see KbSessionState).
+            text_engine.draw_text_ellipsized(
+                canvas,
+                &vexel_i18n::tf(
+                    "install.kb.typing_with",
+                    &[("layout", state.live_kb_short.as_str())],
+                ),
+                cx as i32,
+                (y + 37.0 * scale) as i32,
+                cw as i32,
+                (15.0 * scale) as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 10.5 * scale,
+                    color: c_muted,
+                    align: TextAlign::Left,
+                    ..Default::default()
+                },
+            );
             y += 54.0 * scale;
 
             let al_r = UiRect::new(cx, y, cw, 38.0 * scale);
@@ -5190,6 +5266,7 @@ mod tests {
             network_online: true,
             offline_ready: true,
             offline_inputs_dir: PathBuf::from("/etc/vexel-os/offline-inputs"),
+            is_live_medium: false,
             gpu_vendor: GpuVendor::Intel,
             gpu_prime: None,
             gpu_description: "Intel UHD Graphics 620".into(),

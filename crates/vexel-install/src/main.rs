@@ -33,7 +33,7 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme, VexelConfig};
@@ -49,8 +49,8 @@ use crate::generator::{generate_config, FilesystemChoice, InstallPlan, Partition
 use crate::probe::{connect_wifi_network, scan_wifi_networks, SystemProbe, WifiNetwork};
 use crate::runner::{spawn_installation, RunnerEvent};
 use crate::ui::{
-    render_installer, ActiveField, DropdownKind, HitAction, WizardState, WizardStep, KB_PRESETS,
-    LOCALE_OPTIONS, THEME_PRESETS,
+    render_installer, ActiveField, DropdownKind, HitAction, KbSessionState, WizardState,
+    WizardStep, KB_PRESETS, LOCALE_OPTIONS, THEME_PRESETS,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -263,6 +263,27 @@ impl InstallerApp {
         }
         self.dirty = true;
     }
+    /// The passwords of the new system are typed in this session: it has to use
+    /// the layout picked for the installation right away, not just after reboot.
+    fn apply_keyboard_to_session(&mut self, layout: &str, variant: &str) {
+        self.wizard.kb_session = if !self.wizard.probe.is_live_medium {
+            KbSessionState::NotLive
+        } else {
+            match set_session_keyboard_layout(layout, variant) {
+                Ok(()) => KbSessionState::Applied,
+                Err(err) => {
+                    warn!(layout, variant, error = %err, "could not apply the keyboard layout to the session");
+                    KbSessionState::Failed(err)
+                }
+            }
+        };
+        if let Some(short) = query_wm_keyboard_layout() {
+            self.wizard.live_kb_short = short;
+        }
+        // What was typed with the old layout says nothing about the new one.
+        self.wizard.kb_test_input.clear();
+    }
+
     fn handle_action(&mut self, action: HitAction) {
         self.wizard.validation_error = None;
         match action {
@@ -396,6 +417,7 @@ impl InstallerApp {
                             self.wizard.selected_kb_preset = idx;
                             self.wizard.plan.kb_layout = layout.into();
                             self.wizard.plan.kb_variant = variant.into();
+                            self.apply_keyboard_to_session(layout, variant);
                         }
                     }
                 }
@@ -1168,6 +1190,53 @@ fn query_wm_keyboard_layout() -> Option<String> {
     Some(info.active_short)
 }
 
+/// Switches the running VEXEL session to `layout`/`variant` the way Settings does:
+/// the user's layer of `vexel.kdl` gets the new values, then the compositor is told
+/// to reload. It hands the new keymap to every client, this window included.
+fn set_session_keyboard_layout(layout: &str, variant: &str) -> Result<(), String> {
+    // Without a compositor to reload there is no point in writing its config.
+    UnixStream::connect(default_socket_path()).map_err(|e| format!("vexel-wm: {e}"))?;
+    let layered = VexelConfig::load_layered();
+    let path = layered
+        .user_path
+        .ok_or_else(|| "no config directory (HOME unset)".to_string())?;
+    if let Some(err) = layered.user_error {
+        // Saving would throw away a file the user has to repair first.
+        return Err(format!("{}: {err}", path.display()));
+    }
+    let mut config = layered.config;
+    config.input.keyboard.layout = layout.to_string();
+    config.input.keyboard.variant = variant.to_string();
+    config
+        .save_to_file_over(&path, &layered.base)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    reload_wm_config()
+}
+
+fn reload_wm_config() -> Result<(), String> {
+    let mut stream =
+        UnixStream::connect(default_socket_path()).map_err(|e| format!("vexel-wm: {e}"))?;
+    // A reload re-reads themes and re-applies outputs: give it more than a query gets.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let mut line =
+        serde_json::to_string(&IpcRequest::new(5, IpcMethod::Reload)).map_err(|e| e.to_string())?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("vexel-wm: {e}"))?;
+    let mut resp_line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut resp_line)
+        .map_err(|e| format!("vexel-wm: {e}"))?;
+    let resp: IpcResponse =
+        serde_json::from_str(&resp_line).map_err(|e| format!("vexel-wm: {e}"))?;
+    match resp.error {
+        Some(err) => Err(err.message),
+        None => Ok(()),
+    }
+}
+
 fn switch_wm_keyboard_layout() -> Option<String> {
     let mut stream = UnixStream::connect(default_socket_path()).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
@@ -1457,6 +1526,43 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texts live in vexel-de's catalogs (vexel-i18n). A key missing there is
+    /// shown to the user as the key itself, so a vexel-de that is older than this
+    /// code (flake.lock not bumped) has to fail here, not on someone's screen.
+    #[test]
+    fn every_i18n_key_used_here_is_in_the_catalog() {
+        let needle = format!("\"{}.", "install");
+        let mut keys = std::collections::BTreeSet::new();
+        for src in [
+            include_str!("main.rs"),
+            include_str!("ui.rs"),
+            include_str!("runner.rs"),
+            include_str!("probe.rs"),
+            include_str!("generator.rs"),
+        ] {
+            for (at, _) in src.match_indices(&needle) {
+                let rest = &src[at + 1..];
+                let key = &rest[..rest.find('"').unwrap_or(0)];
+                if !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._".contains(c))
+                {
+                    keys.insert(key);
+                }
+            }
+        }
+        assert!(!keys.is_empty(), "the scan found no keys at all");
+        let missing: Vec<&str> = keys
+            .into_iter()
+            .filter(|key| vexel_i18n::t_en(key) == *key)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not in vexel-i18n's en.toml: {missing:?}"
+        );
+    }
 
     #[test]
     fn embedded_fallback_theme_parses() {

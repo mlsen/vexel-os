@@ -136,6 +136,8 @@ pub struct SystemProbe {
     pub has_fingerprint: bool,
     pub wifi_networks: Vec<WifiNetwork>,
     pub disks: Vec<DiskInfo>,
+    /// Running from the live medium (and not on an installed system).
+    pub is_live_medium: bool,
 }
 
 impl SystemProbe {
@@ -164,6 +166,9 @@ impl SystemProbe {
         // Scanned asynchronously by the UI (nmcli can take seconds).
         let wifi_networks = Vec::new();
         let disks = detect_disks().unwrap_or_default();
+        let is_live_medium = fs::read_to_string("/proc/self/mounts")
+            .map(|mounts| mounts_show_live_medium(&mounts))
+            .unwrap_or(false);
 
         Self {
             is_uefi,
@@ -185,6 +190,7 @@ impl SystemProbe {
             has_fingerprint,
             wifi_networks,
             disks,
+            is_live_medium,
         }
     }
 
@@ -258,6 +264,15 @@ fn collect_mountpoints(dev: &LsblkDevice) -> Vec<String> {
         }
     }
     out
+}
+
+/// The NixOS live image mounts its medium at `/iso` and the squashfs store at
+/// `/nix/.ro-store`; an installed system has neither.
+pub fn mounts_show_live_medium(proc_mounts: &str) -> bool {
+    proc_mounts
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .any(|mp| matches!(mp, "/iso" | "/nix/.ro-store" | "/run/initramfs/live"))
 }
 
 fn is_protected_mountpoint(mp: &str) -> bool {
@@ -1799,6 +1814,24 @@ mod tests {
                 .map(|m| m.attr),
             Some("lenovo-thinkpad-p14s-amd-gen5")
         );
+    }
+
+    #[test]
+    fn live_medium_is_told_from_an_installed_system_by_its_mounts() {
+        let live = "\
+tmpfs / tmpfs rw,relatime,mode=755 0 0
+/dev/sr0 /iso iso9660 ro,relatime 0 0
+/dev/loop0 /nix/.ro-store squashfs ro,relatime 0 0
+overlay /nix/store overlay rw,relatime 0 0
+";
+        assert!(mounts_show_live_medium(live));
+        let installed = "\
+/dev/nvme0n1p2 / btrfs rw,noatime,subvol=/@ 0 0
+/dev/nvme0n1p2 /nix btrfs rw,noatime,subvol=/@nix 0 0
+/dev/nvme0n1p1 /boot vfat rw 0 0
+/dev/sdb1 /run/media/ml/iso vfat rw 0 0
+";
+        assert!(!mounts_show_live_medium(installed));
     }
 
     #[test]
