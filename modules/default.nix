@@ -35,7 +35,11 @@
     timeZone = lib.mkOption {
       type = lib.types.str;
       default = "Europe/Berlin";
-      description = "Default system time zone.";
+      description = ''
+        Time zone the system starts with. It can be changed later in Settings → Date & Time
+        (or with `timedatectl set-timezone`) and the change is kept; set `time.timeZone`
+        instead to pin the zone declaratively.
+      '';
     };
 
     locale = lib.mkOption {

@@ -55,7 +55,14 @@ in
     networking.networkmanager.enable = lib.mkDefault true;
 
     # Time & localization
-    time.timeZone = lib.mkDefault cfg.timeZone;
+    # vexelOs.timeZone is the *initial* zone: /etc/localtime is created once and belongs to
+    # timedated from then on, so Settings → Date & Time (`timedatectl set-timezone`) can
+    # change it. With time.timeZone set, the link is part of the read-only /etc and
+    # timedated fails with "Read-only file system". Setting time.timeZone yourself still
+    # pins the zone.
+    systemd.tmpfiles.rules = lib.mkIf (config.time.timeZone == null) [
+      "L /etc/localtime - - - - /etc/zoneinfo/${cfg.timeZone}"
+    ];
     i18n.defaultLocale = lib.mkDefault cfg.locale;
     i18n.extraLocaleSettings = lib.mapAttrs (_: lib.mkDefault) {
       LC_ADDRESS = cfg.locale;
