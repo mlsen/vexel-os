@@ -30,9 +30,10 @@ def run(*cmd):
 
 
 def medium_paths(config):
-    outs = run("nix", "build", "--no-link", "--print-out-paths",
-               f".#nixosConfigurations.{config}.config.isoImage.storeContents").split()
-    return set(run("nix", "path-info", "-r", *outs).split())
+    iso = f'(builtins.getFlake "git+file://{REPO}").nixosConfigurations.{config}'
+    info = run("nix", "build", "--impure", "--no-link", "--print-out-paths", "--expr",
+               f"{iso}.pkgs.closureInfo {{ rootPaths = {iso}.config.isoImage.storeContents; }}")
+    return set(pathlib.Path(info.strip(), "store-paths").read_text().split())
 
 
 # name -> (CLI arguments of the dry run, [(text in configuration.nix, replacement)])
