@@ -2,6 +2,29 @@
 let
   cfg = config.vexelOs;
 
+  # The languages vexel-install offers (LOCALE_OPTIONS in crates/vexel-install/src/ui.rs).
+  installerLocales = map (l: "${l}.UTF-8/UTF-8") [
+    "de_DE"
+    "de_AT"
+    "de_CH"
+    "en_US"
+    "en_GB"
+    "fr_FR"
+    "es_ES"
+    "nl_NL"
+    "it_IT"
+    "pl_PL"
+    "pt_PT"
+    "sv_SE"
+  ];
+  # Whatever else the configuration asks for (same sources as the NixOS default).
+  configuredLocales =
+    lib.optional (config.i18n.defaultLocale != "C")
+      "${config.i18n.defaultLocale}/${config.i18n.defaultCharset}"
+    ++ map (l: "${l}/UTF-8") (lib.filter (l: l != "C")
+      (lib.attrValues (removeAttrs config.i18n.extraLocaleSettings [ "LANGUAGE" ])))
+    ++ lib.optionals (builtins.isList config.i18n.extraLocales) config.i18n.extraLocales;
+
   primaryLayout = builtins.head (lib.splitString "," cfg.keyboard.layout);
   primaryVariant = builtins.head (lib.splitString "," cfg.keyboard.variant);
 
@@ -45,6 +68,17 @@ in
       LC_TELEPHONE = cfg.locale;
       LC_TIME = cfg.locale;
     };
+
+    # One locale set for every installation instead of "the chosen language only":
+    # NixOS compiles glibc-locales for exactly the listed locales, so each language
+    # had its own derivation that is neither on the offline install medium (an
+    # offline installation in anything but German failed in nixos-install) nor in a
+    # binary cache (compiled locally on every glibc update). With a fixed list in a
+    # fixed order all installations share one build; a locale outside the list is
+    # appended and behaves as before.
+    i18n.supportedLocales = lib.mkDefault (lib.unique (
+      [ "C.UTF-8/UTF-8" ] ++ installerLocales ++ configuredLocales
+    ));
 
     # Console & XKB keyboard defaults
     services.xserver.xkb = {
