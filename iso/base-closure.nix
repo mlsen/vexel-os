@@ -24,6 +24,15 @@ nixpkgs.lib.nixosSystem {
           gaming.enable = false;
         };
         greeter.enable = true;
+
+        # What vexel-install switches on by itself: /home snapshots are the default
+        # on Btrfs, the fingerprint login when a reader is found, TPM2 unlocking when
+        # the disk is encrypted and a TPM is present. Their packages (snapper,
+        # fprintd, tpm2-tools …) must be in the closure, or such an offline
+        # installation fails in nixos-install, after the disk has been erased.
+        snapshots.enable = true;
+        hardware.fingerprint = true;
+        security.tpm2.enable = true;
       };
 
       # Ensure initrd modules for both Btrfs/ext4 & LUKS2 + NVMe/SATA/VirtIO are cached in the closure
