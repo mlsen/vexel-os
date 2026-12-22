@@ -339,6 +339,7 @@ impl InstallerApp {
             }
             HitAction::WelcomeInstall => {
                 self.wizard.step = WizardStep::Region;
+                self.wizard.kbd_focus = None;
                 self.dirty = true;
             }
             HitAction::SelectStep(step) => {
@@ -358,6 +359,8 @@ impl InstallerApp {
                     if idx > 0 {
                         self.wizard.sync_inputs_to_plan();
                         self.wizard.step = WizardStep::ORDERED[idx - 1];
+                        // A new page: Tab starts at its top again.
+                        self.wizard.kbd_focus = None;
                         self.wizard.focus_field(None);
                         self.wizard.phase = None;
                         self.wizard.install_error = None;
@@ -375,6 +378,7 @@ impl InstallerApp {
                 if let Some(idx) = self.wizard.step.index() {
                     if idx + 1 < WizardStep::ORDERED.len() {
                         self.wizard.step = WizardStep::ORDERED[idx + 1];
+                        self.wizard.kbd_focus = None;
                         if self.wizard.step == WizardStep::User {
                             self.wizard.focus_field(Some(ActiveField::Hostname));
                         } else {
@@ -703,6 +707,12 @@ impl InstallerApp {
             scale,
         );
         self.hits = frame.hits;
+        // A control that is gone (other page, list rescanned) cannot keep the focus.
+        if let Some(focus) = self.wizard.kbd_focus {
+            if !self.hits.iter().any(|(_, action)| *action == focus) {
+                self.wizard.kbd_focus = None;
+            }
+        }
 
         let stride = (phys_w * 4) as i32;
         if let Ok((buffer, shm_slice)) = self.pool.create_buffer(
@@ -917,6 +927,7 @@ impl KeyboardHandler for InstallerApp {
             match event.keysym {
                 Keysym::Escape => {
                     self.wizard.close_dropdown();
+                    self.wizard.kbd_focus = Some(HitAction::ToggleDropdown(kind));
                     self.dirty = true;
                     return;
                 }
@@ -951,17 +962,57 @@ impl KeyboardHandler for InstallerApp {
                         self.wizard.close_dropdown();
                         self.dirty = true;
                     }
+                    // Back to where the keyboard came from.
+                    self.wizard.kbd_focus = Some(HitAction::ToggleDropdown(kind));
                     return;
                 }
                 _ => {}
             }
         }
 
+        // Tab / Shift+Tab walk through everything on the page (see ui::focus_stops).
         if matches!(event.keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
             let reverse = self.modifiers.shift || event.keysym == Keysym::ISO_Left_Tab;
-            self.wizard.cycle_focus_in_step(reverse);
+            if let Some(kind) = self.wizard.open_dropdown {
+                self.wizard.close_dropdown();
+                self.wizard.kbd_focus = Some(HitAction::ToggleDropdown(kind));
+            }
+            self.wizard.move_focus(&self.hits, reverse);
             self.dirty = true;
             return;
+        }
+
+        // Esc goes back: out of the config preview, else one page. What was typed
+        // stays in its fields. Not while it installs (that takes the cancel
+        // button and its confirmation) and not once it is done.
+        if event.keysym == Keysym::Escape {
+            if self.wizard.step == WizardStep::Summary && self.wizard.show_config_preview {
+                self.handle_action(HitAction::ToggleConfigPreview);
+            } else if !self.wizard.installing && self.wizard.phase != Some(InstallPhase::Completed)
+            {
+                self.handle_action(HitAction::Back);
+            }
+            return;
+        }
+
+        // A focused control: Enter and Space press it, the arrows move inside its
+        // list or radio group.
+        if let Some(action) = self.wizard.kbd_focus {
+            match event.keysym {
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    self.handle_action(action);
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::Up | Keysym::Left | Keysym::Down | Keysym::Right => {
+                    let forward = matches!(event.keysym, Keysym::Down | Keysym::Right);
+                    if self.wizard.move_focus_in_group(&self.hits, forward) {
+                        self.dirty = true;
+                        return;
+                    }
+                }
+                _ => {}
+            }
         }
 
         if matches!(event.keysym, Keysym::Return | Keysym::KP_Enter) && !self.wizard.installing {
@@ -1008,6 +1059,26 @@ impl KeyboardHandler for InstallerApp {
                 }
                 Keysym::Page_Up => {
                     self.wizard.preview_scroll = self.wizard.preview_scroll.saturating_sub(15);
+                    self.dirty = true;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // The installation log scrolls with the page keys.
+        if self.wizard.step == WizardStep::Summary
+            && self.wizard.phase.is_some()
+            && self.wizard.show_live_log
+        {
+            match event.keysym {
+                Keysym::Page_Up => {
+                    self.wizard.log_scroll = self.wizard.log_scroll.saturating_add(10);
+                    self.dirty = true;
+                    return;
+                }
+                Keysym::Page_Down => {
+                    self.wizard.log_scroll = self.wizard.log_scroll.saturating_sub(10);
                     self.dirty = true;
                     return;
                 }
@@ -1122,6 +1193,10 @@ impl PointerHandler for InstallerApp {
                     }
                 }
                 PointerEventKind::Press { button, .. } if button == BTN_LEFT => {
+                    // The pointer took over: no keyboard ring on what it did not pick.
+                    if self.wizard.kbd_focus.take().is_some() {
+                        self.dirty = true;
+                    }
                     if let Some(action) = self.hit_test(px, py) {
                         self.handle_action(action);
                     } else if self.wizard.active_field.is_some() {

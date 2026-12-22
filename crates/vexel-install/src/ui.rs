@@ -388,6 +388,12 @@ pub struct WizardState {
     pub install_error: Option<String>,
     pub validation_error: Option<String>,
 
+    /// The control the keyboard acts on when it is not a text field (those are
+    /// `active_field`): Enter and Space activate it, a ring marks it.
+    pub kbd_focus: Option<HitAction>,
+    /// Rows of the app list on the last frame, to keep the focused row in view.
+    pub app_list_visible_rows: usize,
+
     pub dialog: Option<Dialog>,
     /// Keyboard focus inside the dialog: the confirming button, or (the default)
     /// the one that changes nothing.
@@ -512,6 +518,8 @@ impl WizardState {
             install_logs: Vec::new(),
             install_error: None,
             validation_error: None,
+            kbd_focus: None,
+            app_list_visible_rows: 1,
             dialog: None,
             dialog_focus_confirm: false,
             cancel: None,
@@ -633,6 +641,10 @@ impl WizardState {
     }
 
     pub fn focus_field(&mut self, target: Option<ActiveField>) {
+        if target.is_some() {
+            // One focus at a time: typing goes to the field, not to a button.
+            self.kbd_focus = None;
+        }
         self.active_field = target;
         self.dropdown_filter.focused = target == Some(ActiveField::DropdownFilter);
         self.kb_test_input.focused = target == Some(ActiveField::KbTest);
@@ -734,37 +746,111 @@ impl WizardState {
             .unwrap_or("US AltGr-Intl + DE")
     }
 
-    pub fn cycle_focus_in_step(&mut self, reverse: bool) {
-        let fields: &[ActiveField] = match self.step {
-            WizardStep::Region => &[ActiveField::KbTest],
-            WizardStep::Disk if self.is_dual_boot() => &[ActiveField::DualConfirm],
-            WizardStep::Disk if self.plan.encrypt_luks => {
-                &[ActiveField::LuksPass, ActiveField::LuksConfirm]
+    /// What the keyboard currently acts on: a control or a text field.
+    pub fn keyboard_target(&self) -> Option<HitAction> {
+        self.kbd_focus
+            .or(self.active_field.map(HitAction::FocusField))
+    }
+
+    pub fn set_keyboard_target(&mut self, action: HitAction) {
+        match action {
+            HitAction::FocusField(field) => self.focus_field(Some(field)),
+            other => {
+                self.focus_field(None);
+                self.kbd_focus = Some(other);
             }
-            WizardStep::User => &[
-                ActiveField::Hostname,
-                ActiveField::Username,
-                ActiveField::FullName,
-                ActiveField::UserPass,
-                ActiveField::UserPassConfirm,
-            ],
-            _ => &[],
-        };
-        if fields.is_empty() {
+        }
+    }
+
+    /// The member of a list or radio group that Tab lands on: what is selected
+    /// there, so the arrows start from the current choice.
+    fn group_current(&self, group: FocusGroup) -> Option<HitAction> {
+        Some(match group {
+            FocusGroup::Steps => HitAction::SelectStep(self.step),
+            FocusGroup::Themes => {
+                HitAction::SetTheme(THEME_PRESETS.iter().position(|t| t.id == self.plan.theme)?)
+            }
+            FocusGroup::PartMode if self.is_dual_boot() => HitAction::SetPartModeDualBoot,
+            FocusGroup::PartMode => HitAction::SetPartModeErase,
+            FocusGroup::Disks => HitAction::SelectDisk(self.selected_disk_idx?),
+            FocusGroup::Fs => match self.plan.filesystem {
+                FilesystemChoice::Btrfs => HitAction::SetFsBtrfs,
+                FilesystemChoice::Ext4 => HitAction::SetFsExt4,
+            },
+            FocusGroup::Gpu => HitAction::SetGpu(self.plan.gpu),
+            FocusGroup::Welcome => HitAction::WelcomeInstall,
+            FocusGroup::Wifi | FocusGroup::Esp | FocusGroup::Root | FocusGroup::Apps => {
+                return None
+            }
+        })
+    }
+
+    /// Tab / Shift+Tab: to the next or previous stop of the frame's focus order,
+    /// wrapping around. `hits` is what the last frame drew.
+    pub fn move_focus(&mut self, hits: &[(UiRect, HitAction)], reverse: bool) {
+        let stops = focus_stops(hits);
+        if stops.is_empty() {
             return;
         }
-        let next = match self
-            .active_field
-            .and_then(|f| fields.iter().position(|&x| x == f))
-        {
-            Some(pos) => {
-                let n = fields.len() as isize;
-                let idx = (pos as isize + if reverse { -1 } else { 1 }).rem_euclid(n) as usize;
-                fields[idx]
-            }
-            None => fields[0],
+        let current = self
+            .keyboard_target()
+            .and_then(|t| stops.iter().position(|stop| stop.contains(&t)));
+        let n = stops.len();
+        let next = match (current, reverse) {
+            (Some(i), false) => (i + 1) % n,
+            (Some(i), true) => (i + n - 1) % n,
+            (None, false) => 0,
+            (None, true) => n - 1,
         };
-        self.focus_field(Some(next));
+        let stop = &stops[next];
+        let target = focus_group(stop[0])
+            .and_then(|g| self.group_current(g))
+            .filter(|current| stop.contains(current))
+            .unwrap_or(stop[0]);
+        self.set_keyboard_target(target);
+    }
+
+    /// Arrow keys: to the neighbour inside the focused list or radio group.
+    /// `false` when the focus is not in one (the key then means something else).
+    pub fn move_focus_in_group(&mut self, hits: &[(UiRect, HitAction)], forward: bool) -> bool {
+        let Some(focus) = self.kbd_focus else {
+            return false;
+        };
+        let Some(group) = focus_group(focus) else {
+            return false;
+        };
+        // The app list scrolls: its neighbours are not all on screen.
+        if let HitAction::ToggleExtraApp(idx) = focus {
+            let selectable = |i: &usize| !OPTIONAL_APPS[*i].is_included_in_plan(&self.plan);
+            let next = if forward {
+                (idx + 1..OPTIONAL_APPS.len()).find(selectable)
+            } else {
+                (0..idx).rev().find(selectable)
+            };
+            if let Some(next) = next {
+                self.kbd_focus = Some(HitAction::ToggleExtraApp(next));
+                let rows = self.app_list_visible_rows.max(1);
+                if next < self.app_list_scroll {
+                    self.app_list_scroll = next;
+                } else if next >= self.app_list_scroll + rows {
+                    self.app_list_scroll = next + 1 - rows;
+                }
+            }
+            return true;
+        }
+        let members: Vec<HitAction> = focus_stops(hits)
+            .into_iter()
+            .find(|stop| focus_group(stop[0]) == Some(group))
+            .unwrap_or_default();
+        if let Some(pos) = members.iter().position(|a| *a == focus) {
+            let next = if forward {
+                (pos + 1).min(members.len() - 1)
+            } else {
+                pos.saturating_sub(1)
+            };
+            self.kbd_focus = Some(members[next]);
+        }
+        true
     }
 
     pub fn installable_partitions(&self) -> Vec<&PartitionInfo> {
@@ -1046,6 +1132,101 @@ impl WizardState {
     }
 }
 
+/// Lists and radio groups: one Tab stop each, the arrow keys move inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusGroup {
+    Welcome,
+    Steps,
+    Themes,
+    Wifi,
+    PartMode,
+    Disks,
+    Esp,
+    Root,
+    Fs,
+    Gpu,
+    Apps,
+}
+
+fn focus_group(action: HitAction) -> Option<FocusGroup> {
+    Some(match action {
+        HitAction::WelcomeTry | HitAction::WelcomeInstall => FocusGroup::Welcome,
+        HitAction::SelectStep(_) => FocusGroup::Steps,
+        HitAction::SetTheme(_) => FocusGroup::Themes,
+        HitAction::SelectWifi(_) => FocusGroup::Wifi,
+        HitAction::SetPartModeErase | HitAction::SetPartModeDualBoot => FocusGroup::PartMode,
+        HitAction::SelectDisk(_) => FocusGroup::Disks,
+        HitAction::SelectEspPart(_) => FocusGroup::Esp,
+        HitAction::SelectRootPart(_) => FocusGroup::Root,
+        HitAction::SetFsBtrfs | HitAction::SetFsExt4 => FocusGroup::Fs,
+        HitAction::SetGpu(_) => FocusGroup::Gpu,
+        HitAction::ToggleExtraApp(_) => FocusGroup::Apps,
+        _ => return None,
+    })
+}
+
+/// The keyboard's way through a frame: every control once, in the order Tab
+/// visits them. The page comes first (top to bottom, then the footer's buttons),
+/// the step list and the quit button after it. A list or radio group is a single
+/// stop holding all its members. The open dropdown and a dialog have their own
+/// keys and are not part of it.
+pub fn focus_stops(hits: &[(UiRect, HitAction)]) -> Vec<Vec<HitAction>> {
+    let rank = |action: HitAction| match action {
+        HitAction::SelectStep(_) => 1,
+        HitAction::QuitInstaller => 2,
+        _ => 0,
+    };
+    let mut ordered: Vec<HitAction> = hits
+        .iter()
+        .map(|&(_, action)| action)
+        .filter(|action| {
+            !matches!(
+                action,
+                HitAction::CloseDropdown
+                    | HitAction::SelectDropdownItem(..)
+                    | HitAction::FocusField(ActiveField::DropdownFilter)
+                    | HitAction::DialogBackdrop
+                    | HitAction::DialogConfirm
+                    | HitAction::DialogDismiss
+            )
+        })
+        .collect();
+    ordered.sort_by_key(|&action| rank(action));
+
+    let mut stops: Vec<Vec<HitAction>> = Vec::new();
+    for action in ordered {
+        if stops.iter().any(|stop| stop.contains(&action)) {
+            continue;
+        }
+        let group = focus_group(action);
+        match stops
+            .iter_mut()
+            .find(|stop| group.is_some() && focus_group(stop[0]) == group)
+        {
+            Some(stop) => stop.push(action),
+            None => stops.push(vec![action]),
+        }
+    }
+    stops
+}
+
+/// The ring around the control the keyboard acts on. Text fields mark their
+/// focus themselves (accent border and caret).
+fn draw_keyboard_focus(
+    canvas: &mut Canvas,
+    hits: &[(UiRect, HitAction)],
+    state: &WizardState,
+    scale: f32,
+    color: Color,
+) {
+    let Some(focus) = state.kbd_focus else {
+        return;
+    };
+    if let Some(&(rect, _)) = hits.iter().find(|(_, action)| *action == focus) {
+        draw_focus_ring(canvas, rect, scale, color);
+    }
+}
+
 pub struct RenderedFrame {
     pub hits: Vec<(UiRect, HitAction)>,
 }
@@ -1272,6 +1453,7 @@ pub fn render_installer(
         );
         hits.push((inst_r, HitAction::WelcomeInstall));
 
+        draw_keyboard_focus(canvas, &hits, state, scale, c_text);
         return RenderedFrame { hits };
     }
 
@@ -3460,6 +3642,7 @@ pub fn render_installer(
             let inner_h = (list_h - pad_in * 2.0).max(row_h);
             let visible_rows = ((inner_h + row_gap) / stride).floor().max(1.0) as usize;
             let total_apps = OPTIONAL_APPS.len();
+            state.app_list_visible_rows = visible_rows;
             let max_scroll = total_apps.saturating_sub(visible_rows);
             if state.app_list_scroll > max_scroll {
                 state.app_list_scroll = max_scroll;
@@ -4379,6 +4562,8 @@ pub fn render_installer(
             hits.push((back_r, HitAction::Back));
         }
     }
+
+    draw_keyboard_focus(canvas, &hits, state, scale, c_text);
 
     // Floating searchable dropdown overlay (rendered last on top of all widgets)
     if let Some((kind, anchor)) = dropdown_anchor {
@@ -5913,5 +6098,180 @@ mod tests {
             hits.contains(&HitAction::StartInstall),
             "a new attempt is possible"
         );
+    }
+    /// Renders `state` and walks Tab once around, returning the targets in order.
+    fn tab_order(state: &mut WizardState) -> (Vec<(UiRect, HitAction)>, Vec<HitAction>) {
+        let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
+        let mut canvas = Canvas::new(980, 680).unwrap();
+        let mut text = TextEngine::new();
+        let hits = render_installer(&mut canvas, &mut text, &theme, state, None, 1.0).hits;
+        state.kbd_focus = None;
+        state.focus_field(None);
+        let mut order = Vec::new();
+        for _ in 0..focus_stops(&hits).len() {
+            state.move_focus(&hits, false);
+            order.push(state.keyboard_target().expect("Tab lands somewhere"));
+        }
+        (hits, order)
+    }
+
+    #[test]
+    fn every_control_of_every_page_is_reachable_with_tab() {
+        let mut state = WizardState::new(windows_probe(), "catppuccin-frappe".into(), true, false);
+        state.plan.encrypt_luks = true;
+        let mut pages = vec![WizardStep::Welcome];
+        pages.extend(WizardStep::ORDERED);
+        for step in pages {
+            state.step = step;
+            let (hits, order) = tab_order(&mut state);
+            let stops = focus_stops(&hits);
+            assert!(!stops.is_empty(), "{step:?}");
+            // Every control the pointer can hit belongs to exactly one stop ...
+            for (_, action) in &hits {
+                let holders = stops.iter().filter(|s| s.contains(action)).count();
+                assert_eq!(holders, 1, "{step:?}: {action:?}");
+            }
+            // ... one round of Tab visits every stop once and then starts over.
+            for (stop, target) in stops.iter().zip(&order) {
+                assert!(
+                    stop.contains(target),
+                    "{step:?}: {target:?} not in {stop:?}"
+                );
+            }
+            state.move_focus(&hits, false);
+            assert_eq!(state.keyboard_target(), Some(order[0]), "{step:?} wraps");
+            // Shift+Tab from the first stop goes to the last one.
+            state.move_focus(&hits, true);
+            assert_eq!(state.keyboard_target(), order.last().copied(), "{step:?}");
+
+            if step != WizardStep::Welcome {
+                // The page first, then the way on, the step list and the way out.
+                let way_on = if step == WizardStep::Summary {
+                    HitAction::StartInstall
+                } else {
+                    HitAction::Next
+                };
+                let pos = |a: HitAction| order.iter().position(|x| *x == a);
+                let on = pos(way_on).unwrap_or_else(|| panic!("{step:?}: no {way_on:?}"));
+                let steps = pos(HitAction::SelectStep(step)).expect("step list");
+                let quit = pos(HitAction::QuitInstaller).expect("quit");
+                assert!(on < steps && steps < quit, "{step:?}: {order:?}");
+                assert_eq!(quit, order.len() - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_walks_the_user_page_field_by_field() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        state.step = WizardStep::User;
+        // The reveal buttons only exist once something is typed.
+        state.user_pass_input.set_text("secret-123");
+        state.user_pass_confirm_input.set_text("secret-123");
+        let (_, order) = tab_order(&mut state);
+        let field = HitAction::FocusField;
+        let expected = [
+            field(ActiveField::Hostname),
+            field(ActiveField::Username),
+            field(ActiveField::FullName),
+            field(ActiveField::UserPass),
+            field(ActiveField::UserPassConfirm),
+        ];
+        assert_eq!(order[..expected.len()], expected, "{order:?}");
+        let pos = |a: HitAction| order.iter().position(|x| *x == a).unwrap();
+        // Reveal buttons and the auto-login switch come after the fields, then Next.
+        assert!(pos(HitAction::TogglePasswordEye(ActiveField::UserPass)) > 4);
+        assert!(pos(HitAction::ToggleAutoLogin) < pos(HitAction::Next));
+        assert!(pos(HitAction::Next) < pos(HitAction::Back));
+
+        // A text field and a button never hold the focus together.
+        state.set_keyboard_target(HitAction::Next);
+        assert_eq!(state.active_field, None);
+        assert!(!state.hostname_input.focused);
+        state.set_keyboard_target(field(ActiveField::Username));
+        assert_eq!(state.kbd_focus, None);
+        assert!(state.username_input.focused);
+    }
+
+    #[test]
+    fn arrow_keys_move_inside_lists_and_radio_groups() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        state.step = WizardStep::Region;
+        let (hits, order) = tab_order(&mut state);
+        // Tab enters the theme cards at the selected theme, as one stop.
+        assert_eq!(
+            order
+                .iter()
+                .filter(|a| matches!(a, HitAction::SetTheme(_)))
+                .count(),
+            1
+        );
+        state.set_keyboard_target(HitAction::SetTheme(0));
+        assert!(state.move_focus_in_group(&hits, true));
+        assert_eq!(state.kbd_focus, Some(HitAction::SetTheme(1)));
+        for _ in 0..10 {
+            state.move_focus_in_group(&hits, true);
+        }
+        assert_eq!(
+            state.kbd_focus,
+            Some(HitAction::SetTheme(THEME_PRESETS.len() - 1)),
+            "stops at the last card"
+        );
+        for _ in 0..10 {
+            state.move_focus_in_group(&hits, false);
+        }
+        assert_eq!(state.kbd_focus, Some(HitAction::SetTheme(0)));
+        // Moving the focus selects nothing; Enter or Space does.
+        assert_eq!(state.plan.theme, "catppuccin-frappe");
+
+        // A plain button is no group: the arrows are not consumed.
+        state.set_keyboard_target(HitAction::Next);
+        assert!(!state.move_focus_in_group(&hits, true));
+        assert_eq!(state.kbd_focus, Some(HitAction::Next));
+
+        // The step list is one stop that starts at the current page.
+        state.step = WizardStep::Disk;
+        let (hits, order) = tab_order(&mut state);
+        assert!(order.contains(&HitAction::SelectStep(WizardStep::Disk)));
+        state.set_keyboard_target(HitAction::SelectStep(WizardStep::Disk));
+        state.move_focus_in_group(&hits, false);
+        assert_eq!(
+            state.kbd_focus,
+            Some(HitAction::SelectStep(WizardStep::SystemCheck))
+        );
+    }
+
+    #[test]
+    fn arrow_keys_scroll_the_app_list_to_keep_the_focus_in_view() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        state.step = WizardStep::HardwareProfiles;
+        let (hits, _) = tab_order(&mut state);
+        let rows = state.app_list_visible_rows;
+        assert!(rows >= 1 && rows < OPTIONAL_APPS.len(), "the list scrolls");
+        let first = hits
+            .iter()
+            .find_map(|(_, a)| matches!(a, HitAction::ToggleExtraApp(_)).then_some(*a))
+            .expect("an app row");
+        state.set_keyboard_target(first);
+        let mut last = first;
+        for _ in 0..OPTIONAL_APPS.len() * 2 {
+            assert!(state.move_focus_in_group(&hits, true));
+            let HitAction::ToggleExtraApp(idx) = state.kbd_focus.unwrap() else {
+                panic!("focus left the list");
+            };
+            assert!(
+                idx >= state.app_list_scroll && idx < state.app_list_scroll + rows,
+                "row {idx} is out of view (scroll {})",
+                state.app_list_scroll
+            );
+            last = HitAction::ToggleExtraApp(idx);
+        }
+        assert!(
+            state.app_list_scroll > 0,
+            "reaching the end scrolled the list"
+        );
+        // The row is drawn (and hit-testable) on the next frame.
+        let (hits, _) = tab_order(&mut state);
+        assert!(hits.iter().any(|(_, a)| *a == last));
     }
 }
