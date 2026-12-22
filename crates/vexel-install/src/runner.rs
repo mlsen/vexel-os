@@ -331,8 +331,16 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
         args.push("offline".to_string());
         args.push("true".to_string());
         args.push("--option".to_string());
+        // The live medium's own store, and nothing else. Not an empty list: these options
+        // come after nixos-install's `--extra-substituters auto?trusted=1` and replace it,
+        // which left the new store without any source, building everything from scratch.
         args.push("substituters".to_string());
-        args.push(String::new());
+        args.push("auto?trusted=1".to_string());
+        // Also copy what nixpkgs marks as "build locally" (unit files, wrappers …).
+        // Otherwise it is rebuilt although the finished result is on the medium.
+        args.push("--option".to_string());
+        args.push("always-allow-substitutes".to_string());
+        args.push("true".to_string());
     }
 
     args
@@ -1218,6 +1226,31 @@ mod tests {
         assert!(!args.contains(&"vexel-os/nixos-hardware".to_string()));
 
         let _ = fs::remove_dir_all(&fake_inputs);
+    }
+
+    #[test]
+    fn offline_install_copies_from_the_live_store_only() {
+        let option = |args: &[String], name: &str| {
+            args.windows(3)
+                .find(|w| w[0] == "--option" && w[1] == name)
+                .map(|w| w[2].clone())
+        };
+        let mut plan = InstallPlan {
+            offline_mode: true,
+            ..Default::default()
+        };
+        let args = build_nixos_install_args(&plan, Path::new("/nonexistent"));
+        assert_eq!(
+            option(&args, "substituters").as_deref(),
+            Some("auto?trusted=1")
+        );
+        assert_eq!(
+            option(&args, "always-allow-substitutes").as_deref(),
+            Some("true")
+        );
+        plan.offline_mode = false;
+        let args = build_nixos_install_args(&plan, Path::new("/nonexistent"));
+        assert_eq!(option(&args, "substituters"), None);
     }
 
     #[test]
