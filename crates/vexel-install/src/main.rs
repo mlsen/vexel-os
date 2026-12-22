@@ -424,8 +424,13 @@ impl InstallerApp {
             HitAction::RescanHardware => {
                 let prev_disk = self.wizard.plan.disk_device.clone();
                 let prev_wifi = std::mem::take(&mut self.wizard.probe.wifi_networks);
+                let was_online = self.wizard.probe.network_online;
                 self.wizard.probe = SystemProbe::detect();
                 self.wizard.probe.wifi_networks = prev_wifi;
+                // Follow a connection that came or went; a choice made by hand stays.
+                if self.wizard.probe.network_online != was_online {
+                    self.wizard.plan.offline_mode = was_online && self.wizard.probe.offline_ready;
+                }
                 self.wizard.plan.gpu_prime = self.wizard.probe.gpu_prime.clone();
                 self.start_wifi_scan();
                 self.wizard.selected_disk_idx = self

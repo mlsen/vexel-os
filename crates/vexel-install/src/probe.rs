@@ -1,6 +1,9 @@
 use std::fs;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -916,7 +919,33 @@ fn iface_is_up(iface: &str) -> bool {
     matches!(state.trim(), "up" | "unknown")
 }
 
+/// Whether an online installation can work. A default route alone says little: behind a
+/// captive portal or a router without a line, the installer called itself online and then
+/// failed to download, after the disk had been erased.
 fn detect_network_online() -> bool {
+    has_default_route() && reaches("cache.nixos.org:443", Duration::from_secs(3))
+}
+
+/// A TCP connection to `host_port` within `timeout`. On threads, because the name lookup has
+/// no timeout and can block for much longer without a name server; one per address, so that
+/// a broken IPv6 route does not use up the time for IPv4.
+fn reaches(host_port: &'static str, timeout: Duration) -> bool {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for addr in host_port.to_socket_addrs().into_iter().flatten() {
+            let tx = tx.clone();
+            std::thread::spawn(move || {
+                if TcpStream::connect_timeout(&addr, timeout).is_ok() {
+                    let _ = tx.send(());
+                }
+            });
+        }
+    });
+    // Fails early once every attempt has given up.
+    rx.recv_timeout(timeout).is_ok()
+}
+
+fn has_default_route() -> bool {
     if let Ok(routes) = fs::read_to_string("/proc/net/route") {
         for line in routes.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
@@ -1462,6 +1491,14 @@ pub fn connect_wifi_network(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_or_unresolvable_target_is_not_reached_in_time() {
+        let start = std::time::Instant::now();
+        assert!(!reaches("127.0.0.1:1", Duration::from_secs(2)));
+        assert!(!reaches("no-such-host.invalid:443", Duration::from_secs(1)));
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
 
     #[test]
     fn matches_nixos_hardware_profiles_from_dmi() {

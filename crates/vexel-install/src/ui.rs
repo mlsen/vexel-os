@@ -4339,7 +4339,14 @@ pub fn render_installer(
                             "Hardware & Theme",
                             format!(
                                 "GPU: {}{} · Laptop: {} · Theme: {}",
-                                state.plan.gpu.label(),
+                                // "Auto (Generic / Mesa)" -> "Auto": with the note the theme did not fit.
+                                state
+                                    .plan
+                                    .gpu
+                                    .label()
+                                    .split(" (")
+                                    .next()
+                                    .unwrap_or_default(),
                                 // Hybrid machine: the integrated GPU drives the screens.
                                 match state.plan.prime_offload().map(|p| p.integrated) {
                                     Some(GpuVendor::Amd) => " + PRIME (AMD)",
