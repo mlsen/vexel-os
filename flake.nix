@@ -145,9 +145,12 @@
             export XKB_CONFIG_ROOT="${pkgs.xkeyboard_config}/share/X11/xkb"
           '';
 
+          # The launcher entry of the installer is kept outside share/applications: the
+          # package is part of every installed system (greeter), where "Install VEXEL OS"
+          # has no business in the start menu. The live ISO installs it from here.
           postFixup = ''
-            mkdir -p $out/share/applications
-            cat > $out/share/applications/vexel-install.desktop <<EOF
+            mkdir -p $out/share/vexel-os
+            cat > $out/share/vexel-os/vexel-install.desktop <<EOF
             [Desktop Entry]
             Name=Install VEXEL OS
             Name[de]=VEXEL OS installieren

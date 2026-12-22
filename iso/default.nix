@@ -13,6 +13,11 @@ let
     path = nixpkgs.outPath;
   };
   vexelTools = self.packages.${system}.vexel-os-tools;
+  # "Install VEXEL OS" in the start menu: only on the live medium, see flake.nix.
+  installerDesktopEntry = pkgs.runCommand "vexel-install-desktop-entry" { } ''
+    install -Dm644 ${vexelTools}/share/vexel-os/vexel-install.desktop \
+      $out/share/applications/vexel-install.desktop
+  '';
   crane = vexel-de.inputs.crane;
 
   # System layer of the live session (/etc/vexel/vexel.kdl): only what differs
@@ -220,6 +225,7 @@ in
 
   environment.systemPackages = [
     vexelTools
+    installerDesktopEntry
     diskoPkg
   ] ++ (with pkgs; [
     parted
