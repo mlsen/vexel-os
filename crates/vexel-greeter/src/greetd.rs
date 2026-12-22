@@ -131,6 +131,25 @@ impl Denial {
             _ => Denial::WrongPassword,
         }
     }
+
+    /// Whether the password had been accepted when the login was turned down:
+    /// PAM checks the account (`pam_acct_mgmt`: expired, not permitted) only
+    /// after `pam_authenticate` went through. Anything before that must not be
+    /// told apart on screen for a typed user name, see [`typed_user_name`].
+    fn after_authentication(description: &str) -> bool {
+        description.trim_start().starts_with("pam_acct_mgmt")
+    }
+}
+
+/// The login name from the "other user" field, as it is handed to greetd: what
+/// was typed, without the blanks around it. `None` for nothing, for control
+/// characters and for more than any name service accepts. Deliberately no
+/// further rules: LDAP and AD names (`user@realm`, `DOMAIN\user`) are not
+/// POSIX account names, and whether a name exists is for PAM to say.
+pub fn typed_user_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    (!name.is_empty() && name.chars().count() <= 255 && !name.chars().any(char::is_control))
+        .then(|| name.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +160,8 @@ pub enum AuthOutcome {
     Denied {
         reason: Denial,
         pam_message: Option<String>,
+        /// The password was right; the account itself may not log in.
+        authenticated: bool,
     },
     /// Anything else: greetd unreachable, session could not be started, …
     Failed(String),
@@ -312,6 +333,7 @@ pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
                     return AuthOutcome::Denied {
                         reason: Denial::from_greetd_description(&description),
                         pam_message: last_pam_msg.take(),
+                        authenticated: Denial::after_authentication(&description),
                     };
                 }
                 let msg = if !description.trim().is_empty() {
@@ -781,7 +803,106 @@ mod tests {
             AuthOutcome::Denied {
                 reason: Denial::WrongPassword,
                 pam_message: None,
+                authenticated: false,
             }
+        );
+    }
+
+    /// Plays greetd for one login attempt: asks for the password, then turns the
+    /// login down with `description`.
+    fn denied_login(tag: &str, username: &str, description: &'static str) -> AuthOutcome {
+        let sock_path =
+            std::env::temp_dir().join(format!("vexel-greetd-{tag}-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let expected = username.to_string();
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let create: GreetdRequest = read_frame(&mut conn).unwrap();
+            assert_eq!(create, GreetdRequest::CreateSession { username: expected });
+            write_frame(
+                &mut conn,
+                &GreetdResponse::AuthMessage {
+                    auth_message_type: AuthMessageType::Secret,
+                    auth_message: "Password:".into(),
+                },
+            )
+            .unwrap();
+            let _: GreetdRequest = read_frame(&mut conn).unwrap();
+            write_frame(
+                &mut conn,
+                &GreetdResponse::Error {
+                    error_type: ErrorType::AuthError,
+                    description: description.into(),
+                },
+            )
+            .unwrap();
+            let cancel: GreetdRequest = read_frame(&mut conn).unwrap();
+            assert_eq!(cancel, GreetdRequest::CancelSession);
+            write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+        });
+        let outcome = authenticate_and_start(&sock_path, username, "pw", &["vexel-wm".into()], &[]);
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+        outcome
+    }
+
+    #[test]
+    fn unknown_user_and_wrong_password_end_the_same_way() {
+        // pam_unix asks for the password of an account that does not exist as
+        // well; greetd then reports USER_UNKNOWN (or AUTH_ERR, depending on the
+        // stack). Both must come out exactly like a wrong password.
+        let wrong_password =
+            denied_login("typed-wrong", "svc-backup", "pam_authenticate: AUTH_ERR");
+        let unknown_user = denied_login(
+            "typed-unknown",
+            "no-such-user",
+            "pam_authenticate: USER_UNKNOWN",
+        );
+        assert_eq!(unknown_user, wrong_password);
+        assert_eq!(
+            unknown_user,
+            AuthOutcome::Denied {
+                reason: Denial::WrongPassword,
+                pam_message: None,
+                authenticated: false,
+            }
+        );
+        // A name with a realm is passed on as typed.
+        assert_eq!(
+            denied_login(
+                "typed-realm",
+                "anna@example.org",
+                "pam_authenticate: AUTH_ERR"
+            ),
+            wrong_password
+        );
+        // Turned down after the password was accepted: that may be said.
+        assert_eq!(
+            denied_login("typed-expired", "svc-backup", "pam_acct_mgmt: ACCT_EXPIRED"),
+            AuthOutcome::Denied {
+                reason: Denial::AccountExpired,
+                pam_message: None,
+                authenticated: true,
+            }
+        );
+    }
+
+    #[test]
+    fn typed_user_names_are_trimmed_and_otherwise_left_alone() {
+        assert_eq!(typed_user_name("  root "), Some("root".into()));
+        assert_eq!(
+            typed_user_name("anna@example.org"),
+            Some("anna@example.org".into())
+        );
+        assert_eq!(typed_user_name("CORP\\anna"), Some("CORP\\anna".into()));
+        assert_eq!(typed_user_name(""), None);
+        assert_eq!(typed_user_name("   "), None);
+        assert_eq!(typed_user_name("an\na"), None);
+        assert_eq!(typed_user_name(&"x".repeat(256)), None);
+        assert_eq!(
+            typed_user_name(&"x".repeat(255)).map(|n| n.len()),
+            Some(255)
         );
     }
 
@@ -829,6 +950,7 @@ mod tests {
             AuthOutcome::Denied {
                 reason: Denial::TooManyTries,
                 pam_message: Some("The account is locked due to 3 failed logins.".into()),
+                authenticated: false,
             }
         );
         assert_eq!(

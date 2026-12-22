@@ -46,8 +46,8 @@ use wayland_client::{
 
 use crate::greetd::{
     authenticate_and_start_with_info, current_hostname, discover_users, discover_wayland_sessions,
-    save_last_username, user_has_enrolled_fingerprints, AuthOutcome, AuthProgress, Denial,
-    PowerAction, UserAccount, WaylandSession,
+    save_last_username, typed_user_name, user_has_enrolled_fingerprints, AuthOutcome, AuthProgress,
+    Denial, PowerAction, UserAccount, WaylandSession,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -129,6 +129,10 @@ enum HoverTarget {
     UserNext,
     SessionBtn,
     Power(PowerAction),
+    /// "Other user": the fields of a login by typed name, and the way there.
+    UsernameField,
+    PasswordField,
+    OtherUserLink,
 }
 
 struct GreeterSurface {
@@ -150,6 +154,9 @@ struct GreeterSurface {
     user_next_rect: Option<UiRect>,
     session_btn_rect: Option<UiRect>,
     power_rects: Vec<(PowerAction, UiRect)>,
+    username_field_rect: Option<UiRect>,
+    password_field_rect: Option<UiRect>,
+    other_user_link_rect: Option<UiRect>,
 }
 
 struct GreeterApp {
@@ -168,7 +175,14 @@ struct GreeterApp {
     demo_password: Option<String>,
 
     users: Vec<UserAccount>,
+    /// An index into `users`, or `users.len()` for "other user": the login by a
+    /// typed name, for accounts the list does not show (hidden, system, LDAP).
     selected_user: usize,
+    username_input: TextInput,
+    /// "Other user" only: the name field has the keyboard, not the password.
+    name_field_focused: bool,
+    /// The attempt in flight (or just answered) used a typed name.
+    login_with_typed_name: bool,
     sessions: Vec<WaylandSession>,
     selected_session: usize,
 
@@ -209,6 +223,51 @@ impl GreeterApp {
             .starts_with("de")
     }
 
+    fn other_user_selected(&self) -> bool {
+        self.selected_user >= self.users.len()
+    }
+
+    /// The field the keyboard types into.
+    fn focused_input_mut(&mut self) -> &mut TextInput {
+        if self.other_user_selected() && self.name_field_focused {
+            &mut self.username_input
+        } else {
+            &mut self.password_input
+        }
+    }
+
+    /// Selects a known user or (`users.len()`) "other user" with empty fields.
+    fn select_user_slot(&mut self, slot: usize, focus_name: bool) {
+        let slot = slot.min(self.users.len());
+        if slot != self.selected_user {
+            self.password_input.clear();
+            self.username_input.clear();
+            self.error_msg.clear();
+            self.info_msg.clear();
+        }
+        self.selected_user = slot;
+        self.name_field_focused = slot >= self.users.len() && focus_name;
+        self.confirm_power = None;
+        self.refresh_fprint_hint();
+        self.mark_primary_dirty();
+    }
+
+    /// Moves the keyboard between the two fields of "other user".
+    fn focus_name_field(&mut self, name: bool) {
+        if self.other_user_selected() && self.name_field_focused != name {
+            self.name_field_focused = name;
+            self.key_repeater.clear();
+            self.mark_primary_dirty();
+        }
+    }
+
+    fn show_error(&mut self, msg: String) {
+        self.error_msg = msg;
+        self.error_until = Some(Instant::now() + Duration::from_secs(5));
+        self.error_shake_start = Some(Instant::now());
+        self.mark_primary_dirty();
+    }
+
     fn current_user(&self) -> (&str, &str) {
         if let Some(u) = self.users.get(self.selected_user) {
             (&u.username, &u.display_name)
@@ -238,23 +297,44 @@ impl GreeterApp {
         }
     }
 
+    /// The arrows next to the name: through the known users and "other user".
     fn cycle_user(&mut self, delta: isize) {
-        if self.users.len() <= 1 || self.checking {
+        if self.users.is_empty() || self.checking {
             return;
         }
-        let n = self.users.len() as isize;
-        self.selected_user = ((self.selected_user as isize + delta).rem_euclid(n)) as usize;
-        self.password_input.clear();
-        self.error_msg.clear();
-        self.info_msg.clear();
-        self.refresh_fprint_hint();
-        self.mark_primary_dirty();
+        let n = self.users.len() as isize + 1;
+        let slot = ((self.selected_user as isize + delta).rem_euclid(n)) as usize;
+        self.select_user_slot(slot, true);
+    }
+
+    /// Tab and Shift+Tab: like the arrows, with the two fields of "other user" as
+    /// stops of their own (see [`tab_stop`]).
+    fn tab(&mut self, reverse: bool) {
+        if self.checking {
+            return;
+        }
+        let (slot, focus_name) = tab_stop(
+            self.users.len(),
+            self.selected_user,
+            self.name_field_focused,
+            reverse,
+        );
+        if slot == self.selected_user {
+            self.focus_name_field(focus_name);
+        } else {
+            self.select_user_slot(slot, focus_name);
+        }
     }
 
     /// fprintd may need D-Bus activation (and up to the 25 s D-Bus timeout when it
     /// hangs), so the lookup never runs on the UI thread.
     fn refresh_fprint_hint(&mut self) {
         self.user_has_fprint = false;
+        if self.other_user_selected() {
+            // Never looked up for a typed name: the hint would tell which names exist.
+            self.fprint_rx = None;
+            return;
+        }
         let (uname, _) = self.current_user();
         let uname = uname.to_string();
         let (tx, rx) = mpsc::channel();
@@ -343,6 +423,9 @@ impl GreeterApp {
             user_next_rect: None,
             session_btn_rect: None,
             power_rects: Vec::new(),
+            username_field_rect: None,
+            password_field_rect: None,
+            other_user_link_rect: None,
         });
     }
 
@@ -350,8 +433,22 @@ impl GreeterApp {
         if self.checking {
             return;
         }
-        let (username, _) = self.current_user();
-        let username = username.to_string();
+        let typed_name = self.other_user_selected();
+        let username = if typed_name {
+            match typed_user_name(self.username_input.text()) {
+                Some(name) => name,
+                None => {
+                    self.name_field_focused = true;
+                    self.show_error(vexel_i18n::t("greeter.err_username_missing"));
+                    return;
+                }
+            }
+        } else {
+            self.current_user().0.to_string()
+        };
+        self.login_with_typed_name = typed_name;
+        // After a failed attempt the password is what gets typed again.
+        self.name_field_focused = false;
         let session_cmd = self.current_session().cmd.clone();
         let mut password = self.password_input.text().to_string();
         self.password_input.clear();
@@ -395,6 +492,7 @@ impl GreeterApp {
                         AuthOutcome::Denied {
                             reason: Denial::WrongPassword,
                             pam_message: None,
+                            authenticated: false,
                         }
                     }
                 } else {
@@ -412,7 +510,9 @@ impl GreeterApp {
                 std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
                 drop(password);
 
-                if res == AuthOutcome::Started {
+                // Only names the list shows are remembered: the next start opens on
+                // the last listed user, and a hidden account stays hidden.
+                if res == AuthOutcome::Started && !typed_name {
                     save_last_username(&username);
                 }
                 let _ = tx.send(AuthProgress::Done(res));
@@ -571,6 +671,9 @@ impl GreeterApp {
         let mut user_prev_rect = None;
         let mut user_next_rect = None;
         let mut session_btn_rect = None;
+        let mut username_field_rect = None;
+        let mut password_field_rect = None;
+        let mut other_user_link_rect = None;
         let mut power_rects = Vec::new();
 
         // Top-right status pills: Battery + Keyboard Layout switcher
@@ -747,11 +850,16 @@ impl GreeterApp {
             let av_y = card_y + 20.0 * scale;
             canvas.fill_rounded_rect(av_x, av_y, av_d, av_d, av_d * 0.5, c_accent);
 
-            let initials: String = username
-                .chars()
-                .take(2)
-                .collect::<String>()
-                .to_ascii_uppercase();
+            let other_user = self.other_user_selected();
+            let initials: String = if other_user {
+                "?".into()
+            } else {
+                username
+                    .chars()
+                    .take(2)
+                    .collect::<String>()
+                    .to_ascii_uppercase()
+            };
             self.text_engine.draw_text(
                 &mut canvas,
                 &initials,
@@ -772,12 +880,19 @@ impl GreeterApp {
             // User selector row (< Display Name > when multiple users exist)
             let name_y = av_y + av_d + 10.0 * scale;
             let name_h = 26.0 * scale;
-            if self.users.len() > 1 {
+            // (With "other user" as one more entry, a single known user suffices.)
+            if !self.users.is_empty() {
                 let arrow_w = 28.0 * scale;
-                let prev_r = UiRect::new(card_x + 24.0 * scale, name_y, arrow_w, name_h);
+                // Next to the name field of "other user" the arrows sit a bit lower.
+                let arrow_y = if other_user {
+                    name_y + 6.0 * scale
+                } else {
+                    name_y
+                };
+                let prev_r = UiRect::new(card_x + 24.0 * scale, arrow_y, arrow_w, name_h);
                 let next_r = UiRect::new(
                     card_x + card_w - 24.0 * scale - arrow_w,
-                    name_y,
+                    arrow_y,
                     arrow_w,
                     name_h,
                 );
@@ -813,40 +928,65 @@ impl GreeterApp {
                 user_next_rect = Some(next_r);
             }
 
-            self.text_engine.draw_text_ellipsized(
-                &mut canvas,
-                &display_name,
-                (card_x + 58.0 * scale) as i32,
-                name_y as i32,
-                (card_w - 116.0 * scale) as i32,
-                name_h as i32,
-                TextStyle {
-                    font_family: ui_font,
-                    size: 16.0 * scale,
-                    bold: true,
-                    color: c_text,
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
+            if other_user {
+                // The name is typed instead of picked.
+                self.username_input.focused = self.name_field_focused && !self.checking;
+                let name_r = UiRect::new(
+                    card_x + 58.0 * scale,
+                    name_y + 2.0 * scale,
+                    card_w - 116.0 * scale,
+                    34.0 * scale,
+                );
+                let _ = self.username_input.render(
+                    &mut canvas,
+                    &mut self.text_engine,
+                    name_r.x,
+                    name_r.y,
+                    name_r.w,
+                    name_r.h,
+                    scale,
+                    &self.theme,
+                    &vexel_i18n::t("greeter.username_placeholder"),
+                    13.5 * scale,
+                    None,
+                );
+                username_field_rect = Some(name_r);
+            } else {
+                self.text_engine.draw_text_ellipsized(
+                    &mut canvas,
+                    &display_name,
+                    (card_x + 58.0 * scale) as i32,
+                    name_y as i32,
+                    (card_w - 116.0 * scale) as i32,
+                    name_h as i32,
+                    TextStyle {
+                        font_family: ui_font,
+                        size: 16.0 * scale,
+                        bold: true,
+                        color: c_text,
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
 
-            let sub = format!("{username}@{}", self.hostname);
-            self.text_engine.draw_text(
-                &mut canvas,
-                &sub,
-                (card_x + 20.0 * scale) as i32,
-                (name_y + 25.0 * scale) as i32,
-                (card_w - 40.0 * scale) as i32,
-                (18.0 * scale) as i32,
-                TextStyle {
-                    font_family: mono_font,
-                    monospace: true,
-                    size: 11.0 * scale,
-                    color: c_muted,
-                    align: TextAlign::Center,
-                    ..Default::default()
-                },
-            );
+                let sub = format!("{username}@{}", self.hostname);
+                self.text_engine.draw_text(
+                    &mut canvas,
+                    &sub,
+                    (card_x + 20.0 * scale) as i32,
+                    (name_y + 25.0 * scale) as i32,
+                    (card_w - 40.0 * scale) as i32,
+                    (18.0 * scale) as i32,
+                    TextStyle {
+                        font_family: mono_font,
+                        monospace: true,
+                        size: 11.0 * scale,
+                        color: c_muted,
+                        align: TextAlign::Center,
+                        ..Default::default()
+                    },
+                );
+            }
 
             // Password field
             let inp_x = card_x + 24.0 * scale;
@@ -912,6 +1052,8 @@ impl GreeterApp {
                 } else {
                     None
                 };
+                self.password_input.focused = !(other_user && self.name_field_focused);
+                password_field_rect = Some(UiRect::new(inp_x, inp_y, inp_w, inp_h));
                 let draw_res = self.password_input.render(
                     &mut canvas,
                     &mut self.text_engine,
@@ -1080,6 +1222,57 @@ impl GreeterApp {
                 );
             }
 
+            // Below the card: the way to a login by typed name, and back. Without
+            // known users "other user" is all there is.
+            if !self.users.is_empty() {
+                let link_lbl = vexel_i18n::t(if other_user {
+                    "greeter.back_to_users"
+                } else {
+                    "greeter.other_user_link"
+                });
+                let link_style = TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * scale,
+                    color: if self.hovered == Some(HoverTarget::OtherUserLink) {
+                        c_text
+                    } else {
+                        c_text_sec
+                    },
+                    align: TextAlign::Center,
+                    ..Default::default()
+                };
+                let link_w = (self.text_engine.measure_width(&link_lbl, link_style) + 28.0 * scale)
+                    .min(card_w);
+                let link_r = UiRect::new(
+                    (w - link_w) * 0.5,
+                    card_y + card_h + 10.0 * scale,
+                    link_w,
+                    26.0 * scale,
+                );
+                canvas.fill_rounded_rect(
+                    link_r.x,
+                    link_r.y,
+                    link_r.w,
+                    link_r.h,
+                    6.0 * scale,
+                    if self.hovered == Some(HoverTarget::OtherUserLink) {
+                        c_surface_alt.with_alpha(235)
+                    } else {
+                        c_surface.with_alpha(205)
+                    },
+                );
+                self.text_engine.draw_text(
+                    &mut canvas,
+                    &link_lbl,
+                    link_r.x as i32,
+                    link_r.y as i32,
+                    link_r.w as i32,
+                    link_r.h as i32,
+                    link_style,
+                );
+                other_user_link_rect = Some(link_r);
+            }
+
             // Bottom-right Power Actions bar (Suspend / Reboot / Power Off)
             let p_h = 30.0 * scale;
             let p_y = h - p_h - 18.0 * scale;
@@ -1168,6 +1361,9 @@ impl GreeterApp {
         surf_slot.user_next_rect = user_next_rect;
         surf_slot.session_btn_rect = session_btn_rect;
         surf_slot.power_rects = power_rects;
+        surf_slot.username_field_rect = username_field_rect;
+        surf_slot.password_field_rect = password_field_rect;
+        surf_slot.other_user_link_rect = other_user_link_rect;
 
         let stride = (phys_w * 4) as i32;
         if let Ok((buffer, shm_slice)) = surf_slot.pool.create_buffer(
@@ -1225,6 +1421,15 @@ impl GreeterApp {
         for &(action, rect) in &s.power_rects {
             if rect.contains(px, py) {
                 return Some(HoverTarget::Power(action));
+            }
+        }
+        for (rect, target) in [
+            (s.username_field_rect, HoverTarget::UsernameField),
+            (s.password_field_rect, HoverTarget::PasswordField),
+            (s.other_user_link_rect, HoverTarget::OtherUserLink),
+        ] {
+            if rect.is_some_and(|r| r.contains(px, py)) {
+                return Some(target);
             }
         }
         None
@@ -1413,9 +1618,25 @@ impl KeyboardHandler for GreeterApp {
         }
         if matches!(event.keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
             let reverse = self.modifiers.shift || event.keysym == Keysym::ISO_Left_Tab;
-            self.cycle_user(if reverse { -1 } else { 1 });
+            self.key_repeater.clear();
+            self.tab(reverse);
             return;
         }
+        let other_user = self.other_user_selected();
+        if other_user {
+            match event.keysym {
+                // Up and down move between the name and the password.
+                Keysym::Up => return self.focus_name_field(true),
+                Keysym::Down => return self.focus_name_field(false),
+                // Esc leaves "other user" for the list, if there is one.
+                Keysym::Escape if !self.users.is_empty() => {
+                    self.key_repeater.clear();
+                    return self.select_user_slot(0, false);
+                }
+                _ => {}
+            }
+        }
+        let in_name_field = other_user && self.name_field_focused;
         let key = match event.keysym {
             Keysym::Return | Keysym::KP_Enter => InputKey::Return,
             Keysym::Escape => InputKey::Escape,
@@ -1431,19 +1652,32 @@ impl KeyboardHandler for GreeterApp {
                 .map(InputKey::Char)
                 .unwrap_or(InputKey::Other),
         };
-        match self.password_input.handle_key(
-            key,
-            event.utf8.as_deref(),
+        let (ctrl, shift, alt) = (
             self.modifiers.ctrl,
             self.modifiers.shift,
             self.modifiers.alt,
-        ) {
+        );
+        match self
+            .focused_input_mut()
+            .handle_key(key, event.utf8.as_deref(), ctrl, shift, alt)
+        {
+            // Enter in the name field goes on to the password; a missing name is
+            // reported by the login itself.
+            TextInputEvent::Submitted if in_name_field => {
+                self.key_repeater.clear();
+                if typed_user_name(self.username_input.text()).is_some() {
+                    self.focus_name_field(false);
+                } else {
+                    self.submit_login();
+                }
+            }
             TextInputEvent::Submitted => {
                 self.key_repeater.clear();
                 self.submit_login();
             }
             TextInputEvent::Cancelled => {
                 self.key_repeater.clear();
+                self.username_input.clear();
                 self.password_input.clear();
                 self.error_msg.clear();
                 self.confirm_power = None;
@@ -1569,6 +1803,20 @@ impl PointerHandler for GreeterApp {
                     Some(HoverTarget::UserNext) => self.cycle_user(1),
                     Some(HoverTarget::SessionBtn) => self.cycle_session(),
                     Some(HoverTarget::Power(action)) => self.trigger_power(action),
+                    Some(HoverTarget::UsernameField) if !self.checking => {
+                        self.focus_name_field(true)
+                    }
+                    Some(HoverTarget::PasswordField) if !self.checking => {
+                        self.focus_name_field(false)
+                    }
+                    Some(HoverTarget::OtherUserLink) if !self.checking => {
+                        let slot = if self.other_user_selected() {
+                            0
+                        } else {
+                            self.users.len()
+                        };
+                        self.select_user_slot(slot, true);
+                    }
                     _ => {
                         if self.confirm_power.take().is_some() {
                             self.mark_primary_dirty();
@@ -1687,6 +1935,44 @@ fn denial_message(reason: Denial, german: bool) -> &'static str {
     }
 }
 
+/// What a turned-down login says on screen. For a typed name nothing may tell
+/// whether the account exists: an unknown name, a wrong password and a locked
+/// account read the same, and no PAM module's own text is shown (pam_faillock
+/// and others only speak up for accounts that exist). Once the password was
+/// accepted there is nothing left to give away.
+fn denial_text(
+    reason: Denial,
+    pam_message: Option<String>,
+    authenticated: bool,
+    typed_name: bool,
+    german: bool,
+) -> String {
+    if typed_name && !authenticated {
+        return vexel_i18n::t("greeter.err_credentials");
+    }
+    pam_message.unwrap_or_else(|| denial_message(reason, german).into())
+}
+
+/// Where Tab (or Shift+Tab) leads: `(slot, name field focused)`. The stops are
+/// the known users, then the name field and the password field of "other user"
+/// (slot `known`), wrapping around.
+fn tab_stop(known: usize, slot: usize, name_focused: bool, reverse: bool) -> (usize, bool) {
+    let stops = known + 2;
+    let pos = if slot < known {
+        slot
+    } else if name_focused {
+        known
+    } else {
+        known + 1
+    };
+    let next = if reverse {
+        (pos + stops - 1) % stops
+    } else {
+        (pos + 1) % stops
+    };
+    (next.min(known), next == known)
+}
+
 fn current_clock_strings() -> (String, String) {
     let mut now: libc::time_t = 0;
     unsafe { libc::time(&mut now) };
@@ -1773,6 +2059,8 @@ fn main() {
     let theme = load_theme(cli.theme.as_deref());
     let (clock_hm, clock_date) = current_clock_strings();
     let users = discover_users();
+    // Nobody to list (LDAP-only machine, hidden accounts): the name is typed.
+    let name_field_focused = users.is_empty();
     let sessions = discover_wayland_sessions(cli.session_cmd.as_deref());
     let greetd_sock = std::env::var_os("GREETD_SOCK").map(PathBuf::from);
 
@@ -1793,6 +2081,9 @@ fn main() {
 
         users,
         selected_user: 0,
+        username_input: TextInput::new(),
+        name_field_focused,
+        login_with_typed_name: false,
         sessions,
         selected_session: 0,
 
@@ -1854,7 +2145,7 @@ fn main() {
                     _ => InputKey::Other,
                 };
                 if matches!(
-                    app.password_input
+                    app.focused_input_mut()
                         .handle_key(key, utf8.as_deref(), false, false, false),
                     TextInputEvent::Changed
                 ) {
@@ -1934,9 +2225,15 @@ fn main() {
                     AuthOutcome::Denied {
                         reason,
                         pam_message,
+                        authenticated,
                     } => {
-                        app.error_msg = pam_message
-                            .unwrap_or_else(|| denial_message(reason, app.is_german()).into());
+                        app.error_msg = denial_text(
+                            reason,
+                            pam_message,
+                            authenticated,
+                            app.login_with_typed_name,
+                            app.is_german(),
+                        );
                         app.error_until = Some(Instant::now() + Duration::from_secs(5));
                         app.error_shake_start = Some(Instant::now());
                         app.mark_primary_dirty();
@@ -2028,6 +2325,106 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_walks_known_users_then_both_fields_of_other_user() {
+        // Two known users (slots 0 and 1), "other user" is slot 2.
+        let forward = |slot, name| tab_stop(2, slot, name, false);
+        assert_eq!(forward(0, false), (1, false));
+        assert_eq!(forward(1, false), (2, true), "into the name field");
+        assert_eq!(forward(2, true), (2, false), "name -> password");
+        assert_eq!(forward(2, false), (0, false), "and around");
+        let back = |slot, name| tab_stop(2, slot, name, true);
+        assert_eq!(back(0, false), (2, false));
+        assert_eq!(back(2, false), (2, true), "password -> name");
+        assert_eq!(back(2, true), (1, false));
+
+        // Nobody listed: Tab only switches between the two fields.
+        assert_eq!(tab_stop(0, 0, true, false), (0, false));
+        assert_eq!(tab_stop(0, 0, false, false), (0, true));
+        assert_eq!(tab_stop(0, 0, true, true), (0, false));
+    }
+
+    #[test]
+    fn a_typed_name_never_learns_whether_the_account_exists() {
+        vexel_i18n::init_with_config(Some("en"));
+        let generic = vexel_i18n::t("greeter.err_credentials");
+        assert_ne!(
+            generic, "greeter.err_credentials",
+            "the text is in the catalog"
+        );
+
+        // Unknown account, wrong password, locked account with pam_faillock's
+        // notice, too many tries: one and the same text.
+        let cases = [
+            (Denial::WrongPassword, None),
+            (
+                Denial::WrongPassword,
+                Some("The account is locked due to 3 failed logins.".to_string()),
+            ),
+            (Denial::TooManyTries, None),
+            (Denial::NotPermitted, None),
+        ];
+        for (reason, pam_message) in cases {
+            assert_eq!(
+                denial_text(reason, pam_message.clone(), false, true, false),
+                generic,
+                "{reason:?} / {pam_message:?}"
+            );
+        }
+
+        // The password was right: now the account's state may be named.
+        assert_eq!(
+            denial_text(Denial::AccountExpired, None, true, true, false),
+            "This account has expired"
+        );
+
+        // A user picked from the list keeps the specific texts.
+        assert_eq!(
+            denial_text(Denial::WrongPassword, None, false, false, false),
+            "Incorrect password"
+        );
+        assert_eq!(
+            denial_text(
+                Denial::TooManyTries,
+                Some("The account is locked due to 3 failed logins.".into()),
+                false,
+                false,
+                false
+            ),
+            "The account is locked due to 3 failed logins."
+        );
+    }
+
+    /// See the test of the same name in vexel-install: a vexel-de older than this
+    /// code must fail here instead of showing raw keys on the login screen.
+    #[test]
+    fn every_i18n_key_used_here_is_in_the_catalog() {
+        let needle = format!("\"{}.", "greeter");
+        let mut keys = std::collections::BTreeSet::new();
+        for src in [include_str!("main.rs"), include_str!("greetd.rs")] {
+            for (at, _) in src.match_indices(&needle) {
+                let rest = &src[at + 1..];
+                let key = &rest[..rest.find('"').unwrap_or(0)];
+                if !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._".contains(c))
+                {
+                    keys.insert(key);
+                }
+            }
+        }
+        assert!(!keys.is_empty(), "the scan found no keys at all");
+        let missing: Vec<&str> = keys
+            .into_iter()
+            .filter(|key| vexel_i18n::t_en(key) == *key)
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "not in vexel-i18n's en.toml: {missing:?}"
+        );
+    }
 
     #[test]
     fn embedded_fallback_theme_parses_cleanly() {
