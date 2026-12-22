@@ -192,6 +192,9 @@ in
       nvme-cli
       htop
       file
+      # pdfinfo/pdftoppm/pdftotext: VEXEL View, the default PDF viewer, runs them from
+      # PATH. vexel-de's module only references poppler from its thumbnailer script.
+      poppler-utils
     ]);
   };
 }
