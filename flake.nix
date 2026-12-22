@@ -23,9 +23,14 @@
       url = "github:NixOS/nixos-hardware";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    # VEXEL Mail (mail, calendar, contacts): part of the desktop profile.
+    vexel-mail = {
+      url = "github:mlsen/vexel-mail";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
-  outputs = { self, nixpkgs, vexel-de, disko, nixos-hardware }:
+  outputs = { self, nixpkgs, vexel-de, disko, nixos-hardware, vexel-mail }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -270,10 +275,10 @@
 
       nixosModules = {
         default = import ./modules/default.nix {
-          inherit self vexel-de disko nixos-hardware;
+          inherit self vexel-de disko nixos-hardware vexel-mail;
         };
         vexel-os = import ./modules/default.nix {
-          inherit self vexel-de disko nixos-hardware;
+          inherit self vexel-de disko nixos-hardware vexel-mail;
         };
       };
 
@@ -289,7 +294,7 @@
         system = "x86_64-linux";
         modules = [
           (import ./iso/default.nix {
-            inherit self nixpkgs vexel-de disko nixos-hardware;
+            inherit self nixpkgs vexel-de disko nixos-hardware vexel-mail;
             offline = true;
             devSsh = false;
           })
@@ -301,7 +306,7 @@
         system = "x86_64-linux";
         modules = [
           (import ./iso/default.nix {
-            inherit self nixpkgs vexel-de disko nixos-hardware;
+            inherit self nixpkgs vexel-de disko nixos-hardware vexel-mail;
             offline = false;
             devSsh = false;
           })
@@ -313,7 +318,7 @@
         system = "x86_64-linux";
         modules = [
           (import ./iso/default.nix {
-            inherit self nixpkgs vexel-de disko nixos-hardware;
+            inherit self nixpkgs vexel-de disko nixos-hardware vexel-mail;
             offline = true;
             devSsh = true;
             squashfsCompression = "zstd -Xcompression-level 6";

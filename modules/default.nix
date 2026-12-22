@@ -1,8 +1,9 @@
-{ self, vexel-de, disko, nixos-hardware }:
+{ self, vexel-de, disko, nixos-hardware, vexel-mail }:
 { config, lib, pkgs, ... }:
 {
   imports = [
     vexel-de.nixosModules.vexel
+    vexel-mail.nixosModules.default
     disko.nixosModules.disko
     ./base.nix
     ./branding.nix
@@ -268,6 +269,12 @@
           default = false;
           description = "Enable Flatpak support for sandboxed third-party desktop applications.";
         };
+
+        mail = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = "Install VEXEL Mail (mail, calendar and contacts) with its background service for notifications and reminders.";
+        };
       };
 
       dev = {
@@ -316,7 +323,7 @@
 
   config = lib.mkIf config.vexelOs.enable {
     _module.args.vexelOsInputs = {
-      inherit self vexel-de disko nixos-hardware;
+      inherit self vexel-de disko nixos-hardware vexel-mail;
     };
   };
 }

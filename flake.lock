@@ -76,7 +76,8 @@
         "disko": "disko",
         "nixos-hardware": "nixos-hardware",
         "nixpkgs": "nixpkgs",
-        "vexel-de": "vexel-de"
+        "vexel-de": "vexel-de",
+        "vexel-mail": "vexel-mail"
       }
     },
     "vexel-de": {
@@ -87,16 +88,36 @@
         ]
       },
       "locked": {
-        "lastModified": 1797700209,
-        "narHash": "sha256-xNRUSvYL5CNsKnof1QDklg+yrtJm1hRQgyJkR2l6wmc=",
+        "lastModified": 1797919232,
+        "narHash": "sha256-FjBIP0cMMiicHNSrYB8641xJ27bA1IO58fHmKDhTrpw=",
         "owner": "mlsen",
         "repo": "vexel-de",
-        "rev": "3d73bbe46aebdc8f9a414cf14fab1bdf4fb8fd59",
+        "rev": "9ba9928328e1e30ba06f88ced0eb93cab63905e8",
         "type": "github"
       },
       "original": {
         "owner": "mlsen",
         "repo": "vexel-de",
+        "type": "github"
+      }
+    },
+    "vexel-mail": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797920016,
+        "narHash": "sha256-BqzDGOIlujzmoVZkeYOxQ9ELmaLPc75nxp+A8sMExvE=",
+        "owner": "mlsen",
+        "repo": "vexel-mail",
+        "rev": "528675bd22ee5e64101e03d217dd0f7211e28892",
+        "type": "github"
+      },
+      "original": {
+        "owner": "mlsen",
+        "repo": "vexel-mail",
         "type": "github"
       }
     }

@@ -8,6 +8,10 @@ in
 
     services.flatpak.enable = lib.mkIf cfg.profiles.desktop.flatpak (lib.mkDefault true);
 
+    # Mail, calendar and contacts; also the default for mailto: links. Its daemon idles
+    # until an account is set up.
+    programs.vexel-mail.enable = lib.mkIf cfg.profiles.desktop.mail (lib.mkDefault true);
+
     # Audio/video open in mpv (shipped below). vexel-de's module only covers its own apps
     # (Files, View incl. PDF, Edit); mkDefault so users can still pick another player.
     xdg.mime.defaultApplications = lib.genAttrs [

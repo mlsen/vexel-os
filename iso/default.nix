@@ -1,4 +1,4 @@
-{ self, nixpkgs, vexel-de, disko, nixos-hardware
+{ self, nixpkgs, vexel-de, disko, nixos-hardware, vexel-mail
 , offline ? true
 , devSsh ? false
 , squashfsCompression ? "zstd -Xcompression-level 15"
@@ -70,6 +70,7 @@ let
       vexel-os = "${self}";
       disko = "${disko}";
       nixos-hardware = "${nixos-hardware}";
+      vexel-mail = "${vexel-mail}";
     };
   });
 in
@@ -103,6 +104,7 @@ in
       self
       disko
       nixos-hardware
+      vexel-mail
     ] ++ offlineBuildTools);
   };
 
@@ -153,6 +155,7 @@ in
       "vexel-os/offline-inputs/vexel-os".source = self;
       "vexel-os/offline-inputs/disko".source = disko;
       "vexel-os/offline-inputs/nixos-hardware".source = nixos-hardware;
+      "vexel-os/offline-inputs/vexel-mail".source = vexel-mail;
       "vexel-os/offline-inputs/flake.lock".source = ../flake.lock;
       "vexel-os/offline-manifest.json".source = offlineManifest;
     })
