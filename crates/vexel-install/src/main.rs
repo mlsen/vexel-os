@@ -334,13 +334,10 @@ impl InstallerApp {
                 self.wizard.log_scroll = 0;
 
                 let plan = self.wizard.plan.clone();
+                // The password fields are wiped once the installation has succeeded (see
+                // RunnerEvent::Finished): after a failure they are needed for the retry.
                 let user_pw = self.wizard.user_pass_input.text().to_string();
                 let luks_pw = self.wizard.luks_pass_input.text().to_string();
-                // Wipe UI password buffers immediately after handing them to the installer thread
-                self.wizard.user_pass_input.clear();
-                self.wizard.user_pass_confirm_input.clear();
-                self.wizard.luks_pass_input.clear();
-                self.wizard.luks_confirm_input.clear();
                 let offline_dir = self.wizard.probe.offline_inputs_dir.clone();
                 spawn_installation(plan, user_pw, luks_pw, offline_dir, None, tx);
                 self.dirty = true;
@@ -867,6 +864,11 @@ impl KeyboardHandler for InstallerApp {
         }
 
         if matches!(event.keysym, Keysym::Return | Keysym::KP_Enter) && !self.wizard.installing {
+            // Enter in the Wi-Fi password field connects; it must not skip to the next step.
+            if self.wizard.active_field == Some(ActiveField::WifiPass) {
+                self.handle_action(HitAction::ConnectWifi);
+                return;
+            }
             match self.wizard.step {
                 WizardStep::Welcome => {
                     self.handle_action(HitAction::WelcomeInstall);
@@ -1352,8 +1354,14 @@ fn main() {
                         }
                         RunnerEvent::Finished(res) => {
                             app.wizard.installing = false;
-                            if let Err(err) = res {
-                                app.wizard.install_error = Some(err);
+                            match res {
+                                Ok(()) => {
+                                    app.wizard.user_pass_input.clear();
+                                    app.wizard.user_pass_confirm_input.clear();
+                                    app.wizard.luks_pass_input.clear();
+                                    app.wizard.luks_confirm_input.clear();
+                                }
+                                Err(err) => app.wizard.install_error = Some(err),
                             }
                             runner_done = true;
                             app.dirty = true;

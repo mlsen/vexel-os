@@ -260,6 +260,21 @@ pub fn build_disko_args_and_env(
     (args, extra_env)
 }
 
+/// Whether `/proc/self/mounts` lists a mount at `dir` or anywhere below it.
+fn mounted_at_or_below(dir: &str) -> bool {
+    fs::read_to_string("/proc/self/mounts")
+        .map(|mounts| mounts_at_or_below(&mounts, dir))
+        .unwrap_or(false)
+}
+
+fn mounts_at_or_below(proc_mounts: &str, dir: &str) -> bool {
+    let below = format!("{}/", dir.trim_end_matches('/'));
+    proc_mounts
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .any(|mp| mp == dir || mp.starts_with(&below))
+}
+
 fn running_as_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
@@ -506,6 +521,16 @@ fn run_installation_blocking(
             fs::write(&staging_disko, &staging_disko_content)
                 .map_err(|e| format!("failed to write {}: {e}", staging_disko.display()))?;
 
+            // Last-moment safety net: /dev names are handed out in detection order, so
+            // make sure the path still is the disk the user confirmed and not the
+            // medium the live system runs from.
+            let disks_now = crate::probe::detect_disks()?;
+            crate::probe::verify_target_disk(
+                &disks_now,
+                plan.disk_device.trim(),
+                plan.disk_identity.as_ref(),
+            )?;
+
             // Step 1: Partition, format & mount target disk with disko
             let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
             let (disko_args, disko_env) =
@@ -529,6 +554,14 @@ fn run_installation_blocking(
         } => {
             drop(luks_passphrase);
             let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
+            // A previous attempt that failed half-way leaves the target mounted below
+            // /mnt; the safety check below would then refuse every retry.
+            if mounted_at_or_below("/mnt") {
+                let _ = tx.send(RunnerEvent::Log(
+                    "Unmounting what an earlier attempt left below /mnt…".into(),
+                ));
+                let _ = stream_command(tx, "umount", &["-R".into(), "/mnt".into()], &[], true);
+            }
             // Last-moment safety net: re-read both partitions from the kernel and refuse
             // anything that looks like Windows, BitLocker, LUKS or a mounted filesystem,
             // even if the UI state was stale.
@@ -652,10 +685,17 @@ fn run_installation_blocking(
                 }
             }
             stream_command(tx, "mkdir", &["-p".into(), "/mnt/boot".into()], &[], true)?;
+            // umask=0077 as in the whole-disk layout: nixos-generate-config carries the
+            // mask over, so the boot loader's random seed is not world-readable.
             stream_command(
                 tx,
                 "mount",
-                &[esp_partition.clone(), "/mnt/boot".into()],
+                &[
+                    "-o".into(),
+                    "umask=0077".into(),
+                    esp_partition.clone(),
+                    "/mnt/boot".into(),
+                ],
                 &[],
                 true,
             )?;
@@ -783,6 +823,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_leftover_mounts_of_a_failed_attempt() {
+        let mounts = "\
+/dev/nvme0n1p5 /mnt btrfs rw,noatime,subvol=/@ 0 0
+/dev/nvme0n1p1 /mnt/boot vfat rw 0 0
+tmpfs /mnt2 tmpfs rw 0 0
+";
+        assert!(mounts_at_or_below(mounts, "/mnt"));
+        assert!(mounts_at_or_below(
+            "/dev/sda1 /mnt/boot vfat rw 0 0\n",
+            "/mnt"
+        ));
+        assert!(!mounts_at_or_below("tmpfs /mnt2 tmpfs rw 0 0\n", "/mnt"));
+        assert!(!mounts_at_or_below("", "/mnt"));
     }
 
     #[test]

@@ -3,10 +3,12 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::probe::GpuVendor;
+use crate::probe::{DiskIdentity, GpuVendor};
 
 pub const DEFAULT_STATE_VERSION: &str = "26.11";
 pub const DEFAULT_LUKS_KEYFILE: &str = "/tmp/vexel-luks.key";
+/// Btrfs mount options of the dual-boot layout, as Nix list items (same as the runner uses).
+const BTRFS_MOUNT_OPTS: &str = "\"compress=zstd\" \"noatime\"";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileTag {
@@ -256,6 +258,9 @@ pub struct InstallPlan {
     pub theme: String,
 
     pub disk_device: String,
+    /// What the user saw when picking `disk_device` (size, model, serial). The runner
+    /// compares it with the kernel's view right before anything is erased.
+    pub disk_identity: Option<DiskIdentity>,
     pub partition_mode: PartitionMode,
     pub filesystem: FilesystemChoice,
     pub encrypt_luks: bool,
@@ -294,6 +299,7 @@ impl Default for InstallPlan {
             theme: "catppuccin-frappe".into(),
 
             disk_device: "/dev/nvme0n1".into(),
+            disk_identity: None,
             partition_mode: PartitionMode::EraseDisk,
             filesystem: FilesystemChoice::Btrfs,
             encrypt_luks: false,
@@ -380,52 +386,168 @@ impl GeneratedConfig {
     }
 }
 
-pub fn validate_hostname(raw: &str) -> Result<(), String> {
+fn msg(de: bool, german: &str, english: &str) -> String {
+    if de { german } else { english }.to_string()
+}
+
+pub fn validate_hostname(raw: &str, de: bool) -> Result<(), String> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 63 {
-        return Err("Hostname must be 1–63 characters.".into());
+        return Err(msg(
+            de,
+            "Der Computername muss 1–63 Zeichen lang sein.",
+            "Hostname must be 1–63 characters.",
+        ));
     }
     if s.starts_with('-') || s.ends_with('-') {
-        return Err("Hostname cannot start or end with '-'.".into());
+        return Err(msg(
+            de,
+            "Der Computername darf nicht mit „-“ beginnen oder enden.",
+            "Hostname cannot start or end with '-'.",
+        ));
     }
     if !s
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(
-            "Hostname may only contain lowercase letters (a-z), digits (0-9), and '-'.".into(),
-        );
+        return Err(msg(
+            de,
+            "Der Computername darf nur Kleinbuchstaben (a–z), Ziffern (0–9) und „-“ enthalten.",
+            "Hostname may only contain lowercase letters (a-z), digits (0-9), and '-'.",
+        ));
     }
     Ok(())
 }
 
-pub fn validate_username(raw: &str) -> Result<(), String> {
+/// Accounts and groups NixOS creates itself on a VEXEL OS system (all profiles and
+/// optional services). A login of the same name makes the system configuration fail
+/// to evaluate, which the user would only learn after the disk has been erased.
+const RESERVED_USERNAMES: &[&str] = &[
+    "root",
+    "greeter",
+    "nobody",
+    "nixos",
+    "daemon",
+    "adm",
+    "audio",
+    "avahi",
+    "cdrom",
+    "clock",
+    "colord",
+    "cups",
+    "dialout",
+    "disk",
+    "flatpak",
+    "floppy",
+    "fwupd-refresh",
+    "gamemode",
+    "input",
+    "keys",
+    "kmem",
+    "kvm",
+    "lp",
+    "lpadmin",
+    "mandb",
+    "messagebus",
+    "networkmanager",
+    "nixbld",
+    "nm-iodine",
+    "nm-openvpn",
+    "nogroup",
+    "nscd",
+    "pipewire",
+    "podman",
+    "polkituser",
+    "render",
+    "resolvconf",
+    "rpc",
+    "rtkit",
+    "sgx",
+    "shadow",
+    "sshd",
+    "tape",
+    "tss",
+    "tty",
+    "users",
+    "utmp",
+    "uucp",
+    "video",
+    "wheel",
+    "wpa_supplicant",
+];
+
+pub fn validate_username(raw: &str, de: bool) -> Result<(), String> {
     let s = raw.trim();
     if s.is_empty() || s.len() > 32 {
-        return Err("Username must be 1–32 characters.".into());
+        return Err(msg(
+            de,
+            "Der Benutzername muss 1–32 Zeichen lang sein.",
+            "Username must be 1–32 characters.",
+        ));
     }
     let bytes = s.as_bytes();
     if !(bytes[0].is_ascii_lowercase() || bytes[0] == b'_') {
-        return Err("Username must start with a lowercase letter (a-z) or '_'.".into());
+        return Err(msg(
+            de,
+            "Der Benutzername muss mit einem Kleinbuchstaben (a–z) oder „_“ beginnen.",
+            "Username must start with a lowercase letter (a-z) or '_'.",
+        ));
     }
     if !bytes
         .iter()
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
     {
-        return Err("Username may only contain a-z, 0-9, '_', and '-'.".into());
+        return Err(msg(
+            de,
+            "Der Benutzername darf nur a–z, 0–9, „_“ und „-“ enthalten.",
+            "Username may only contain a-z, 0-9, '_', and '-'.",
+        ));
     }
-    if matches!(s, "root" | "greeter" | "nobody" | "nixos" | "daemon") {
-        return Err(format!("Username '{s}' is reserved by the system."));
+    if RESERVED_USERNAMES.contains(&s) || s.starts_with("nixbld") || s.starts_with("systemd-") {
+        return Err(if de {
+            format!("Der Benutzername „{s}“ ist vom System reserviert.")
+        } else {
+            format!("Username '{s}' is reserved by the system.")
+        });
     }
     Ok(())
 }
 
-pub fn validate_password_pair(password: &str, confirm: &str) -> Result<(), String> {
+/// The full name becomes the account's GECOS field: NixOS rejects ':' and line
+/// breaks there, and the configuration would fail to build after the disk was erased.
+pub fn validate_full_name(raw: &str, de: bool) -> Result<(), String> {
+    let s = raw.trim();
+    if s.chars().count() > 100 {
+        return Err(msg(
+            de,
+            "Der vollständige Name darf höchstens 100 Zeichen lang sein.",
+            "Full name must be at most 100 characters.",
+        ));
+    }
+    if s.contains(':') || s.chars().any(char::is_control) {
+        return Err(msg(
+            de,
+            "Der vollständige Name darf keinen Doppelpunkt und keine Steuerzeichen enthalten.",
+            "Full name must not contain a colon or control characters.",
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_password_pair(password: &str, confirm: &str, de: bool) -> Result<(), String> {
     if password.len() < 4 {
-        return Err("Password must be at least 4 characters.".into());
+        return Err(msg(
+            de,
+            "Das Passwort muss mindestens 4 Zeichen lang sein.",
+            "Password must be at least 4 characters.",
+        ));
     }
     if password != confirm {
-        return Err("Passwords do not match.".into());
+        return Err(msg(
+            de,
+            "Die Passwörter stimmen nicht überein.",
+            "Passwords do not match.",
+        ));
     }
     Ok(())
 }
@@ -508,8 +630,9 @@ fn run_hasher(program: &str, args: &[&str], secret: &str) -> Result<String, Stri
 }
 
 pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
-    validate_hostname(&plan.host_name)?;
-    validate_username(&plan.username)?;
+    validate_hostname(&plan.host_name, false)?;
+    validate_username(&plan.username, false)?;
+    validate_full_name(&plan.full_name, false)?;
     match &plan.partition_mode {
         PartitionMode::EraseDisk => validate_device_path(&plan.disk_device)?,
         PartitionMode::ExistingPartitions {
@@ -699,9 +822,35 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
     // Dual-boot: show the systemd-boot menu so Windows can be picked, and keep few
     // generations because the ESP is shared with Windows.
     let dual_boot_block = if use_disko {
-        ""
+        String::new()
     } else {
-        "\n  boot.loader.timeout = 5;\n  boot.loader.systemd-boot.configurationLimit = 5;\n"
+        // nixos-generate-config records the device and subvolume of each mount but not
+        // its options, so compression and noatime (which disko.nix carries in the
+        // whole-disk layout) have to be stated here.
+        let mounts: &[(&str, &str)] = match (plan.filesystem, plan.enable_hibernation) {
+            (FilesystemChoice::Btrfs, true) => &[
+                ("/", BTRFS_MOUNT_OPTS),
+                ("/home", BTRFS_MOUNT_OPTS),
+                ("/nix", BTRFS_MOUNT_OPTS),
+                ("/var/log", BTRFS_MOUNT_OPTS),
+                ("/swap", "\"noatime\""),
+            ],
+            (FilesystemChoice::Btrfs, false) => &[
+                ("/", BTRFS_MOUNT_OPTS),
+                ("/home", BTRFS_MOUNT_OPTS),
+                ("/nix", BTRFS_MOUNT_OPTS),
+                ("/var/log", BTRFS_MOUNT_OPTS),
+            ],
+            (FilesystemChoice::Ext4, _) => &[("/", "\"noatime\"")],
+        };
+        let fs_opts = mounts
+            .iter()
+            .map(|(mp, opts)| format!("  fileSystems.\"{mp}\".options = [ {opts} ];\n"))
+            .collect::<String>();
+        format!(
+            "\n  boot.loader.timeout = 5;\n  boot.loader.systemd-boot.configurationLimit = 5;\n\n  \
+             # Mount options (hardware-configuration.nix only knows device and subvolume).\n{fs_opts}"
+        )
     };
 
     let configuration_nix = format!(
@@ -942,15 +1091,35 @@ mod tests {
 
     #[test]
     fn validates_hostnames_usernames_and_devices() {
-        assert!(validate_hostname("thinkpad-t590").is_ok());
-        assert!(validate_hostname("-bad").is_err());
-        assert!(validate_hostname("BadUpper").is_err());
+        assert!(validate_hostname("thinkpad-t590", false).is_ok());
+        assert!(validate_hostname("-bad", false).is_err());
+        assert!(validate_hostname("BadUpper", false).is_err());
 
-        assert!(validate_username("ml").is_ok());
-        assert!(validate_username("dev_01").is_ok());
-        assert!(validate_username("root").is_err());
-        assert!(validate_username("greeter").is_err());
-        assert!(validate_username("1bad").is_err());
+        assert!(validate_username("ml", false).is_ok());
+        assert!(validate_username("dev_01", false).is_ok());
+        assert!(validate_username("root", false).is_err());
+        assert!(validate_username("greeter", false).is_err());
+        assert!(validate_username("1bad", false).is_err());
+        // Names NixOS already uses for its own accounts and groups
+        for taken in [
+            "avahi",
+            "cups",
+            "wheel",
+            "users",
+            "nixbld7",
+            "systemd-oom",
+            "tss",
+        ] {
+            assert!(validate_username(taken, false).is_err(), "{taken}");
+        }
+        assert!(validate_username("admin", false).is_ok());
+        // German is the primary UI language
+        assert!(validate_username("root", true)
+            .unwrap_err()
+            .contains("reserviert"));
+        assert!(validate_password_pair("abc", "abc", true)
+            .unwrap_err()
+            .contains("mindestens"));
 
         assert!(validate_device_path("/dev/nvme0n1").is_ok());
         assert!(validate_device_path("/dev/sda; rm -rf /").is_err());
@@ -963,6 +1132,77 @@ mod tests {
             escape_nix_str(r#"foo "bar" ${baz} \qux"#),
             r#"foo \"bar\" \${baz} \\qux"#
         );
+    }
+
+    #[test]
+    fn user_input_cannot_break_out_of_nix_strings() {
+        // Free text reaches the configuration only through the full name.
+        let hostile = r#"Eve "${builtins.abort "x"}" \ ''${y}"#;
+        let plan = InstallPlan {
+            username: "eve".into(),
+            full_name: hostile.into(),
+            ..Default::default()
+        };
+        let cfg = generate_config(&plan).unwrap();
+        assert!(cfg
+            .configuration_nix
+            .contains(r#"description = "Eve \"\${builtins.abort \"x\"}\" \\ ''\${y}";"#));
+
+        // ':' and line breaks are not valid in a GECOS field: NixOS refuses to evaluate.
+        for bad in ["Max: Admin", "Max\nMustermann", "Max\tM"] {
+            let plan = InstallPlan {
+                username: "max".into(),
+                full_name: bad.into(),
+                ..Default::default()
+            };
+            assert!(generate_config(&plan).is_err(), "{bad:?}");
+        }
+        assert!(validate_full_name("Zoë Müller-Lüdenscheidt, Dr.", true).is_ok());
+
+        // Host and user names are restricted to characters that need no escaping.
+        for bad in ["a\"b", "a${b}", "a\\b", "a\nb", "a b"] {
+            assert!(validate_hostname(bad, false).is_err(), "{bad:?}");
+            assert!(validate_username(bad, false).is_err(), "{bad:?}");
+        }
+        assert_eq!(escape_nix_str("a\nb\rc\td"), "a\\nbc\\td");
+        assert_eq!(escape_nix_str("$${x} $x"), "$\\${x} $x");
+    }
+
+    #[test]
+    fn dual_boot_states_the_mount_options_generate_config_drops() {
+        let dual = |fs, hib| InstallPlan {
+            username: "ml".into(),
+            filesystem: fs,
+            enable_hibernation: hib,
+            partition_mode: PartitionMode::ExistingPartitions {
+                esp_partition: "/dev/nvme0n1p1".into(),
+                root_partition: "/dev/nvme0n1p5".into(),
+            },
+            ..Default::default()
+        };
+        let cfg = generate_config(&dual(FilesystemChoice::Btrfs, true)).unwrap();
+        for mp in ["/", "/home", "/nix", "/var/log"] {
+            assert!(cfg.configuration_nix.contains(&format!(
+                "fileSystems.\"{mp}\".options = [ \"compress=zstd\" \"noatime\" ];"
+            )));
+        }
+        assert!(cfg
+            .configuration_nix
+            .contains("fileSystems.\"/swap\".options = [ \"noatime\" ];"));
+
+        let ext4 = generate_config(&dual(FilesystemChoice::Ext4, true)).unwrap();
+        assert!(ext4
+            .configuration_nix
+            .contains("fileSystems.\"/\".options = [ \"noatime\" ];"));
+        assert!(!ext4.configuration_nix.contains("fileSystems.\"/home\""));
+
+        // The whole-disk layout gets its options from disko.nix.
+        let erase = generate_config(&InstallPlan {
+            username: "ml".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!erase.configuration_nix.contains("fileSystems."));
     }
 
     #[test]

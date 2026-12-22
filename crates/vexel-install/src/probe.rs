@@ -48,11 +48,22 @@ pub struct PartitionInfo {
     pub is_mapper: bool,
 }
 
+/// What tells one disk from another independently of its `/dev` name, which the
+/// kernel hands out in detection order (a USB disk plugged in later can take over
+/// `/dev/sdb`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskIdentity {
+    pub size_bytes: u64,
+    pub model: String,
+    pub serial: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiskInfo {
     pub name: String,
     pub path: String,
     pub model: String,
+    pub serial: String,
     pub size_bytes: u64,
     pub transport: String,
     pub removable: bool,
@@ -61,6 +72,14 @@ pub struct DiskInfo {
 }
 
 impl DiskInfo {
+    pub fn identity(&self) -> DiskIdentity {
+        DiskIdentity {
+            size_bytes: self.size_bytes,
+            model: self.model.clone(),
+            serial: self.serial.clone(),
+        }
+    }
+
     pub fn display_title(&self) -> String {
         if self.model.is_empty() {
             self.path.clone()
@@ -179,6 +198,8 @@ struct LsblkDevice {
     #[serde(default)]
     size: Option<serde_json::Value>,
     model: Option<String>,
+    #[serde(default)]
+    serial: Option<String>,
     tran: Option<String>,
     #[serde(default)]
     rm: Option<serde_json::Value>,
@@ -313,6 +334,7 @@ pub fn parse_lsblk_json(json: &str) -> Result<Vec<DiskInfo>, String> {
             .clone()
             .unwrap_or_else(|| format!("/dev/{}", dev.name));
         let model = dev.model.as_deref().unwrap_or("").trim().to_string();
+        let serial = dev.serial.as_deref().unwrap_or("").trim().to_string();
         let transport = dev.tran.as_deref().unwrap_or("").trim().to_string();
         let removable = parse_bool_val(dev.rm.as_ref());
         let is_boot_medium = device_tree_has_protected_mount(&dev);
@@ -323,6 +345,7 @@ pub fn parse_lsblk_json(json: &str) -> Result<Vec<DiskInfo>, String> {
             name: dev.name,
             path,
             model,
+            serial,
             size_bytes,
             transport,
             removable,
@@ -347,7 +370,7 @@ pub fn detect_disks() -> Result<Vec<DiskInfo>, String> {
             "--json",
             "--bytes",
             "--output",
-            "NAME,PATH,SIZE,MODEL,TRAN,RM,RO,TYPE,MOUNTPOINTS,FSTYPE,LABEL,PARTTYPE",
+            "NAME,PATH,SIZE,MODEL,SERIAL,TRAN,RM,RO,TYPE,MOUNTPOINTS,FSTYPE,LABEL,PARTTYPE",
         ])
         .output()
         .map_err(|e| format!("failed to run lsblk: {e}"))?;
@@ -359,6 +382,53 @@ pub fn detect_disks() -> Result<Vec<DiskInfo>, String> {
         ));
     }
     parse_lsblk_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Last check before a whole disk is erased: `path` must still be the disk the user
+/// confirmed (same size, model and serial number) and must not carry the running
+/// system. `disks` is a fresh [`detect_disks`] result.
+pub fn verify_target_disk(
+    disks: &[DiskInfo],
+    path: &str,
+    expected: Option<&DiskIdentity>,
+) -> Result<(), String> {
+    let Some(disk) = disks.iter().find(|d| d.path == path) else {
+        return Err(format!(
+            "Refusing to erase {path}: the disk is no longer present."
+        ));
+    };
+    if disk.is_boot_medium {
+        return Err(format!(
+            "Refusing to erase {path}: it holds the running system (boot medium)."
+        ));
+    }
+    if let Some(want) = expected {
+        let now = disk.identity();
+        if now != *want {
+            let describe = |id: &DiskIdentity| {
+                format!(
+                    "{} {}{}",
+                    if id.model.is_empty() {
+                        "disk"
+                    } else {
+                        id.model.as_str()
+                    },
+                    format_bytes(id.size_bytes),
+                    if id.serial.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", serial {}", id.serial)
+                    }
+                )
+            };
+            return Err(format!(
+                "Refusing to erase {path}: it is now a different disk ({}) than the one selected ({}). Re-scan and select the target again.",
+                describe(&now),
+                describe(want)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// GPT type GUID of an EFI System Partition.
@@ -1334,6 +1404,44 @@ mod tests {
         assert_eq!(disks[1].path, "/dev/sda");
         assert!(disks[1].is_boot_medium);
         assert!(disks[1].removable);
+    }
+
+    #[test]
+    fn target_disk_is_verified_by_identity_not_by_device_name() {
+        let sample = |sdb_serial: &str, sdb_size: u64| {
+            format!(
+                r#"{{"blockdevices": [
+                  {{"name": "sda", "path": "/dev/sda", "size": 16000000000, "model": "Live USB",
+                    "serial": "LIVE1", "tran": "usb", "rm": true, "type": "disk",
+                    "children": [{{"name": "sda1", "path": "/dev/sda1", "size": 4000000000,
+                      "type": "part", "fstype": "iso9660", "mountpoints": ["/iso"]}}]}},
+                  {{"name": "sdb", "path": "/dev/sdb", "size": {sdb_size}, "model": "Samsung SSD 870",
+                    "serial": "{sdb_serial}", "tran": "sata", "rm": false, "type": "disk"}}
+                ]}}"#
+            )
+        };
+        let disks = parse_lsblk_json(&sample("S5Y1", 500107862016)).unwrap();
+        let picked = disks.iter().find(|d| d.path == "/dev/sdb").unwrap();
+        assert_eq!(picked.serial, "S5Y1");
+        let want = picked.identity();
+
+        assert!(verify_target_disk(&disks, "/dev/sdb", Some(&want)).is_ok());
+        // Without a recorded identity (CLI) the presence and boot-medium checks still apply.
+        assert!(verify_target_disk(&disks, "/dev/sdb", None).is_ok());
+        assert!(verify_target_disk(&disks, "/dev/sda", None)
+            .unwrap_err()
+            .contains("boot medium"));
+        assert!(verify_target_disk(&disks, "/dev/sdc", Some(&want))
+            .unwrap_err()
+            .contains("no longer present"));
+
+        // Another disk took over the name: same model, different serial / other size.
+        let swapped = parse_lsblk_json(&sample("OTHER", 500107862016)).unwrap();
+        assert!(verify_target_disk(&swapped, "/dev/sdb", Some(&want))
+            .unwrap_err()
+            .contains("different disk"));
+        let resized = parse_lsblk_json(&sample("S5Y1", 250059350016)).unwrap();
+        assert!(verify_target_disk(&resized, "/dev/sdb", Some(&want)).is_err());
     }
 
     #[test]

@@ -7,12 +7,13 @@ use vexel_ui::{
 };
 
 use crate::generator::{
-    generate_config, validate_device_path, validate_hostname, validate_password_pair,
-    validate_username, FilesystemChoice, InstallPlan, PartitionMode, OPTIONAL_APPS,
+    generate_config, validate_device_path, validate_full_name, validate_hostname,
+    validate_password_pair, validate_username, FilesystemChoice, InstallPlan, PartitionMode,
+    OPTIONAL_APPS,
 };
 use crate::probe::{
     esp_partition_blocker, format_bytes, root_partition_blocker, GpuVendor, PartitionBlocker,
-    PartitionInfo, SystemProbe,
+    PartitionInfo, SystemProbe, MIN_DUALBOOT_ROOT_BYTES,
 };
 use crate::runner::InstallPhase;
 
@@ -468,13 +469,45 @@ impl WizardState {
         if let Some(idx) = self.selected_disk_idx {
             if let Some(d) = self.probe.disks.get(idx) {
                 self.plan.disk_device = d.path.clone();
+                self.plan.disk_identity = Some(d.identity());
             } else {
                 self.selected_disk_idx = None;
                 self.plan.disk_device.clear();
+                self.plan.disk_identity = None;
             }
         } else {
             self.plan.disk_device.clear();
+            self.plan.disk_identity = None;
         }
+    }
+
+    /// The system needs [`MIN_DUALBOOT_ROOT_BYTES`]; a hibernation swap file comes on
+    /// top. It is only created on first boot, so a target that is too small would
+    /// install fine and then run full.
+    fn validate_target_size(&self, target_bytes: u64) -> Result<(), String> {
+        const MIB: u64 = 1024 * 1024;
+        let swap_bytes = if self.plan.enable_hibernation {
+            u64::from(self.plan.swap_size_mb.max(2048)) * MIB
+        } else {
+            0
+        };
+        if target_bytes >= MIN_DUALBOOT_ROOT_BYTES.saturating_add(swap_bytes) {
+            return Ok(());
+        }
+        let have = format_bytes(target_bytes);
+        let need = format_bytes(MIN_DUALBOOT_ROOT_BYTES);
+        Err(if swap_bytes > 0 {
+            let swap = format_bytes(swap_bytes);
+            if self.german {
+                format!("Ziel zu klein ({have}): Der Ruhezustand braucht {swap} Swap-Datei zusätzlich zu {need} fürs System.")
+            } else {
+                format!("Target too small ({have}): hibernation needs a {swap} swap file on top of {need} for the system.")
+            }
+        } else if self.german {
+            format!("Das Ziel ({have}) ist zu klein: VEXEL OS braucht mindestens {need}.")
+        } else {
+            format!("The target ({have}) is too small: VEXEL OS needs at least {need}.")
+        })
     }
 
     pub fn focus_field(&mut self, target: Option<ActiveField>) {
@@ -771,6 +804,7 @@ impl WizardState {
             if let Some(b) = root_partition_blocker(root) {
                 return Err(format!("{}: {}", root.path, b.label(self.german)));
             }
+            self.validate_target_size(root.size_bytes)?;
             if !dual_confirm_matches(self.dual_confirm_input.text(), root) {
                 return Err(if self.german {
                     format!(
@@ -808,8 +842,13 @@ impl WizardState {
             });
         }
         validate_device_path(&d.path)?;
+        self.validate_target_size(d.size_bytes)?;
         if self.plan.encrypt_luks {
-            validate_password_pair(self.luks_pass_input.text(), self.luks_confirm_input.text())?;
+            validate_password_pair(
+                self.luks_pass_input.text(),
+                self.luks_confirm_input.text(),
+                self.german,
+            )?;
         }
         Ok(())
     }
@@ -818,15 +857,7 @@ impl WizardState {
         self.sync_inputs_to_plan();
         match self.step {
             WizardStep::Disk => self.validate_disk_selection(),
-            WizardStep::User => {
-                validate_hostname(&self.plan.host_name)?;
-                validate_username(&self.plan.username)?;
-                validate_password_pair(
-                    self.user_pass_input.text(),
-                    self.user_pass_confirm_input.text(),
-                )?;
-                Ok(())
-            }
+            WizardStep::User => self.validate_user_step(),
             _ => Ok(()),
         }
     }
@@ -843,13 +874,42 @@ impl WizardState {
             });
         }
         self.validate_disk_selection()?;
-        validate_hostname(&self.plan.host_name)?;
-        validate_username(&self.plan.username)?;
+        self.validate_user_step()?;
+        if self.offline_needs_internet() {
+            return Err(if self.german {
+                "Offline nicht möglich: Zusatzprofile, Einzelpakete und der NVIDIA-Treiber brauchen Internet. Bitte abwählen oder Netzwerk verbinden.".into()
+            } else {
+                "Not possible offline: extra profiles, individual packages and the NVIDIA driver need internet. Deselect them or connect to a network.".into()
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_user_step(&self) -> Result<(), String> {
+        validate_hostname(&self.plan.host_name, self.german)?;
+        validate_username(&self.plan.username, self.german)?;
+        validate_full_name(&self.plan.full_name, self.german)?;
         validate_password_pair(
             self.user_pass_input.text(),
             self.user_pass_confirm_input.text(),
-        )?;
-        Ok(())
+            self.german,
+        )
+    }
+
+    /// Only the Base Desktop closure is on the offline medium: anything beyond it has
+    /// to be downloaded, and without a network `nixos-install` would fail after the
+    /// target has already been erased.
+    pub fn offline_needs_internet(&self) -> bool {
+        self.plan.offline_mode
+            && (self.plan.profile_dev
+                || self.plan.profile_gaming
+                || self.plan.gpu == GpuVendor::Nvidia
+                || self.plan.extra_packages.iter().any(|attr| {
+                    !OPTIONAL_APPS
+                        .iter()
+                        .find(|a| a.attr == attr.as_str())
+                        .is_some_and(|a| a.is_included_in_plan(&self.plan))
+                }))
     }
 
     pub fn preview_text(&self) -> String {
@@ -1819,10 +1879,10 @@ pub fn render_installer(
             if state.probe.wifi_networks.is_empty() {
                 text_engine.draw_text(
                     canvas,
-                    if de {
-                        "Keine WLAN-Netzwerke gefunden (oder LAN bereits aktiv)."
-                    } else {
-                        "No Wi-Fi networks found (or Ethernet is already active)."
+                    match (state.wifi_status.as_deref(), de) {
+                        (Some(status), _) => status,
+                        (None, true) => "Keine WLAN-Netzwerke gefunden (oder LAN bereits aktiv).",
+                        (None, false) => "No Wi-Fi networks found (or Ethernet is already active).",
                     },
                     cx as i32,
                     y as i32,
@@ -3463,24 +3523,30 @@ pub fn render_installer(
                 y += 28.0 * scale;
 
                 if let Some(ref err) = state.install_error {
-                    let err_h = 38.0 * scale;
+                    let err_style = TextStyle {
+                        font_family: ui_font,
+                        size: 12.0 * scale,
+                        bold: true,
+                        color: c_err,
+                        align: TextAlign::Left,
+                        ..Default::default()
+                    };
+                    let err_w = (cw - 24.0 * scale) as i32;
+                    let text_h = text_engine
+                        .measure_wrapped_height(err, err_w, 1.25, err_style)
+                        .min((48.0 * scale) as i32);
+                    let err_h = (text_h as f32 + 20.0 * scale).max(38.0 * scale);
                     canvas.fill_rounded_rect(cx, y, cw, err_h, 8.0 * scale, c_err.with_alpha(38));
                     canvas.stroke_rounded_rect(cx, y, cw, err_h, 8.0 * scale, 1.0 * scale, c_err);
-                    text_engine.draw_text_ellipsized(
+                    text_engine.draw_text_wrapped(
                         canvas,
                         err,
                         (cx + 12.0 * scale) as i32,
-                        y as i32,
-                        (cw - 24.0 * scale) as i32,
-                        err_h as i32,
-                        TextStyle {
-                            font_family: ui_font,
-                            size: 12.0 * scale,
-                            bold: true,
-                            color: c_err,
-                            align: TextAlign::Left,
-                            ..Default::default()
-                        },
+                        (y + (err_h - text_h as f32) * 0.5) as i32,
+                        err_w,
+                        text_h,
+                        1.25,
+                        err_style,
                     );
                     y += err_h + 12.0 * scale;
                 }
@@ -3686,6 +3752,14 @@ pub fn render_installer(
                                 .unwrap_or_default()
                         )
                     });
+                    // Same wording as on the disk page (model, path, size): a bare
+                    // /dev name says little about which disk is about to be erased.
+                    let target_disk_desc = state
+                        .selected_disk_idx
+                        .and_then(|i| state.probe.disks.get(i))
+                        .filter(|d| d.path == state.plan.disk_device)
+                        .map(|d| format!("{}, {}", d.display_title(), format_bytes(d.size_bytes)))
+                        .unwrap_or_else(|| state.plan.disk_device.clone());
                     let warn_txt = match (&dual_parts, &root_desc) {
                         (Some(_), Some(root)) => {
                             if de {
@@ -3704,13 +3778,11 @@ pub fn render_installer(
                         (None, _) => {
                             if de {
                                 format!(
-                                    "ACHTUNG: Alle Daten auf {} werden vollständig gelöscht!",
-                                    state.plan.disk_device
+                                    "ACHTUNG: Alle Daten auf {target_disk_desc} werden vollständig gelöscht!"
                                 )
                             } else {
                                 format!(
-                                    "WARNING: All data on {} will be permanently erased!",
-                                    state.plan.disk_device
+                                    "WARNING: All data on {target_disk_desc} will be permanently erased!"
                                 )
                             }
                         }
@@ -3783,7 +3855,7 @@ pub fn render_installer(
                                 } else {
                                     "Target Disk"
                                 },
-                                state.plan.disk_device.clone(),
+                                target_disk_desc.clone(),
                             ),
                         },
                         (if de { "Dateisystem" } else { "Filesystem" }, fs_desc),
@@ -3794,10 +3866,20 @@ pub fn render_installer(
                                 "Host & User"
                             },
                             format!(
-                                "{} @ {} (Auto-Login: {})",
+                                "{} @ {} ({}: {})",
                                 state.plan.username,
                                 state.plan.host_name,
-                                if state.plan.auto_login { "On" } else { "Off" }
+                                if de {
+                                    "automatische Anmeldung"
+                                } else {
+                                    "auto-login"
+                                },
+                                match (state.plan.auto_login, de) {
+                                    (true, true) => "an",
+                                    (true, false) => "on",
+                                    (false, true) => "aus",
+                                    (false, false) => "off",
+                                }
                             ),
                         ),
                         (
@@ -3816,7 +3898,12 @@ pub fn render_installer(
                             format!(
                                 "GPU: {} · Laptop: {} · Theme: {}",
                                 state.plan.gpu.label(),
-                                state.plan.laptop,
+                                match (state.plan.laptop, de) {
+                                    (true, true) => "ja",
+                                    (true, false) => "yes",
+                                    (false, true) => "nein",
+                                    (false, false) => "no",
+                                },
                                 state.plan.theme
                             ),
                         ),
@@ -3895,21 +3982,29 @@ pub fn render_installer(
     canvas.fill_rect_fast(side_w as i32, fy as i32, (w - side_w) as i32, 1, c_border);
 
     if let Some(ref verr) = state.validation_error {
-        text_engine.draw_text_ellipsized(
+        // Up to three lines: these messages say why nothing happened, so they must
+        // not be cut off.
+        let verr_style = TextStyle {
+            font_family: ui_font,
+            size: 12.0 * scale,
+            bold: true,
+            color: c_err,
+            align: TextAlign::Left,
+            ..Default::default()
+        };
+        let verr_w = (cw - 290.0 * scale).max(120.0) as i32;
+        let verr_h = text_engine
+            .measure_wrapped_height(verr, verr_w, 1.25, verr_style)
+            .min((foot_h - 8.0 * scale) as i32);
+        text_engine.draw_text_wrapped(
             canvas,
             verr,
             cx as i32,
-            (fy + 16.0 * scale) as i32,
-            (cw - 260.0 * scale).max(120.0) as i32,
-            (30.0 * scale) as i32,
-            TextStyle {
-                font_family: ui_font,
-                size: 12.5 * scale,
-                bold: true,
-                color: c_err,
-                align: TextAlign::Left,
-                ..Default::default()
-            },
+            (fy + (foot_h - verr_h as f32) * 0.5) as i32,
+            verr_w,
+            verr_h,
+            1.25,
+            verr_style,
         );
     }
 
@@ -5103,6 +5198,7 @@ mod tests {
                     name: "nvme0n1".into(),
                     path: "/dev/nvme0n1".into(),
                     model: "Samsung 980 PRO".into(),
+                    serial: "S5GXNX0T123456".into(),
                     size_bytes: 512 * 1024 * 1024 * 1024,
                     transport: "nvme".into(),
                     removable: false,
@@ -5113,6 +5209,7 @@ mod tests {
                     name: "sda".into(),
                     path: "/dev/sda".into(),
                     model: "Live USB".into(),
+                    serial: String::new(),
                     size_bytes: 16 * 1024 * 1024 * 1024,
                     transport: "usb".into(),
                     removable: true,
@@ -5332,6 +5429,45 @@ mod tests {
         state.user_pass_input.set_text("");
         assert!(state.validate_all_before_install().is_err());
         state.user_pass_input.set_text("user-pass-123");
+
+        // The identity of the confirmed disk travels with the plan to the runner.
+        assert_eq!(
+            state.plan.disk_identity,
+            Some(state.probe.disks[0].identity())
+        );
+
+        // A target that cannot hold the system (plus the hibernation swap file) is refused
+        // before anything is erased.
+        state.probe.disks[0].size_bytes = 8 * 1024 * 1024 * 1024;
+        assert!(state.validate_all_before_install().is_err());
+        state.probe.disks[0].size_bytes = 32 * 1024 * 1024 * 1024;
+        assert!(state.validate_all_before_install().is_ok());
+        state.plan.enable_hibernation = true;
+        state.plan.swap_size_mb = 16 * 1024;
+        let too_small = state.validate_all_before_install().unwrap_err();
+        assert!(too_small.contains("16.0 GiB"), "{too_small}");
+        state.plan.enable_hibernation = false;
+        state.probe.disks[0].size_bytes = 512 * 1024 * 1024 * 1024;
+
+        // A full name NixOS would reject must not get as far as the installation.
+        state.fullname_input.set_text("Alex: Admin");
+        assert!(state.validate_all_before_install().is_err());
+        state.fullname_input.set_text("Alex Admin");
+
+        // Offline, only the Base Desktop can be installed.
+        state.plan.offline_mode = true;
+        assert!(state.validate_all_before_install().is_ok());
+        state.plan.extra_packages = vec!["thunderbird".into()];
+        assert!(state.validate_all_before_install().is_err());
+        state.plan.extra_packages.clear();
+        state.plan.profile_dev = true;
+        assert!(state.validate_all_before_install().is_err());
+        state.plan.profile_dev = false;
+        state.plan.gpu = GpuVendor::Nvidia;
+        assert!(state.validate_all_before_install().is_err());
+        state.plan.gpu = GpuVendor::Intel;
+        state.plan.offline_mode = false;
+        assert!(state.validate_all_before_install().is_ok());
 
         // Config preview & installing progress screen
         state.step = WizardStep::Summary;
