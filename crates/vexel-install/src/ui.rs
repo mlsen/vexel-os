@@ -2,8 +2,8 @@ use std::time::Instant;
 
 use vexel_protocol::Theme;
 use vexel_ui::{
-    draw_spinner, render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine, TextInput,
-    TextStyle, UiRect,
+    draw_confirm_modal, draw_spinner, render_theme_wallpaper, Canvas, Color, TextAlign, TextEngine,
+    TextInput, TextStyle, UiRect,
 };
 
 use crate::generator::{
@@ -15,7 +15,7 @@ use crate::probe::{
     esp_partition_blocker, format_bytes, root_partition_blocker, GpuVendor, PartitionBlocker,
     PartitionInfo, SystemProbe, MIN_DUALBOOT_ROOT_BYTES,
 };
-use crate::runner::InstallPhase;
+use crate::runner::{CancelToken, InstallPhase};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardStep {
@@ -95,6 +95,15 @@ pub enum HitAction {
     Reboot,
     CloseApp,
     RescanHardware,
+
+    // Leaving: before the installation (quit) and while it runs (cancel), both
+    // behind a confirmation dialog.
+    QuitInstaller,
+    CancelInstall,
+    DialogConfirm,
+    DialogDismiss,
+    /// The scrim behind a dialog: swallows clicks meant for what lies below.
+    DialogBackdrop,
 
     // Step 1: Region & Keyboard (searchable dropdowns + theme preview cards)
     ToggleDropdown(DropdownKind),
@@ -250,6 +259,22 @@ pub const KB_PRESETS: &[(&str, &str, &str)] = &[
     ("US Dvorak", "us", "dvorak"),
 ];
 
+/// A question the user has to answer before anything else happens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialog {
+    /// Leave the installer; nothing is running.
+    Quit,
+    /// Stop the running installation.
+    CancelInstall,
+}
+
+/// How a cancelled installation ended, see `RunnerEvent::Cancelled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CancelOutcome {
+    pub disk_touched: bool,
+    pub released: bool,
+}
+
 /// What happened when the layout picked for the installation was handed to the
 /// running session. The passwords are typed in this session, so a layout that
 /// only applies to the installed system would make them differ from what the
@@ -362,6 +387,16 @@ pub struct WizardState {
     pub install_logs: Vec<String>,
     pub install_error: Option<String>,
     pub validation_error: Option<String>,
+
+    pub dialog: Option<Dialog>,
+    /// Keyboard focus inside the dialog: the confirming button, or (the default)
+    /// the one that changes nothing.
+    pub dialog_focus_confirm: bool,
+    /// Stops the running installation; there while one runs.
+    pub cancel: Option<CancelToken>,
+    /// The user confirmed the cancel; the runner is still winding down.
+    pub cancelling: bool,
+    pub cancel_outcome: Option<CancelOutcome>,
 }
 
 impl WizardState {
@@ -477,7 +512,76 @@ impl WizardState {
             install_logs: Vec::new(),
             install_error: None,
             validation_error: None,
+            dialog: None,
+            dialog_focus_confirm: false,
+            cancel: None,
+            cancelling: false,
+            cancel_outcome: None,
         }
+    }
+
+    pub fn open_dialog(&mut self, dialog: Dialog) {
+        self.close_dropdown();
+        self.dialog = Some(dialog);
+        self.dialog_focus_confirm = false;
+    }
+
+    /// The runner is done, however it ended: nothing is left to cancel.
+    pub fn end_installation(&mut self) {
+        self.installing = false;
+        self.cancelling = false;
+        self.cancel = None;
+        if self.dialog == Some(Dialog::CancelInstall) {
+            self.dialog = None;
+        }
+    }
+
+    /// The running installation can still be stopped (see [`CancelToken`]).
+    pub fn can_cancel_install(&self) -> bool {
+        self.installing
+            && !self.cancelling
+            && self.cancel.as_ref().is_some_and(CancelToken::can_cancel)
+    }
+
+    /// An attempt was started and did not complete: the target may be half written.
+    pub fn target_left_incomplete(&self) -> bool {
+        match self.phase {
+            Some(InstallPhase::Failed) => true,
+            Some(InstallPhase::Cancelled) => self.cancel_outcome.is_some_and(|o| o.disk_touched),
+            _ => false,
+        }
+    }
+
+    /// Title, text, confirming and dismissing button of the open dialog; the flag
+    /// marks a confirmation that destroys something.
+    pub fn dialog_texts(&self) -> Option<(String, String, String, String, bool)> {
+        let t = vexel_i18n::t;
+        Some(match self.dialog? {
+            Dialog::Quit => (
+                t("install.quit.title"),
+                t(if self.target_left_incomplete() {
+                    "install.quit.body_incomplete"
+                } else {
+                    "install.quit.body"
+                }),
+                t("install.quit.confirm"),
+                t("common.cancel"),
+                false,
+            ),
+            Dialog::CancelInstall => (
+                t("install.cancel.title"),
+                t(
+                    if self.cancel.as_ref().is_some_and(CancelToken::disk_touched) {
+                        "install.cancel.body"
+                    } else {
+                        "install.cancel.body_untouched"
+                    },
+                ),
+                t("install.cancel.confirm"),
+                t("install.cancel.keep"),
+                true,
+            ),
+        })
     }
 
     pub fn sync_inputs_to_plan(&mut self) {
@@ -1376,6 +1480,31 @@ pub fn render_installer(
                 align: TextAlign::Left,
             },
         );
+    }
+
+    // Leaving the installer is always one click away, except while it installs
+    // (the footer offers the cancel then) and once it is done (Close).
+    if !state.installing && state.phase != Some(InstallPhase::Completed) {
+        let quit_r = UiRect::new(
+            12.0 * scale,
+            h - 86.0 * scale,
+            side_w - 24.0 * scale,
+            32.0 * scale,
+        );
+        draw_secondary_btn(
+            canvas,
+            text_engine,
+            quit_r,
+            &vexel_i18n::t("install.quit.button"),
+            hovered == Some(HitAction::QuitInstaller),
+            scale,
+            ui_font,
+            c_surface_alt,
+            c_surface,
+            c_border,
+            c_text_sec,
+        );
+        hits.push((quit_r, HitAction::QuitInstaller));
     }
 
     // ── Main content area ──
@@ -3567,7 +3696,7 @@ pub fn render_installer(
                     } else {
                         "Installing VEXEL OS"
                     },
-                    phase.label(de),
+                    &phase.label(de),
                 );
 
                 let mut y = cy_top + 70.0 * scale;
@@ -3577,6 +3706,7 @@ pub fn render_installer(
                 let fill_col = match phase {
                     InstallPhase::Completed => c_ok,
                     InstallPhase::Failed => c_err,
+                    InstallPhase::Cancelled => c_warn,
                     _ => c_accent,
                 };
                 let fill_w = (cw * phase.progress_fraction()).max(16.0 * scale);
@@ -3599,7 +3729,25 @@ pub fn render_installer(
                 }
                 y += 28.0 * scale;
 
-                if let Some(ref err) = state.install_error {
+                // Why it stopped: the error, or what a cancel left behind.
+                let notice: Option<(String, Color)> =
+                    match (&state.install_error, state.cancel_outcome) {
+                        (Some(err), _) => Some((err.clone(), c_err)),
+                        (None, Some(outcome)) if phase == InstallPhase::Cancelled => {
+                            let mut text = vexel_i18n::t(if outcome.disk_touched {
+                                "install.cancel.done_touched"
+                            } else {
+                                "install.cancel.done_untouched"
+                            });
+                            if !outcome.released {
+                                text.push(' ');
+                                text.push_str(&vexel_i18n::t("install.cancel.not_released"));
+                            }
+                            Some((text, c_warn))
+                        }
+                        _ => None,
+                    };
+                if let Some((ref err, c_err)) = notice {
                     let err_style = TextStyle {
                         font_family: ui_font,
                         size: 12.0 * scale,
@@ -3611,7 +3759,7 @@ pub fn render_installer(
                     let err_w = (cw - 24.0 * scale) as i32;
                     let text_h = text_engine
                         .measure_wrapped_height(err, err_w, 1.25, err_style)
-                        .min((48.0 * scale) as i32);
+                        .min((64.0 * scale) as i32);
                     let err_h = (text_h as f32 + 20.0 * scale).max(38.0 * scale);
                     canvas.fill_rounded_rect(cx, y, cw, err_h, 8.0 * scale, c_err.with_alpha(38));
                     canvas.stroke_rounded_rect(cx, y, cw, err_h, 8.0 * scale, 1.0 * scale, c_err);
@@ -4131,7 +4279,52 @@ pub fn render_installer(
             c_text,
         );
         hits.push((cl_r, HitAction::CloseApp));
-    } else if !state.installing {
+    } else if state.installing {
+        // Cancelling is offered until the boot loader is being installed; from
+        // then on finishing is the safer way out (see CancelToken).
+        if state.can_cancel_install() {
+            let label = vexel_i18n::t("install.cancel.button");
+            let cancel_w =
+                secondary_btn_width(text_engine, &label, scale, ui_font, 150.0 * scale).min(cw);
+            let cancel_r = UiRect::new(right_edge - cancel_w, by, cancel_w, btn_h);
+            draw_secondary_btn(
+                canvas,
+                text_engine,
+                cancel_r,
+                &label,
+                hovered == Some(HitAction::CancelInstall),
+                scale,
+                ui_font,
+                c_bg,
+                c_surface_alt,
+                c_border,
+                c_text,
+            );
+            hits.push((cancel_r, HitAction::CancelInstall));
+        } else {
+            let note = vexel_i18n::t(if state.cancelling {
+                "install.cancel.in_progress"
+            } else {
+                "install.cancel.not_now"
+            });
+            text_engine.draw_text_ellipsized(
+                canvas,
+                &note,
+                cx as i32,
+                by as i32,
+                cw as i32,
+                btn_h as i32,
+                TextStyle {
+                    font_family: ui_font,
+                    size: 12.0 * scale,
+                    bold: true,
+                    color: if state.cancelling { c_warn } else { c_text_sec },
+                    align: TextAlign::Right,
+                    ..Default::default()
+                },
+            );
+        }
+    } else {
         let primary_w = 160.0 * scale;
         let primary_r = UiRect::new(right_edge - primary_w, by, primary_w, btn_h);
 
@@ -4379,7 +4572,49 @@ pub fn render_installer(
         }
     }
 
+    // Confirmation dialog: above everything, and nothing below it reacts.
+    if let Some((title, body, confirm, dismiss, destructive)) = state.dialog_texts() {
+        hits.push((UiRect::new(0.0, 0.0, w, h), HitAction::DialogBackdrop));
+        let (confirm_r, dismiss_r) = draw_confirm_modal(
+            canvas,
+            text_engine,
+            w,
+            h,
+            scale,
+            theme,
+            &title,
+            &body,
+            &confirm,
+            &dismiss,
+            destructive,
+            hovered == Some(HitAction::DialogConfirm),
+            hovered == Some(HitAction::DialogDismiss),
+        );
+        hits.push((dismiss_r, HitAction::DialogDismiss));
+        hits.push((confirm_r, HitAction::DialogConfirm));
+        let focus_r = if state.dialog_focus_confirm {
+            confirm_r
+        } else {
+            dismiss_r
+        };
+        draw_focus_ring(canvas, focus_r, scale, c_text);
+    }
+
     RenderedFrame { hits }
+}
+
+/// Marks the control the keyboard acts on.
+fn draw_focus_ring(canvas: &mut Canvas, r: UiRect, scale: f32, color: Color) {
+    let gap = 2.0 * scale;
+    canvas.stroke_rounded_rect(
+        r.x - gap,
+        r.y - gap,
+        r.w + gap * 2.0,
+        r.h + gap * 2.0,
+        7.0 * scale,
+        2.0 * scale,
+        color,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5593,5 +5828,90 @@ mod tests {
             .hits
             .iter()
             .any(|(_, a)| matches!(a, HitAction::SelectDropdownItem(DropdownKind::Timezone, _))));
+    }
+    #[test]
+    fn quit_and_cancel_are_offered_when_they_are_safe_and_ask_first() {
+        let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        let mut canvas = Canvas::new(980, 680).unwrap();
+        let mut text = TextEngine::new();
+        let mut actions = |state: &mut WizardState| -> Vec<HitAction> {
+            render_installer(&mut canvas, &mut text, &theme, state, None, 1.0)
+                .hits
+                .into_iter()
+                .map(|(_, a)| a)
+                .collect()
+        };
+
+        // Before the installation: every page can be left, none can be cancelled.
+        for &step in &WizardStep::ORDERED {
+            state.step = step;
+            let hits = actions(&mut state);
+            assert!(hits.contains(&HitAction::QuitInstaller), "{step:?}");
+            assert!(!hits.contains(&HitAction::CancelInstall), "{step:?}");
+        }
+
+        // The dialog lies on top: its buttons are hit first, then the scrim.
+        state.open_dialog(Dialog::Quit);
+        assert!(
+            !state.dialog_focus_confirm,
+            "focus starts on the harmless button"
+        );
+        let hits = actions(&mut state);
+        assert_eq!(
+            hits[hits.len() - 3..],
+            [
+                HitAction::DialogBackdrop,
+                HitAction::DialogDismiss,
+                HitAction::DialogConfirm
+            ]
+        );
+        state.dialog = None;
+
+        // While it installs: cancel instead of quit, back, next or the step list.
+        let cancel = CancelToken::new();
+        state.step = WizardStep::Summary;
+        state.installing = true;
+        state.phase = Some(InstallPhase::InstallingSystem);
+        state.cancel = Some(cancel.clone());
+        let hits = actions(&mut state);
+        assert!(hits.contains(&HitAction::CancelInstall));
+        for gone in [
+            HitAction::QuitInstaller,
+            HitAction::Back,
+            HitAction::StartInstall,
+            HitAction::SelectStep(WizardStep::Region),
+        ] {
+            assert!(!hits.contains(&gone), "{gone:?}");
+        }
+        // Nothing written yet / target already rewritten: the dialog says which.
+        state.open_dialog(Dialog::CancelInstall);
+        let (_, body, _, _, destructive) = state.dialog_texts().unwrap();
+        assert!(destructive);
+        assert_eq!(body, vexel_i18n::t("install.cancel.body_untouched"));
+        state.dialog = None;
+
+        // The boot loader step has begun: no cancel any more.
+        assert!(cancel.enter_no_return());
+        state.phase = Some(InstallPhase::InstallingBootloader);
+        assert!(!state.can_cancel_install());
+        assert!(!actions(&mut state).contains(&HitAction::CancelInstall));
+
+        // Cancelled: the dialog goes away with the installation, quit is back.
+        state.open_dialog(Dialog::CancelInstall);
+        state.end_installation();
+        state.phase = Some(InstallPhase::Cancelled);
+        state.cancel_outcome = Some(CancelOutcome {
+            disk_touched: true,
+            released: true,
+        });
+        assert_eq!(state.dialog, None);
+        assert!(state.target_left_incomplete());
+        let hits = actions(&mut state);
+        assert!(hits.contains(&HitAction::QuitInstaller));
+        assert!(
+            hits.contains(&HitAction::StartInstall),
+            "a new attempt is possible"
+        );
     }
 }

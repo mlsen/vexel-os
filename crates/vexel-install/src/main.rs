@@ -47,10 +47,10 @@ use wayland_client::{
 use crate::generator::OPTIONAL_APPS;
 use crate::generator::{generate_config, FilesystemChoice, InstallPlan, PartitionMode};
 use crate::probe::{connect_wifi_network, scan_wifi_networks, SystemProbe, WifiNetwork};
-use crate::runner::{spawn_installation, RunnerEvent};
+use crate::runner::{spawn_installation, CancelToken, InstallPhase, RunnerEvent};
 use crate::ui::{
-    render_installer, ActiveField, DropdownKind, HitAction, KbSessionState, WizardState,
-    WizardStep, KB_PRESETS, LOCALE_OPTIONS, THEME_PRESETS,
+    render_installer, ActiveField, CancelOutcome, Dialog, DropdownKind, HitAction, KbSessionState,
+    WizardState, WizardStep, KB_PRESETS, LOCALE_OPTIONS, THEME_PRESETS,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -286,9 +286,56 @@ impl InstallerApp {
 
     fn handle_action(&mut self, action: HitAction) {
         self.wizard.validation_error = None;
+        // An open dialog is answered first; nothing else reacts.
+        if self.wizard.dialog.is_some()
+            && !matches!(
+                action,
+                HitAction::DialogConfirm | HitAction::DialogDismiss | HitAction::DialogBackdrop
+            )
+        {
+            return;
+        }
         match action {
             HitAction::WelcomeTry | HitAction::CloseApp => {
                 self.exit = true;
+            }
+            HitAction::QuitInstaller => {
+                if !self.wizard.installing {
+                    self.wizard.open_dialog(Dialog::Quit);
+                    self.dirty = true;
+                }
+            }
+            HitAction::CancelInstall => {
+                if self.wizard.can_cancel_install() {
+                    self.wizard.open_dialog(Dialog::CancelInstall);
+                    self.dirty = true;
+                }
+            }
+            HitAction::DialogBackdrop => {}
+            HitAction::DialogDismiss => {
+                self.wizard.dialog = None;
+                self.dirty = true;
+            }
+            HitAction::DialogConfirm => {
+                match self.wizard.dialog.take() {
+                    Some(Dialog::Quit) if !self.wizard.installing => self.exit = true,
+                    Some(Dialog::CancelInstall) => {
+                        // Refused once the boot loader is being installed: the footer
+                        // then says that it is too late.
+                        let accepted = self.wizard.installing
+                            && self
+                                .wizard
+                                .cancel
+                                .as_ref()
+                                .is_some_and(CancelToken::request);
+                        if accepted {
+                            self.wizard.cancelling = true;
+                            self.wizard.show_live_log = true;
+                        }
+                    }
+                    _ => {}
+                }
+                self.dirty = true;
             }
             HitAction::WelcomeInstall => {
                 self.wizard.step = WizardStep::Region;
@@ -348,6 +395,10 @@ impl InstallerApp {
                 }
                 let (tx, rx) = mpsc::channel();
                 self.runner_rx = Some(rx);
+                let cancel = CancelToken::new();
+                self.wizard.cancel = Some(cancel.clone());
+                self.wizard.cancelling = false;
+                self.wizard.cancel_outcome = None;
                 self.wizard.installing = true;
                 self.wizard.install_started_at = Some(Instant::now());
                 self.wizard.install_logs.clear();
@@ -360,7 +411,7 @@ impl InstallerApp {
                 let user_pw = self.wizard.user_pass_input.text().to_string();
                 let luks_pw = self.wizard.luks_pass_input.text().to_string();
                 let offline_dir = self.wizard.probe.offline_inputs_dir.clone();
-                spawn_installation(plan, user_pw, luks_pw, offline_dir, None, tx);
+                spawn_installation(plan, user_pw, luks_pw, offline_dir, None, cancel, tx);
                 self.dirty = true;
             }
             HitAction::Reboot => {
@@ -735,6 +786,9 @@ impl WindowHandler for InstallerApp {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
         if !self.wizard.installing {
             self.exit = true;
+        } else if self.wizard.dialog.is_none() {
+            // Closing the window while it installs is a cancel, and asks first.
+            self.handle_action(HitAction::CancelInstall);
         }
     }
 
@@ -835,6 +889,30 @@ impl KeyboardHandler for InstallerApp {
         _: u32,
         event: KeyEvent,
     ) {
+        if self.wizard.dialog.is_some() {
+            match event.keysym {
+                Keysym::Escape => self.handle_action(HitAction::DialogDismiss),
+                Keysym::Tab
+                | Keysym::ISO_Left_Tab
+                | Keysym::Left
+                | Keysym::Right
+                | Keysym::Up
+                | Keysym::Down => {
+                    self.wizard.dialog_focus_confirm = !self.wizard.dialog_focus_confirm;
+                    self.dirty = true;
+                }
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    self.handle_action(if self.wizard.dialog_focus_confirm {
+                        HitAction::DialogConfirm
+                    } else {
+                        HitAction::DialogDismiss
+                    });
+                }
+                _ => {}
+            }
+            return;
+        }
+
         if let Some(kind) = self.wizard.open_dropdown {
             match event.keysym {
                 Keysym::Escape => {
@@ -1423,8 +1501,20 @@ fn main() {
                             }
                             app.dirty = true;
                         }
+                        RunnerEvent::Cancelled {
+                            disk_touched,
+                            released,
+                        } => {
+                            app.wizard.end_installation();
+                            app.wizard.cancel_outcome = Some(CancelOutcome {
+                                disk_touched,
+                                released,
+                            });
+                            runner_done = true;
+                            app.dirty = true;
+                        }
                         RunnerEvent::Finished(res) => {
-                            app.wizard.installing = false;
+                            app.wizard.end_installation();
                             match res {
                                 Ok(()) => {
                                     app.wizard.user_pass_input.clear();
@@ -1441,8 +1531,8 @@ fn main() {
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         if app.wizard.installing {
-                            app.wizard.installing = false;
-                            app.wizard.phase = Some(runner::InstallPhase::Failed);
+                            app.wizard.end_installation();
+                            app.wizard.phase = Some(InstallPhase::Failed);
                             app.wizard.install_error = Some(if app.wizard.german {
                                 "Installations-Thread wurde unerwartet beendet.".into()
                             } else {

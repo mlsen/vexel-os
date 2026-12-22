@@ -1,11 +1,16 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
 
 use crate::generator::{
     generate_config, hash_password_for_nixos, render_disko_nix_full, FilesystemChoice, InstallPlan,
@@ -86,9 +91,13 @@ pub enum InstallPhase {
     GeneratingHardwareConfig,
     WritingNixConfig,
     InstallingSystem,
+    /// The last part of `nixos-install`. From here on the installation is
+    /// finished rather than interrupted, see [`CancelToken`].
+    InstallingBootloader,
     Finishing,
     Completed,
     Failed,
+    Cancelled,
 }
 
 impl InstallPhase {
@@ -99,14 +108,20 @@ impl InstallPhase {
             InstallPhase::GeneratingHardwareConfig => 0.40,
             InstallPhase::WritingNixConfig => 0.52,
             InstallPhase::InstallingSystem => 0.82,
+            InstallPhase::InstallingBootloader => 0.90,
             InstallPhase::Finishing => 0.95,
             InstallPhase::Completed => 1.0,
             InstallPhase::Failed => 1.0,
+            InstallPhase::Cancelled => 1.0,
         }
     }
 
-    pub fn label(self, german: bool) -> &'static str {
-        match (self, german) {
+    pub fn label(self, german: bool) -> String {
+        let fixed = match (self, german) {
+            (InstallPhase::InstallingBootloader, _) => {
+                return vexel_i18n::t("install.phase.bootloader")
+            }
+            (InstallPhase::Cancelled, _) => return vexel_i18n::t("install.phase.cancelled"),
             (InstallPhase::Preparing, true) => "Vorbereitung & Passwort-Hash…",
             (InstallPhase::Preparing, false) => "Preparing & hashing credentials…",
             (InstallPhase::Partitioning, true) => {
@@ -129,7 +144,8 @@ impl InstallPhase {
             (InstallPhase::Completed, false) => "Installation completed successfully!",
             (InstallPhase::Failed, true) => "Installation fehlgeschlagen",
             (InstallPhase::Failed, false) => "Installation failed",
-        }
+        };
+        fixed.to_string()
     }
 }
 
@@ -138,7 +154,91 @@ pub enum RunnerEvent {
     Phase(InstallPhase),
     Log(String),
     Finished(Result<(), String>),
+    /// The user cancelled; processes are stopped and the target is released.
+    Cancelled {
+        /// The target had already been partitioned or formatted.
+        disk_touched: bool,
+        /// Everything below `/mnt` is unmounted, LUKS and swap are closed.
+        released: bool,
+    },
 }
+
+const RUN_RUNNING: u8 = 0;
+const RUN_CANCEL_REQUESTED: u8 = 1;
+const RUN_NO_RETURN: u8 = 2;
+
+/// Lets the UI stop a running installation. Cancelling is possible until the
+/// boot loader is being installed: interrupting that step can leave a shared EFI
+/// partition (dual boot) half written, while letting it finish takes seconds.
+/// Whoever gets there first wins: [`CancelToken::request`] and the runner
+/// entering the boot loader step exclude each other.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    run: AtomicU8,
+    disk_touched: AtomicBool,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Asks the runner to stop. `false`: too late, the installation is being
+    /// finished.
+    pub fn request(&self) -> bool {
+        match self.0.run.compare_exchange(
+            RUN_RUNNING,
+            RUN_CANCEL_REQUESTED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(now) => now == RUN_CANCEL_REQUESTED,
+        }
+    }
+
+    pub fn is_requested(&self) -> bool {
+        self.0.run.load(Ordering::SeqCst) == RUN_CANCEL_REQUESTED
+    }
+
+    /// Whether [`CancelToken::request`] can still succeed.
+    pub fn can_cancel(&self) -> bool {
+        self.0.run.load(Ordering::SeqCst) != RUN_NO_RETURN
+    }
+
+    /// The target has been written to: from now on a cancelled installation
+    /// leaves it incomplete.
+    pub fn disk_touched(&self) -> bool {
+        self.0.disk_touched.load(Ordering::SeqCst)
+    }
+
+    fn mark_disk_touched(&self) {
+        self.0.disk_touched.store(true, Ordering::SeqCst);
+    }
+
+    /// `false` when a cancel request came first; it is then carried out.
+    pub(crate) fn enter_no_return(&self) -> bool {
+        self.0
+            .run
+            .compare_exchange(
+                RUN_RUNNING,
+                RUN_NO_RETURN,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+    }
+}
+
+/// What a step returns once [`CancelToken::request`] was honoured. Never shown:
+/// the UI gets [`RunnerEvent::Cancelled`] instead.
+const CANCELLED: &str = "cancelled by the user";
+
+/// How long a stopped command gets to wind down after SIGTERM before SIGKILL.
+const TERM_GRACE: Duration = Duration::from_secs(8);
 
 /// RAII guard for temporary LUKS passphrase keyfile: written mode 0600, overwritten with zeros
 /// and unlinked automatically on drop (whether install succeeds or fails).
@@ -349,11 +449,29 @@ fn build_privileged_invocation(
 
 fn stream_command(
     tx: &Sender<RunnerEvent>,
+    cancel: &CancelToken,
     program: &str,
     args: &[String],
     extra_env: &[(&str, String)],
     privileged: bool,
 ) -> Result<(), String> {
+    run_streamed(tx, Some(cancel), program, args, extra_env, privileged)
+}
+
+/// Runs `program`, forwarding its output line by line. With a [`CancelToken`] the
+/// command is not started once a cancel was requested, and stopped when one
+/// arrives while it runs.
+fn run_streamed(
+    tx: &Sender<RunnerEvent>,
+    cancel: Option<&CancelToken>,
+    program: &str,
+    args: &[String],
+    extra_env: &[(&str, String)],
+    privileged: bool,
+) -> Result<(), String> {
+    if cancel.is_some_and(CancelToken::is_requested) {
+        return Err(CANCELLED.into());
+    }
     let (actual_prog, actual_args): (String, Vec<String>) = if privileged && !running_as_root() {
         build_privileged_invocation(program, args, extra_env)
     } else {
@@ -370,7 +488,10 @@ fn stream_command(
     cmd.args(&actual_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // A process group of its own, so a cancel reaches the command and what it
+        // started, not the installer itself.
+        .process_group(0);
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -378,38 +499,281 @@ fn stream_command(
         .spawn()
         .map_err(|e| format!("failed to launch {actual_prog}: {e}"))?;
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    // nixos-install announces its last step; cancelling ends there.
+    let watch_bootloader = (program == "nixos-install")
+        .then(|| cancel.cloned())
+        .flatten();
+    let forward = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let tx = tx.clone();
+        let watch = watch_bootloader.clone();
+        thread::spawn(move || {
+            let Some(pipe) = pipe else { return };
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                if let Some(cancel) = &watch {
+                    if is_bootloader_step_line(&line) && cancel.enter_no_return() {
+                        let _ = tx.send(RunnerEvent::Phase(InstallPhase::InstallingBootloader));
+                    }
+                }
+                let _ = tx.send(RunnerEvent::Log(line));
+            }
+        })
+    };
+    let t_out = forward(child.stdout.take().map(|p| Box::new(p) as _));
+    let t_err = forward(child.stderr.take().map(|p| Box::new(p) as _));
 
-    let tx_out = tx.clone();
-    let t_out = thread::spawn(move || {
-        if let Some(out) = stdout {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                let _ = tx_out.send(RunnerEvent::Log(line));
+    let mut term_sent_at: Option<Instant> = None;
+    let mut killed = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => return Err(format!("failed waiting for {actual_prog}: {e}")),
+        }
+        if cancel.is_some_and(CancelToken::is_requested) {
+            match term_sent_at {
+                None => {
+                    let _ = tx.send(RunnerEvent::Log(format!("Cancelling: stopping {program}…")));
+                    signal_process_tree(child.id(), libc::SIGTERM);
+                    term_sent_at = Some(Instant::now());
+                }
+                Some(at) if !killed && at.elapsed() >= TERM_GRACE => {
+                    let _ = tx.send(RunnerEvent::Log(format!(
+                        "{program} did not stop in time, killing it…"
+                    )));
+                    signal_process_tree(child.id(), libc::SIGKILL);
+                    killed = true;
+                }
+                Some(_) => {}
             }
         }
-    });
+        thread::sleep(Duration::from_millis(40));
+    };
 
-    let tx_err = tx.clone();
-    let t_err = thread::spawn(move || {
-        if let Some(err) = stderr {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                let _ = tx_err.send(RunnerEvent::Log(line));
-            }
-        }
-    });
-
-    let status = child
-        .wait()
-        .map_err(|e| format!("failed waiting for {actual_prog}: {e}"))?;
-    let _ = t_out.join();
-    let _ = t_err.join();
+    if term_sent_at.is_none() {
+        // (A stopped command's pipes can stay open in a straggler; its output is
+        // of no interest any more, so those readers are left to end on their own.)
+        let _ = t_out.join();
+        let _ = t_err.join();
+    }
 
     if status.success() {
+        // Also when the cancel came a moment too late for this command.
         Ok(())
+    } else if term_sent_at.is_some() {
+        Err(CANCELLED.into())
     } else {
         Err(format!("{program} exited with {status}"))
     }
+}
+
+/// `nixos-install` prints this right before it runs the boot loader installer.
+fn is_bootloader_step_line(line: &str) -> bool {
+    line.to_ascii_lowercase()
+        .contains("installing the boot loader")
+}
+
+/// `(pid, parent pid)` of every process, from `/proc/<pid>/stat`.
+fn read_process_table() -> Vec<(u32, u32)> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let stat = fs::read_to_string(e.path().join("stat")).ok()?;
+            Some((pid, parse_stat_ppid(&stat)?))
+        })
+        .collect()
+}
+
+/// The parent pid in a `/proc/<pid>/stat` line. The command name before it is in
+/// parentheses and may itself contain spaces and parentheses.
+fn parse_stat_ppid(stat: &str) -> Option<u32> {
+    let after_comm = &stat[stat.rfind(')')? + 1..];
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// `root` and everything below it, parents before children.
+fn process_tree(table: &[(u32, u32)], root: u32) -> Vec<u32> {
+    let mut tree = vec![root];
+    let mut i = 0;
+    while i < tree.len() {
+        let parent = tree[i];
+        for &(pid, ppid) in table {
+            if ppid == parent && !tree.contains(&pid) {
+                tree.push(pid);
+            }
+        }
+        i += 1;
+    }
+    tree
+}
+
+/// Signals the command started as `root_pid` (the leader of its own process
+/// group) and everything it started. sudo with a pty puts the command into
+/// another session, hence the walk down the process tree on top of the process
+/// group. The commands run as root through sudo or pkexec, and those processes
+/// only take a signal from root: what the kernel refuses is sent again the way
+/// the commands themselves were started.
+fn signal_process_tree(root_pid: u32, signal: libc::c_int) {
+    let tree = process_tree(&read_process_table(), root_pid);
+    let mut targets: Vec<i64> = vec![-i64::from(root_pid)];
+    targets.extend(tree.iter().map(|&pid| i64::from(pid)));
+
+    let mut denied = false;
+    for &target in &targets {
+        let Ok(target) = libc::pid_t::try_from(target) else {
+            continue;
+        };
+        if unsafe { libc::kill(target, signal) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        {
+            denied = true;
+        }
+    }
+    if !denied || running_as_root() {
+        return;
+    }
+    let mut args = vec!["-s".to_string(), signal.to_string(), "--".to_string()];
+    args.extend(targets.iter().map(i64::to_string));
+    let (prog, args) = build_privileged_invocation("kill", &args, &[]);
+    // Fails for every process that is gone already: nothing to do about that.
+    let _ = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[derive(Debug, Deserialize)]
+struct LsblkTree {
+    #[serde(default)]
+    blockdevices: Vec<LsblkNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LsblkNode {
+    name: String,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default, rename = "type")]
+    dev_type: Option<String>,
+    #[serde(default)]
+    children: Vec<LsblkNode>,
+}
+
+/// What `lsblk -J -o NAME,PATH,TYPE <device>` lists: the device paths of the whole
+/// tree and the names of the opened LUKS mappings in it, innermost first.
+fn parse_target_tree(lsblk_json: &str) -> (Vec<String>, Vec<String>) {
+    fn walk(node: &LsblkNode, paths: &mut Vec<String>, crypt: &mut Vec<String>) {
+        for child in &node.children {
+            walk(child, paths, crypt);
+        }
+        paths.push(
+            node.path
+                .clone()
+                .unwrap_or_else(|| format!("/dev/{}", node.name)),
+        );
+        if node.dev_type.as_deref() == Some("crypt") {
+            crypt.push(node.name.clone());
+        }
+    }
+    let mut paths = Vec::new();
+    let mut crypt = Vec::new();
+    if let Ok(tree) = serde_json::from_str::<LsblkTree>(lsblk_json) {
+        for dev in &tree.blockdevices {
+            walk(dev, &mut paths, &mut crypt);
+        }
+    }
+    (paths, crypt)
+}
+
+/// Active swap areas (`/proc/swaps`) that belong to the target: swap files below
+/// `/mnt` and swap devices in the target's device tree.
+fn target_swaps(proc_swaps: &str, target_paths: &[String]) -> Vec<String> {
+    proc_swaps
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().next())
+        // The kernel escapes blanks in /proc/swaps as \040.
+        .map(|path| path.replace("\\040", " "))
+        .filter(|path| path.starts_with("/mnt/") || target_paths.iter().any(|t| t == path))
+        .collect()
+}
+
+/// After a cancel: gives the target back, so the disk can be removed and a new
+/// attempt finds nothing in its way. Swap first (it would keep the filesystem
+/// busy), then the mounts, then the LUKS mappings below them. `true` when
+/// nothing is left.
+fn release_target(tx: &Sender<RunnerEvent>, plan: &InstallPlan) -> bool {
+    let log = |msg: &str| {
+        let _ = tx.send(RunnerEvent::Log(msg.to_string()));
+    };
+    let targets: Vec<String> = match &plan.partition_mode {
+        PartitionMode::EraseDisk => vec![plan.disk_device.trim().to_string()],
+        PartitionMode::ExistingPartitions {
+            esp_partition,
+            root_partition,
+        } => vec![root_partition.clone(), esp_partition.clone()],
+    };
+    let read_tree = || {
+        let mut paths = Vec::new();
+        let mut crypt = Vec::new();
+        for dev in targets.iter().filter(|d| !d.is_empty()) {
+            if let Ok(out) = Command::new("lsblk")
+                .args(["-J", "-o", "NAME,PATH,TYPE", dev])
+                .output()
+            {
+                let (p, c) = parse_target_tree(&String::from_utf8_lossy(&out.stdout));
+                paths.extend(p);
+                crypt.extend(c);
+            }
+        }
+        (paths, crypt)
+    };
+
+    log("Releasing the target: swap, mounts, encrypted volumes…");
+    let (paths, _) = read_tree();
+    let swaps = fs::read_to_string("/proc/swaps").unwrap_or_default();
+    for swap in target_swaps(&swaps, &paths) {
+        let _ = run_streamed(tx, None, "swapoff", &[swap], &[], true);
+    }
+
+    // A process that was just killed can hold the filesystem for a moment longer.
+    for attempt in 0..3 {
+        if !mounted_at_or_below("/mnt") {
+            break;
+        }
+        if attempt > 0 {
+            thread::sleep(Duration::from_secs(1));
+        }
+        let _ = run_streamed(tx, None, "umount", &["-R".into(), "/mnt".into()], &[], true);
+    }
+    let mounts_left = mounted_at_or_below("/mnt");
+    if mounts_left {
+        log("ERROR: could not unmount everything below /mnt");
+    }
+
+    // Re-read: the mappings only show up once disko has opened them.
+    let (_, crypt) = read_tree();
+    for name in &crypt {
+        let _ = run_streamed(
+            tx,
+            None,
+            "cryptsetup",
+            &["close".into(), name.clone()],
+            &[],
+            true,
+        );
+    }
+    let crypt_left = !read_tree().1.is_empty();
+    if crypt_left {
+        log("ERROR: an encrypted volume of the target is still open");
+    }
+    let _ = Command::new("sync").status();
+    !mounts_left && !crypt_left
 }
 
 pub fn spawn_installation(
@@ -418,6 +782,7 @@ pub fn spawn_installation(
     luks_passphrase: String,
     offline_inputs_dir: PathBuf,
     dry_run_dir: Option<PathBuf>,
+    cancel: CancelToken,
     tx: Sender<RunnerEvent>,
 ) {
     let user_password = ZeroizingString(user_password);
@@ -432,12 +797,29 @@ pub fn spawn_installation(
                 luks_passphrase,
                 &offline_inputs_dir,
                 dry_run_dir.as_deref(),
+                &cancel,
                 &tx,
             );
             match res {
                 Ok(()) => {
                     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Completed));
                     let _ = tx.send(RunnerEvent::Finished(Ok(())));
+                }
+                // Only what the cancel itself stopped counts as cancelled; a step
+                // that failed on its own right before is still a failure.
+                Err(err) if err == CANCELLED && cancel.is_requested() => {
+                    let _ = tx.send(RunnerEvent::Log("Installation cancelled.".into()));
+                    // Nothing of ours is mounted before the target is written to
+                    // (and never in a dry run): whatever else sits below /mnt then
+                    // is the user's and stays.
+                    let released = dry_run_dir.is_some()
+                        || !cancel.disk_touched()
+                        || release_target(&tx, &plan);
+                    let _ = tx.send(RunnerEvent::Phase(InstallPhase::Cancelled));
+                    let _ = tx.send(RunnerEvent::Cancelled {
+                        disk_touched: cancel.disk_touched(),
+                        released,
+                    });
                 }
                 Err(err) => {
                     let _ = tx.send(RunnerEvent::Log(format!("ERROR: {err}")));
@@ -460,6 +842,7 @@ fn run_installation_blocking(
     luks_passphrase: ZeroizingString,
     offline_inputs_dir: &Path,
     dry_run_dir: Option<&Path>,
+    cancel: &CancelToken,
     tx: &Sender<RunnerEvent>,
 ) -> Result<(), String> {
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Preparing));
@@ -532,15 +915,20 @@ fn run_installation_blocking(
             )?;
 
             // Step 1: Partition, format & mount target disk with disko
+            if cancel.is_requested() {
+                return Err(CANCELLED.into());
+            }
+            cancel.mark_disk_touched();
             let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
             let (disko_args, disko_env) =
                 build_disko_args_and_env(plan, &staging_disko, offline_inputs_dir);
-            stream_command(tx, "disko", &disko_args, &disko_env, true)?;
+            stream_command(tx, cancel, "disko", &disko_args, &disko_env, true)?;
 
             // Step 2: Generate hardware-configuration.nix without filesystems (disko owns mounts)
             let _ = tx.send(RunnerEvent::Phase(InstallPhase::GeneratingHardwareConfig));
             stream_command(
                 tx,
+                cancel,
                 "nixos-generate-config",
                 &["--no-filesystems".into(), "--root".into(), "/mnt".into()],
                 &[],
@@ -560,7 +948,14 @@ fn run_installation_blocking(
                 let _ = tx.send(RunnerEvent::Log(
                     "Unmounting what an earlier attempt left below /mnt…".into(),
                 ));
-                let _ = stream_command(tx, "umount", &["-R".into(), "/mnt".into()], &[], true);
+                let _ = stream_command(
+                    tx,
+                    cancel,
+                    "umount",
+                    &["-R".into(), "/mnt".into()],
+                    &[],
+                    true,
+                );
             }
             // Last-moment safety net: re-read both partitions from the kernel and refuse
             // anything that looks like Windows, BitLocker, LUKS or a mounted filesystem,
@@ -579,6 +974,10 @@ fn run_installation_blocking(
                     b.label(false)
                 ));
             }
+            if cancel.is_requested() {
+                return Err(CANCELLED.into());
+            }
+            cancel.mark_disk_touched();
             let _ = tx.send(RunnerEvent::Log(format!(
                 "Dual-boot mode: formatting {} ({}) and preserving ESP {}",
                 root_partition,
@@ -589,6 +988,7 @@ fn run_installation_blocking(
                 FilesystemChoice::Btrfs => {
                     stream_command(
                         tx,
+                        cancel,
                         "mkfs.btrfs",
                         &[
                             "-f".into(),
@@ -601,6 +1001,7 @@ fn run_installation_blocking(
                     )?;
                     stream_command(
                         tx,
+                        cancel,
                         "mount",
                         &[root_partition.clone(), "/mnt".into()],
                         &[],
@@ -613,15 +1014,17 @@ fn run_installation_blocking(
                     for sv in &subvols {
                         stream_command(
                             tx,
+                            cancel,
                             "btrfs",
                             &["subvolume".into(), "create".into(), format!("/mnt{sv}")],
                             &[],
                             true,
                         )?;
                     }
-                    stream_command(tx, "umount", &["/mnt".into()], &[], true)?;
+                    stream_command(tx, cancel, "umount", &["/mnt".into()], &[], true)?;
                     stream_command(
                         tx,
+                        cancel,
                         "mount",
                         &[
                             "-o".into(),
@@ -637,9 +1040,10 @@ fn run_installation_blocking(
                         ("/mnt/nix", "subvol=@nix,compress=zstd,noatime"),
                         ("/mnt/var/log", "subvol=@log,compress=zstd,noatime"),
                     ] {
-                        stream_command(tx, "mkdir", &["-p".into(), mp.into()], &[], true)?;
+                        stream_command(tx, cancel, "mkdir", &["-p".into(), mp.into()], &[], true)?;
                         stream_command(
                             tx,
+                            cancel,
                             "mount",
                             &["-o".into(), opts.into(), root_partition.clone(), mp.into()],
                             &[],
@@ -647,9 +1051,17 @@ fn run_installation_blocking(
                         )?;
                     }
                     if plan.enable_hibernation {
-                        stream_command(tx, "mkdir", &["-p".into(), "/mnt/swap".into()], &[], true)?;
                         stream_command(
                             tx,
+                            cancel,
+                            "mkdir",
+                            &["-p".into(), "/mnt/swap".into()],
+                            &[],
+                            true,
+                        )?;
+                        stream_command(
+                            tx,
+                            cancel,
                             "mount",
                             &[
                                 "-o".into(),
@@ -665,6 +1077,7 @@ fn run_installation_blocking(
                 FilesystemChoice::Ext4 => {
                     stream_command(
                         tx,
+                        cancel,
                         "mkfs.ext4",
                         &[
                             "-F".into(),
@@ -677,6 +1090,7 @@ fn run_installation_blocking(
                     )?;
                     stream_command(
                         tx,
+                        cancel,
                         "mount",
                         &[root_partition.clone(), "/mnt".into()],
                         &[],
@@ -684,11 +1098,19 @@ fn run_installation_blocking(
                     )?;
                 }
             }
-            stream_command(tx, "mkdir", &["-p".into(), "/mnt/boot".into()], &[], true)?;
+            stream_command(
+                tx,
+                cancel,
+                "mkdir",
+                &["-p".into(), "/mnt/boot".into()],
+                &[],
+                true,
+            )?;
             // umask=0077 as in the whole-disk layout: nixos-generate-config carries the
             // mask over, so the boot loader's random seed is not world-readable.
             stream_command(
                 tx,
+                cancel,
                 "mount",
                 &[
                     "-o".into(),
@@ -704,6 +1126,7 @@ fn run_installation_blocking(
             let _ = tx.send(RunnerEvent::Phase(InstallPhase::GeneratingHardwareConfig));
             stream_command(
                 tx,
+                cancel,
                 "nixos-generate-config",
                 &["--root".into(), "/mnt".into()],
                 &[],
@@ -730,6 +1153,7 @@ fn run_installation_blocking(
     for name in install_files {
         stream_command(
             tx,
+            cancel,
             "install",
             &[
                 "-m".into(),
@@ -745,9 +1169,12 @@ fn run_installation_blocking(
     // Step 4: Run nixos-install (with --offline + local store overrides when offline_mode is active)
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::InstallingSystem));
     let nixos_install_args = build_nixos_install_args(plan, offline_inputs_dir);
-    stream_command(tx, "nixos-install", &nixos_install_args, &[], true)?;
+    stream_command(tx, cancel, "nixos-install", &nixos_install_args, &[], true)?;
 
-    // Step 5: Sync filesystems & clean up keyfile + staging dir via drop guards
+    // Step 5: Sync filesystems & clean up keyfile + staging dir via drop guards.
+    // nixos-install went through: the system is installed, whatever a cancel
+    // request that came in during its last moments says.
+    cancel.enter_no_return();
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Finishing));
     let _ = tx.send(RunnerEvent::Log("Syncing mounted filesystems…".into()));
     let _ = Command::new("sync").status();
@@ -881,5 +1308,179 @@ tmpfs /mnt2 tmpfs rw 0 0
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn cancel_and_the_boot_loader_step_exclude_each_other() {
+        // Cancel first: the boot loader step is not entered, the cancel stands.
+        let cancel = CancelToken::new();
+        assert!(cancel.can_cancel());
+        assert!(cancel.request());
+        assert!(cancel.is_requested());
+        assert!(!cancel.enter_no_return());
+        assert!(cancel.is_requested());
+        // Asking twice is fine.
+        assert!(cancel.request());
+
+        // Boot loader first: a cancel is refused from then on.
+        let cancel = CancelToken::new();
+        assert!(cancel.enter_no_return());
+        assert!(!cancel.can_cancel());
+        assert!(!cancel.request());
+        assert!(!cancel.is_requested());
+    }
+
+    #[test]
+    fn recognises_the_boot_loader_step_of_nixos_install() {
+        assert!(is_bootloader_step_line("installing the boot loader..."));
+        assert!(!is_bootloader_step_line(
+            "copying path '/nix/store/abc-systemd-boot' from 'file:///iso'..."
+        ));
+        assert!(!is_bootloader_step_line(
+            "building the flake in path:/mnt/etc/nixos..."
+        ));
+    }
+
+    #[test]
+    fn process_tree_follows_children_through_sudo_and_shells() {
+        // sudo (100) -> sudo monitor (101) -> disko (102) -> mkfs (103), sgdisk (104);
+        // 200/201 belong to something else, 1 is init.
+        let table = [
+            (1, 0),
+            (100, 50),
+            (101, 100),
+            (102, 101),
+            (103, 102),
+            (104, 102),
+            (200, 1),
+            (201, 200),
+        ];
+        assert_eq!(process_tree(&table, 100), vec![100, 101, 102, 103, 104]);
+        assert_eq!(process_tree(&table, 103), vec![103]);
+        // A pid that is gone still yields itself: the group signal covers the rest.
+        assert_eq!(process_tree(&table, 999), vec![999]);
+    }
+
+    #[test]
+    fn stat_ppid_survives_odd_command_names() {
+        assert_eq!(
+            parse_stat_ppid("4242 (nixos-install) S 4100 4242 4242 0 -1 4194304"),
+            Some(4100)
+        );
+        assert_eq!(
+            parse_stat_ppid("77 (tmux: server (1) x) S 1 77 77 0 -1 4194304"),
+            Some(1)
+        );
+        assert_eq!(parse_stat_ppid("garbage"), None);
+    }
+
+    #[test]
+    fn target_tree_lists_devices_and_luks_mappings_innermost_first() {
+        let json = r#"{"blockdevices": [
+          {"name": "nvme0n1", "path": "/dev/nvme0n1", "type": "disk", "children": [
+            {"name": "nvme0n1p1", "path": "/dev/nvme0n1p1", "type": "part"},
+            {"name": "nvme0n1p2", "path": "/dev/nvme0n1p2", "type": "part", "children": [
+              {"name": "cryptroot", "path": "/dev/mapper/cryptroot", "type": "crypt"}
+            ]}
+          ]}
+        ]}"#;
+        let (paths, crypt) = parse_target_tree(json);
+        assert_eq!(crypt, vec!["cryptroot"]);
+        assert!(paths.contains(&"/dev/nvme0n1p2".to_string()));
+        assert!(paths.contains(&"/dev/mapper/cryptroot".to_string()));
+        // Unencrypted target, or lsblk failed: nothing to close.
+        let plain = r#"{"blockdevices": [{"name": "sda", "type": "disk"}]}"#;
+        assert_eq!(
+            parse_target_tree(plain),
+            (vec!["/dev/sda".to_string()], vec![])
+        );
+        assert_eq!(parse_target_tree(""), (vec![], vec![]));
+    }
+
+    #[test]
+    fn only_swap_of_the_target_is_switched_off() {
+        let swaps = "\
+Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
+/dev/zram0                              partition\t8388604\t\t0\t\t100
+/mnt/swap/swapfile                      file\t\t16777212\t0\t\t-2
+/dev/nvme0n1p3                          partition\t4194300\t\t0\t\t-3
+/dev/sdb2                               partition\t4194300\t\t0\t\t-4
+";
+        let target = vec!["/dev/nvme0n1".to_string(), "/dev/nvme0n1p3".to_string()];
+        assert_eq!(
+            target_swaps(swaps, &target),
+            vec![
+                "/mnt/swap/swapfile".to_string(),
+                "/dev/nvme0n1p3".to_string()
+            ]
+        );
+        assert!(target_swaps("", &target).is_empty());
+    }
+
+    /// Runs a real (harmless, unprivileged) command tree and cancels it: the
+    /// command and the child it started are gone, and the step reports a cancel.
+    #[test]
+    fn cancel_stops_a_running_command_and_its_children() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = CancelToken::new();
+        // The shell reports the pid of the child it leaves running in the background.
+        let script = "sleep 300 & echo child-pid=$!; wait".to_string();
+        let worker = {
+            let cancel = cancel.clone();
+            thread::spawn(move || {
+                stream_command(&tx, &cancel, "sh", &["-c".into(), script], &[], false)
+            })
+        };
+        let started = Instant::now();
+        let child_pid: u32 = loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(RunnerEvent::Log(line)) => {
+                    if let Some(pid) = line.strip_prefix("child-pid=") {
+                        break pid.trim().parse().expect("pid");
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => panic!("command did not start: {e}"),
+            }
+        };
+        let alive = |pid: u32| {
+            // Gone, or a zombie waiting to be reaped: either way it runs no more.
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let state = stat[stat.rfind(')')? + 1..].split_whitespace().next()?;
+                    Some(state != "Z" && state != "X")
+                })
+                .unwrap_or(false)
+        };
+        assert!(alive(child_pid));
+
+        assert!(cancel.request());
+        let res = worker.join().unwrap();
+        assert_eq!(res, Err(CANCELLED.to_string()));
+        assert!(
+            started.elapsed() < TERM_GRACE,
+            "SIGTERM should have been enough"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(child_pid) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(child_pid), "the command's child survived the cancel");
+
+        // No further command is started once cancelled.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        assert_eq!(
+            stream_command(&tx, &cancel, "true", &[], &[], false),
+            Err(CANCELLED.to_string())
+        );
+    }
+
+    #[test]
+    fn a_command_that_fails_on_its_own_is_not_a_cancel() {
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancel = CancelToken::new();
+        let err = stream_command(&tx, &cancel, "false", &[], &[], false).unwrap_err();
+        assert!(err.contains("exited with"), "{err}");
+        assert!(!cancel.is_requested());
     }
 }
