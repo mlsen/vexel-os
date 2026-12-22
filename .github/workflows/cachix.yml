@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build vexel-de & vexel-os-tools (x86_64-linux)
+    name: Build vexel-de, vexel-mail & vexel-os-tools (x86_64-linux)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -26,5 +26,5 @@ jobs:
           name: vexel-os
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
 
-      - name: Build vexel-de and vexel-os-tools
-        run: nix build .#vexel-de .#vexel-os-tools --no-link -L
+      - name: Build vexel-de, vexel-mail and vexel-os-tools
+        run: nix build .#vexel-de .#vexel-mail .#vexel-os-tools --no-link -L

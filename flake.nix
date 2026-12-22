@@ -201,6 +201,8 @@
             default = tools;
             vexel-os-tools = tools;
             vexel-de = vexel-de.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
+            # Built with this flake's nixpkgs, as programs.vexel-mail does: CI pushes it to Cachix.
+            vexel-mail = vexel-mail.lib.mkPackage { inherit pkgs; };
           };
         in
         base // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
