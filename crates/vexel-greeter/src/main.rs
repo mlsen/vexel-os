@@ -45,9 +45,9 @@ use wayland_client::{
 };
 
 use crate::greetd::{
-    authenticate_and_start_with_info, current_hostname, discover_users, discover_wayland_sessions,
-    save_last_username, typed_user_name, user_has_enrolled_fingerprints, AuthOutcome, AuthProgress,
-    Denial, LoginCancel, PowerAction, UserAccount, WaylandSession,
+    asks_for_finger, authenticate_and_start_with_info, current_hostname, discover_users,
+    discover_wayland_sessions, save_last_username, typed_user_name, user_has_enrolled_fingerprints,
+    AuthOutcome, AuthProgress, Denial, LoginCancel, PowerAction, UserAccount, WaylandSession,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -199,8 +199,8 @@ struct GreeterApp {
     checking_since: Option<Instant>,
     /// Gives up the running login attempt.
     auth_cancel: LoginCancel,
-    /// When an attempt was last given up: greetd may wait for the reader until then.
-    gave_up_at: Option<Instant>,
+    /// Until then greetd may still wait for the finger of an attempt that was given up.
+    reader_free_at: Option<Instant>,
     auth_rx: Option<Receiver<AuthProgress>>,
     info_msg: String,
     user_has_fprint: bool,
@@ -466,7 +466,7 @@ impl GreeterApp {
         self.info_msg.clear();
         self.error_until = None;
         self.confirm_power = None;
-        if self.gave_up_at.is_some_and(|t| t.elapsed() < READER_WAIT) {
+        if self.reader_free_at.is_some_and(|t| t > Instant::now()) {
             self.info_msg = vexel_i18n::t("greeter.reader_busy");
         }
         self.mark_primary_dirty();
@@ -547,7 +547,13 @@ impl GreeterApp {
             self.auth_rx = None;
             self.checking = false;
             self.checking_since = None;
-            self.gave_up_at = Some(Instant::now());
+            // Only a login that was waiting for a finger keeps greetd busy; giving up the
+            // next one while it waits for that reader does not start the wait again.
+            if self.reader_free_at.is_none_or(|t| t <= Instant::now())
+                && asks_for_finger(&self.info_msg)
+            {
+                self.reader_free_at = Some(Instant::now() + READER_WAIT);
+            }
             self.info_msg.clear();
             self.mark_primary_dirty();
         }
@@ -2144,7 +2150,7 @@ fn main() {
         checking: false,
         checking_since: None,
         auth_cancel: LoginCancel::default(),
-        gave_up_at: None,
+        reader_free_at: None,
         auth_rx: None,
         info_msg: String::new(),
         user_has_fprint: false,

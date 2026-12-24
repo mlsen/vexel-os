@@ -223,7 +223,7 @@ impl LoginCancel {
 
 /// pam_fprintd's request for a finger, e.g. "Place your finger on the fingerprint reader".
 /// PAM only sends texts, and greetd's PAM stack does not translate them.
-fn asks_for_finger(pam_message: &str) -> bool {
+pub fn asks_for_finger(pam_message: &str) -> bool {
     pam_message.to_ascii_lowercase().contains("finger")
 }
 
