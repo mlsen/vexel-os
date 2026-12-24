@@ -90,6 +90,16 @@ let
     ++ [ baseClosure.config.boot.kernelPackages.framework-laptop-kmod ]
   );
 
+  # A dual boot shows the boot menu and keeps fewer generations (see `dual_boot_block` in
+  # crates/vexel-install/src/generator.rs). That makes another boot loader installer, which
+  # nixpkgs checks with mypy when building it, far too much to bring along.
+  dualBootInstaller = (baseClosure.extendModules {
+    modules = [{
+      boot.loader.timeout = 5;
+      boot.loader.systemd-boot.configurationLimit = 5;
+    }];
+  }).config.system.build.installBootLoader;
+
   offlineManifest = pkgs.writeText "vexel-os-offline-manifest.json" (builtins.toJSON {
     distro = "VEXEL OS";
     stateVersion = "26.11";
@@ -127,6 +137,7 @@ in
     storeContents = lib.optionals offline ([
       baseClosure.config.system.build.toplevel
       baseClosure.config.system.build.destroyFormatMount
+      dualBootInstaller
       diskoPkg
       pkgs.nixos-install-tools
       nixpkgs

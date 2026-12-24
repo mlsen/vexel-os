@@ -151,6 +151,14 @@ struct Cli {
     /// Filesystem choice: btrfs or ext4 (for CLI dry-run)
     #[arg(long, default_value = "btrfs")]
     fs: String,
+
+    /// Dual boot into this partition instead of erasing the disk (for CLI dry-run)
+    #[arg(long, requires = "esp")]
+    root: Option<String>,
+
+    /// Existing EFI partition of a dual boot (for CLI dry-run)
+    #[arg(long, requires = "root")]
+    esp: Option<String>,
 }
 
 struct InstallerApp {
@@ -1477,6 +1485,12 @@ fn run_dry_run(cli: Cli, mut probe: SystemProbe, theme_id: String) {
         .or_else(|| probe.first_installable_disk().map(|d| d.path.clone()))
     {
         plan.disk_device = disk;
+    }
+    if let (Some(esp_partition), Some(root_partition)) = (cli.esp, cli.root) {
+        plan.partition_mode = PartitionMode::ExistingPartitions {
+            esp_partition,
+            root_partition,
+        };
     }
 
     let dry_dir = cli.dry_run_dir.expect("checked by caller");

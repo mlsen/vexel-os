@@ -53,6 +53,7 @@ def medium_paths(config):
 
 # name -> (CLI arguments of the dry run, [(text in configuration.nix, replacement)])
 LUKS = ["--encrypt"]
+DUAL_BOOT = ["--esp", "/dev/nvme0n1p1", "--root", "/dev/nvme0n1p4"]
 TPM2 = ('snapshots.enable = true;', 'snapshots.enable = true;\n    security.tpm2.enable = true;')
 VARIANTS = {
     "btrfs": ([], []),
@@ -67,7 +68,8 @@ VARIANTS = {
     "auto-login": ([], [("autoLoginUser = null;", 'autoLoginUser = "user";')]),
     "hibernation": ([], [("snapshots.enable = true;",
                           "hibernation = { enable = true; swapSizeMb = 8192; };")]),
-    "dual boot": ([], [("\n    ./disko.nix", "")]),
+    "dual boot": (DUAL_BOOT, []),
+    "dual boot, ext4": (["--fs", "ext4", *DUAL_BOOT], []),
     "amd": ([], [('gpu = "auto";', 'gpu = "amd";')]),
     "intel": ([], [('gpu = "auto";', 'gpu = "intel";')]),
     "english": (["--theme", "catppuccin-latte"], [
@@ -75,11 +77,16 @@ VARIANTS = {
     "french keyboard": ([], [('layout = "us,de"', 'layout = "fr,us"'),
                              ('variant = "altgr-intl,"', 'variant = ","')]),
 }
-DUAL_BOOT_FS = """
-  fileSystems."/" = { device = "/dev/disk/by-uuid/1b2c"; fsType = "btrfs"; options = [ "subvol=@" ]; };
-  fileSystems."/boot" = { device = "/dev/disk/by-uuid/3D4E"; fsType = "vfat"; };
-}
-"""
+
+
+def dual_boot_filesystems(ext4):
+    """What nixos-generate-config writes about the mounted partitions."""
+    mounts = {"/": "@"} if ext4 else {"/": "@", "/home": "@home", "/nix": "@nix", "/var/log": "@log"}
+    lines = [f'fileSystems."{at}" = {{ device = "/dev/disk/by-uuid/1b2c"; '
+             + ('fsType = "ext4"; };' if ext4 else f'fsType = "btrfs"; options = [ "subvol={sub}" ]; }};')
+             for at, sub in mounts.items()]
+    lines.append('fileSystems."/boot" = { device = "/dev/disk/by-uuid/3D4E"; fsType = "vfat"; };')
+    return "".join(f"  {line}\n" for line in lines) + "}\n"
 
 
 def hardware_profiles():
@@ -167,8 +174,9 @@ def generate(root, item):
     for file, text in files.items():
         (target / file).write_text(text)
     hardware = HARDWARE % (("amd",) * 2 if index % 2 else ("intel",) * 2)
-    if name == "dual boot":
-        hardware = hardware.rstrip().removesuffix("}") + DUAL_BOOT_FS
+    dual_boot = "--root" in args
+    if dual_boot:
+        hardware = hardware.rstrip().removesuffix("}") + dual_boot_filesystems("ext4" in args)
     (target / "hardware-configuration.nix").write_text(hardware)
     host = re.search(r'nixosConfigurations\."?([\w-]+)', files["flake.nix"])[1]
     base = f"path:{target}#nixosConfigurations.{host}.config.system.build"
@@ -176,7 +184,7 @@ def generate(root, item):
     try:
         return name, [attempt("nix", "eval", "--raw", *opts, f"{base}.{attr}.drvPath")
                       for attr in ("toplevel", "destroyFormatMount")
-                      if name != "dual boot" or attr == "toplevel"]
+                      if not dual_boot or attr == "toplevel"]
     except Failed as err:
         return name, err
 
