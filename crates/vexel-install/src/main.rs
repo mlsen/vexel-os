@@ -432,6 +432,7 @@ impl InstallerApp {
                     self.wizard.plan.offline_mode = was_online && self.wizard.probe.offline_ready;
                 }
                 self.wizard.plan.gpu_prime = self.wizard.probe.gpu_prime.clone();
+                self.wizard.plan.nvidia_driver = self.wizard.probe.nvidia_driver;
                 self.start_wifi_scan();
                 self.wizard.selected_disk_idx = self
                     .wizard
@@ -609,7 +610,7 @@ impl InstallerApp {
                 self.dirty = true;
             }
             HitAction::SetGpu(gpu) => {
-                self.wizard.plan.gpu = gpu;
+                self.wizard.select_gpu(gpu);
                 self.dirty = true;
             }
             HitAction::ToggleLaptop => {
@@ -1419,6 +1420,7 @@ fn run_dry_run(cli: Cli, probe: SystemProbe, theme_id: String) {
         theme: theme_id,
         gpu: probe.gpu_vendor,
         gpu_prime: probe.gpu_prime.clone(),
+        nvidia_driver: probe.nvidia_driver,
         laptop: probe.is_laptop,
         encrypt_luks: cli.encrypt,
         offline_mode: cli.offline || (probe.offline_ready && !probe.network_online),

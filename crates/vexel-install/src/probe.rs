@@ -37,6 +37,40 @@ impl GpuVendor {
     }
 }
 
+/// Which NVIDIA driver a card needs. The generations are told apart by the PCI device
+/// ID (NVIDIA's list of supported products for driver 620).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NvidiaDriver {
+    /// Turing (GTX 16xx, RTX 20xx) and newer: open kernel modules.
+    Open,
+    /// Maxwell, Pascal and Volta: driver 580 is the last one that knows them.
+    Legacy580,
+    /// The current driver with closed modules, for a card that could not be identified.
+    Current,
+}
+
+impl NvidiaDriver {
+    /// The value for `vexelOs.hardware.gpu`.
+    pub fn as_nix_str(self) -> &'static str {
+        match self {
+            NvidiaDriver::Open => "nvidia-open",
+            NvidiaDriver::Legacy580 => "nvidia-legacy-580",
+            NvidiaDriver::Current => "nvidia",
+        }
+    }
+
+    /// `None`: older than every driver VEXEL OS offers (Kepler and before). Only the
+    /// free driver works there, and NVIDIA's own would leave the screen black.
+    pub fn for_device(device_id: Option<u32>) -> Option<Self> {
+        match device_id {
+            None => Some(NvidiaDriver::Current),
+            Some(0x1e00..) => Some(NvidiaDriver::Open),
+            Some(0x1340..) => Some(NvidiaDriver::Legacy580),
+            Some(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionInfo {
     pub name: String,
@@ -128,6 +162,9 @@ pub struct SystemProbe {
     pub gpu_vendor: GpuVendor,
     /// PRIME render offload for an NVIDIA GPU next to an integrated one.
     pub gpu_prime: Option<PrimeOffload>,
+    pub nvidia_driver: NvidiaDriver,
+    /// There is an NVIDIA GPU, but none that NVIDIA's drivers still support.
+    pub nvidia_too_old: bool,
     pub gpu_description: String,
     pub memory_gib: f32,
     pub cpu_model: String,
@@ -156,6 +193,8 @@ impl SystemProbe {
         let GpuDetection {
             vendor: gpu_vendor,
             prime: gpu_prime,
+            nvidia_driver,
+            nvidia_too_old,
             vendors: gpu_vendors,
             description: gpu_description,
         } = detect_gpu();
@@ -183,6 +222,8 @@ impl SystemProbe {
             offline_inputs_dir,
             gpu_vendor,
             gpu_prime,
+            nvidia_driver,
+            nvidia_too_old,
             gpu_description,
             memory_gib,
             cpu_model,
@@ -614,6 +655,8 @@ pub struct GpuDevice {
     /// [`GpuVendor::Auto`] stands for everything without a preset of its own
     /// (virtio, QXL, VMware, Matrox, ...).
     pub vendor: GpuVendor,
+    /// PCI device ID, when the source told.
+    pub device_id: Option<u32>,
     /// `(domain, bus, device, function)`, when the source told.
     pub pci_address: Option<(u32, u32, u32, u32)>,
     pub description: String,
@@ -666,6 +709,9 @@ pub struct GpuDetection {
     pub vendor: GpuVendor,
     /// Set on NVIDIA machines that also have an Intel or AMD GPU.
     pub prime: Option<PrimeOffload>,
+    pub nvidia_driver: NvidiaDriver,
+    pub nvidia_too_old: bool,
+    /// Without NVIDIA GPUs that are too old for the driver.
     pub vendors: GpuVendors,
     pub description: String,
 }
@@ -695,13 +741,17 @@ fn parse_pci_address(s: &str) -> Option<(u32, u32, u32, u32)> {
 
 /// The `[vvvv:dddd]` at the end of an `lspci -nn` line (the class code earlier
 /// in the line is `[cccc]`, without a colon).
-fn lspci_vendor_id(line: &str) -> Option<u32> {
+fn lspci_pci_ids(line: &str) -> Option<(u32, u32)> {
     line.match_indices('[').rev().find_map(|(i, _)| {
         let inner = line[i + 1..].split(']').next()?;
         let (vendor, device) = inner.split_once(':')?;
-        (vendor.len() == 4 && device.len() == 4)
-            .then(|| u32::from_str_radix(vendor, 16).ok())
-            .flatten()
+        if vendor.len() != 4 || device.len() != 4 {
+            return None;
+        }
+        Some((
+            u32::from_str_radix(vendor, 16).ok()?,
+            u32::from_str_radix(device, 16).ok()?,
+        ))
     })
 }
 
@@ -723,7 +773,8 @@ pub fn parse_lspci_gpus(output: &str) -> Vec<GpuDevice> {
             .unwrap_or_else(|| line.trim().to_string());
         // The numeric vendor ID decides; names are only the fallback for output
         // without IDs (plain `lspci`).
-        let vendor = match lspci_vendor_id(line).map(gpu_vendor_from_pci_id) {
+        let ids = lspci_pci_ids(line);
+        let vendor = match ids.map(|(vendor, _)| gpu_vendor_from_pci_id(vendor)) {
             Some(v) => v,
             None if lower.contains("nvidia") => GpuVendor::Nvidia,
             None if lower.contains("amd/ati")
@@ -738,6 +789,7 @@ pub fn parse_lspci_gpus(output: &str) -> Vec<GpuDevice> {
         let pci_address = line.split_whitespace().next().and_then(parse_pci_address);
         gpus.push(GpuDevice {
             vendor,
+            device_id: ids.map(|(_, device)| device),
             pci_address,
             description,
         });
@@ -764,20 +816,22 @@ pub fn read_sysfs_gpus(pci_devices_dir: &Path) -> Vec<GpuDevice> {
         let Some(vendor_id) = read_hex(dir.join("vendor")) else {
             continue;
         };
-        let device_id = read_hex(dir.join("device")).unwrap_or(0);
+        let device_id = read_hex(dir.join("device"));
         let vendor = gpu_vendor_from_pci_id(vendor_id);
         let name = entry.file_name().to_string_lossy().into_owned();
         gpus.push(GpuDevice {
             vendor,
+            device_id,
             pci_address: parse_pci_address(&name),
             description: format!(
-                "{} [{vendor_id:04x}:{device_id:04x}]",
+                "{} [{vendor_id:04x}:{:04x}]",
                 match vendor {
                     GpuVendor::Nvidia => "NVIDIA",
                     GpuVendor::Amd => "AMD",
                     GpuVendor::Intel => "Intel",
                     GpuVendor::Auto => "GPU",
-                }
+                },
+                device_id.unwrap_or(0)
             ),
         });
     }
@@ -794,11 +848,34 @@ pub fn choose_gpu_setup(gpus: &[GpuDevice]) -> GpuDetection {
         return GpuDetection {
             vendor: GpuVendor::Auto,
             prime: None,
+            nvidia_driver: NvidiaDriver::Current,
+            nvidia_too_old: false,
             vendors: GpuVendors::default(),
             description: "Generic / Virtual GPU".into(),
         };
     }
-    let first = |v: GpuVendor| gpus.iter().find(|g| g.vendor == v);
+    // An NVIDIA GPU no driver supports any more counts as none: the machine runs on its
+    // other GPU, or on the free driver.
+    let driver_of = |g: &GpuDevice| match g.vendor {
+        GpuVendor::Nvidia => NvidiaDriver::for_device(g.device_id),
+        _ => None,
+    };
+    let first = |v: GpuVendor| {
+        gpus.iter()
+            .find(|g| g.vendor == v && (v != GpuVendor::Nvidia || driver_of(g).is_some()))
+    };
+    // Two generations in one machine: only the older driver knows both.
+    let nvidia_drivers: Vec<NvidiaDriver> = gpus.iter().filter_map(driver_of).collect();
+    let nvidia_driver = if nvidia_drivers.contains(&NvidiaDriver::Legacy580) {
+        NvidiaDriver::Legacy580
+    } else {
+        nvidia_drivers
+            .first()
+            .copied()
+            .unwrap_or(NvidiaDriver::Current)
+    };
+    let nvidia_too_old =
+        nvidia_drivers.is_empty() && gpus.iter().any(|g| g.vendor == GpuVendor::Nvidia);
     let vendors = GpuVendors {
         amd: first(GpuVendor::Amd).is_some(),
         intel: first(GpuVendor::Intel).is_some(),
@@ -831,6 +908,8 @@ pub fn choose_gpu_setup(gpus: &[GpuDevice]) -> GpuDetection {
     GpuDetection {
         vendor,
         prime,
+        nvidia_driver,
+        nvidia_too_old,
         vendors,
         description,
     }
@@ -1062,7 +1141,9 @@ pub fn match_nixos_hardware_profile(
             if all.contains("7040") {
                 return exact("framework-16-7040-amd");
             }
-            return guess("framework");
+            // Unknown generation: the general "framework" module only fails with a
+            // request to pick a model, so there is nothing to offer.
+            return None;
         }
         if all.contains("laptop 12") {
             return exact("framework-12-13th-gen-intel");
@@ -1082,7 +1163,7 @@ pub fn match_nixos_hardware_profile(
                 return exact(attr);
             }
         }
-        return guess("framework");
+        return None;
     }
 
     if all.contains("thinkpad") {
@@ -1707,6 +1788,58 @@ mod tests {
             text.push_str(line);
         }
         choose_gpu_setup(&parse_lspci_gpus(&text))
+    }
+
+    #[test]
+    fn nvidia_generations_get_the_driver_that_supports_them() {
+        let card = |id: &str| {
+            detect(&[&format!(
+                "0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation X [10de:{id}]"
+            )])
+        };
+        for (id, driver) in [
+            ("1340", NvidiaDriver::Legacy580), // GeForce 830M
+            ("1b80", NvidiaDriver::Legacy580), // GTX 1080
+            ("1db1", NvidiaDriver::Legacy580), // Tesla V100
+            ("1e04", NvidiaDriver::Open),      // RTX 2080 Ti
+            ("2182", NvidiaDriver::Open),      // GTX 1660 Ti
+            ("2c02", NvidiaDriver::Open),      // RTX 5080
+        ] {
+            let got = card(id);
+            assert_eq!(got.vendor, GpuVendor::Nvidia, "{id}");
+            assert_eq!(got.nvidia_driver, driver, "{id}");
+            assert!(!got.nvidia_too_old, "{id}");
+        }
+
+        // GTX 780 and the GT 730M next to an Intel GPU: no driver left for them.
+        let kepler = card("1004");
+        assert_eq!(kepler.vendor, GpuVendor::Auto);
+        assert!(kepler.nvidia_too_old);
+        let hybrid = detect(&[
+            LSPCI_INTEL,
+            "0000:01:00.0 3D controller [0302]: NVIDIA Corporation GK208M [10de:1290]",
+        ]);
+        assert_eq!(hybrid.vendor, GpuVendor::Intel);
+        assert_eq!(hybrid.prime, None);
+        assert!(!hybrid.vendors.nvidia, "no NVIDIA variant of the profile");
+
+        // Two generations: the driver that knows both.
+        let both = detect(&[
+            "0000:01:00.0 VGA compatible controller [0300]: NVIDIA Corporation X [10de:2182]",
+            "0000:02:00.0 VGA compatible controller [0300]: NVIDIA Corporation X [10de:1b80]",
+        ]);
+        assert_eq!(both.nvidia_driver, NvidiaDriver::Legacy580);
+    }
+
+    #[test]
+    fn a_framework_of_unknown_generation_gets_no_profile() {
+        for product in ["Laptop 13", "Laptop 16", "Laptop 13 (Something New)"] {
+            assert_eq!(
+                match_nixos_hardware_profile("Framework", "", product, GpuVendor::Amd),
+                None,
+                "{product}"
+            );
+        }
     }
 
     #[test]

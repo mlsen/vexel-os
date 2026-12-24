@@ -66,7 +66,7 @@ The Live-ISO automatically boots into VEXEL DE and presents the **Welcome Dialog
    - Pick **Btrfs** (recommended: `@`, `@home`, `@nix`, `@log` with `compress=zstd`) or **ext4**.
    - Optionally enable **LUKS2 full-disk encryption** and enter your disk passphrase.
 4. **User & Host:** Set hostname, username, full name, password (hashed locally via `yescrypt`/SHA-512 — never stored in plaintext), and optional auto-login.
-5. **Hardware & Profiles:** Review detected GPU driver preset (`auto` / `amd` / `intel` / `nvidia`) and laptop power tuning (`thermald`, `power-profiles-daemon`, `upower`, `fwupd`), then toggle optional `dev` and `gaming` profiles.
+5. **Hardware & Profiles:** Review detected GPU driver preset (`auto` / `amd` / `intel` / NVIDIA, where the installer picks the driver generation that fits the card) and laptop power tuning (`thermald`, `power-profiles-daemon`, `upower`, `fwupd`), then toggle optional `dev` and `gaming` profiles.
 6. **Summary, Config Preview & Install:**
    - Click **Preview NixOS Config** to inspect the exact `flake.nix`, `configuration.nix`, and `disko.nix` that will be written to `/etc/nixos/`.
    - Click **Install Now** and watch the live progress bar & log as `disko`, `nixos-generate-config`, and `nixos-install` run.
@@ -89,7 +89,7 @@ Your installed system lives cleanly in `/etc/nixos/`:
 ```
 
 ### NVIDIA GPUs
-Which driver works depends on the generation of the GPU. Set it in `/etc/nixos/configuration.nix` if the screen stays black or the desktop is slow:
+Which driver works depends on the generation of the GPU. The installer picks it by the PCI device ID; set it yourself in `/etc/nixos/configuration.nix` if the screen stays black or the desktop is slow:
 
 | GPU | `vexelOs.hardware.gpu` |
 |---|---|

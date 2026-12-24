@@ -416,6 +416,7 @@ impl WizardState {
             theme: theme_id,
             gpu: probe.gpu_vendor,
             gpu_prime: probe.gpu_prime.clone(),
+            nvidia_driver: probe.nvidia_driver,
             laptop: probe.is_laptop,
             offline_mode: force_offline || (probe.offline_ready && !probe.network_online),
             // Never pre-fill an account name: the user has to choose their own.
@@ -526,6 +527,15 @@ impl WizardState {
             cancelling: false,
             cancel_outcome: None,
         }
+    }
+
+    pub fn select_gpu(&mut self, gpu: GpuVendor) {
+        // Its driver would not find the card and would lock out the one that does.
+        if gpu == GpuVendor::Nvidia && self.probe.nvidia_too_old {
+            self.validation_error = Some(vexel_i18n::t("install.gpu.nvidia_too_old"));
+            return;
+        }
+        self.plan.gpu = gpu;
     }
 
     pub fn open_dialog(&mut self, dialog: Dialog) {
@@ -4338,7 +4348,7 @@ pub fn render_installer(
                         (
                             "Hardware & Theme",
                             format!(
-                                "GPU: {}{} · Laptop: {} · Theme: {}",
+                                "GPU: {}{}{} · Laptop: {} · Theme: {}",
                                 // "Auto (Generic / Mesa)" -> "Auto": with the note the theme did not fit.
                                 state
                                     .plan
@@ -4347,6 +4357,10 @@ pub fn render_installer(
                                     .split(" (")
                                     .next()
                                     .unwrap_or_default(),
+                                match state.plan.gpu_preset() {
+                                    "nvidia-legacy-580" => " 580",
+                                    _ => "",
+                                },
                                 // Hybrid machine: the integrated GPU drives the screens.
                                 match state.plan.prime_offload().map(|p| p.integrated) {
                                     Some(GpuVendor::Amd) => " + PRIME (AMD)",
@@ -5729,6 +5743,8 @@ mod tests {
             is_live_medium: false,
             gpu_vendor: GpuVendor::Intel,
             gpu_prime: None,
+            nvidia_driver: crate::probe::NvidiaDriver::Current,
+            nvidia_too_old: false,
             gpu_description: "Intel UHD Graphics 620".into(),
             memory_gib: 16.0,
             cpu_model: "Intel Core i7-8565U".into(),
@@ -5873,6 +5889,18 @@ mod tests {
         assert_eq!(state.selected_root_path, None);
         assert_eq!(state.dual_confirm_input.text(), "");
         assert!(state.validate_current_step().is_err());
+    }
+
+    #[test]
+    fn the_nvidia_driver_is_not_offered_for_a_card_it_dropped() {
+        let mut probe = sample_probe();
+        probe.nvidia_too_old = true;
+        let mut state = WizardState::new(probe, "catppuccin-frappe".into(), true, false);
+        state.select_gpu(GpuVendor::Nvidia);
+        assert_eq!(state.plan.gpu, GpuVendor::Intel);
+        assert!(state.validation_error.is_some());
+        state.select_gpu(GpuVendor::Auto);
+        assert_eq!(state.plan.gpu, GpuVendor::Auto);
     }
 
     #[test]

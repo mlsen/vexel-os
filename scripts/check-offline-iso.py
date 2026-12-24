@@ -157,7 +157,7 @@ def generate(root, item):
     files = {f: (target / f).read_text() for f in ("configuration.nix", "flake.nix")}
     text = files["configuration.nix"]
     text = re.sub(r"laptop = \w+;(\s*(fingerprint|nixosHardwareProfile) = [^;]+;)*", "laptop = false;", text)
-    text = re.sub(r'gpu = "\w+";(\s*prime = \{.*?\};)?', 'gpu = "auto";', text, flags=re.S)
+    text = re.sub(r'gpu = "[\w-]+";(\s*prime = \{.*?\};)?', 'gpu = "auto";', text, flags=re.S)
     files["configuration.nix"] = text
     for *file, old, new in edits:
         file = file[0] if file else "configuration.nix"
