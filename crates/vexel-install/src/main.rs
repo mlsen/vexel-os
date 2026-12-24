@@ -326,6 +326,11 @@ impl InstallerApp {
             HitAction::DialogConfirm => {
                 match self.wizard.dialog.take() {
                     Some(Dialog::Quit) if !self.wizard.installing => self.exit = true,
+                    Some(Dialog::ReplaceNixosBoot) => {
+                        self.wizard.plan.replace_nixos_on_esp =
+                            self.wizard.selected_esp_path.clone();
+                        self.handle_action(HitAction::StartInstall);
+                    }
                     Some(Dialog::CancelInstall) => {
                         // Refused once the boot loader is being installed: the footer
                         // then says that it is too late.
@@ -1610,6 +1615,11 @@ fn main() {
                                 disk_touched,
                                 released,
                             });
+                            runner_done = true;
+                            app.dirty = true;
+                        }
+                        RunnerEvent::EspHasNixos => {
+                            app.wizard.ask_to_replace_nixos_boot();
                             runner_done = true;
                             app.dirty = true;
                         }

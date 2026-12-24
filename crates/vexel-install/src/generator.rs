@@ -280,6 +280,8 @@ pub struct InstallPlan {
     pub gpu_prime: Option<PrimeOffload>,
     /// The driver the NVIDIA GPU of this machine needs, while `gpu` is NVIDIA.
     pub nvidia_driver: NvidiaDriver,
+    /// The EFI partition on which the user agreed to replace another NixOS's boot loader.
+    pub replace_nixos_on_esp: Option<String>,
     pub laptop: bool,
     pub enable_fingerprint: bool,
     pub nixos_hardware_profile: Option<String>,
@@ -339,6 +341,7 @@ impl Default for InstallPlan {
             gpu: GpuVendor::Auto,
             gpu_prime: None,
             nvidia_driver: NvidiaDriver::Current,
+            replace_nixos_on_esp: None,
             laptop: false,
             enable_fingerprint: false,
             nixos_hardware_profile: None,

@@ -159,6 +159,10 @@ pub enum RunnerEvent {
     Phase(InstallPhase),
     Log(String),
     Finished(Result<(), String>),
+    /// Stopped before anything was written: the chosen EFI partition boots another NixOS,
+    /// which this installation would replace. Only goes on with
+    /// [`InstallPlan::replace_nixos_on_esp`].
+    EspHasNixos,
     /// The user cancelled; processes are stopped and the target is released.
     Cancelled {
         /// The target had already been partitioned or formatted.
@@ -241,6 +245,9 @@ impl CancelToken {
 /// What a step returns once [`CancelToken::request`] was honoured. Never shown:
 /// the UI gets [`RunnerEvent::Cancelled`] instead.
 const CANCELLED: &str = "cancelled by the user";
+
+/// Likewise for [`RunnerEvent::EspHasNixos`].
+const ESP_HAS_NIXOS: &str = "the EFI partition boots another NixOS";
 
 /// How long a stopped command gets to wind down after SIGTERM before SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(8);
@@ -446,6 +453,65 @@ fn nix_error_reason(stderr: &[String]) -> Option<String> {
     (!reason.is_empty()).then_some(reason)
 }
 
+/// A previous attempt that failed half-way leaves the target mounted below /mnt; the
+/// safety checks would then refuse every retry.
+fn unmount_leftovers(tx: &Sender<RunnerEvent>, cancel: &CancelToken) {
+    if mounted_at_or_below("/mnt") {
+        let _ = tx.send(RunnerEvent::Log(
+            "Unmounting what an earlier attempt left below /mnt…".into(),
+        ));
+        let args = ["-R".into(), "/mnt".into()];
+        let _ = stream_command(tx, cancel, "umount", &args, &[], true);
+    }
+}
+
+/// Whether the EFI partition mounted at `esp` holds what NixOS puts there for
+/// systemd-boot. Its installer keeps the files of its own system and deletes all others
+/// with these names, so two NixOS on one EFI partition take each other's boot entries.
+fn esp_has_nixos(esp: &Path) -> std::io::Result<bool> {
+    let any = |dir: PathBuf, hit: &dyn Fn(&str) -> bool| match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                if hit(&entry?.file_name().to_string_lossy()) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    Ok(any(esp.join("EFI/nixos"), &|_| true)?
+        || any(esp.join("loader/entries"), &|name| {
+            name.starts_with("nixos-") && name.ends_with(".conf")
+        })?)
+}
+
+/// Looks for another NixOS on the EFI partition of a dual boot, through a read-only mount.
+fn check_esp(
+    tx: &Sender<RunnerEvent>,
+    cancel: &CancelToken,
+    esp_partition: &str,
+) -> Result<(), String> {
+    unmount_leftovers(tx, cancel);
+    let args = [
+        "-o".into(),
+        "ro,umask=0022".into(),
+        esp_partition.to_string(),
+        "/mnt".into(),
+    ];
+    stream_command(tx, cancel, "mount", &args, &[], true)?;
+    let found = esp_has_nixos(Path::new("/mnt"));
+    run_streamed(tx, None, "umount", &["/mnt".into()], &[], true)?;
+    match found {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(ESP_HAS_NIXOS.into()),
+        Err(e) => Err(format!(
+            "failed to read the EFI partition {esp_partition}: {e}"
+        )),
+    }
+}
+
 /// An online installation downloads the system after the disk has been erased, so the
 /// package server has to answer before that. The state shown in the UI can be older.
 fn require_internet(tx: &Sender<RunnerEvent>, cancel: &CancelToken) -> Result<(), String> {
@@ -477,7 +543,6 @@ fn check_configuration(
     staging_dir: &Path,
     offline_inputs_dir: &Path,
 ) -> Result<(), String> {
-    let _ = tx.send(RunnerEvent::Phase(InstallPhase::CheckingConfig));
     // A directory of its own: nix copies all of it into the store, which everyone can
     // read, and the staging directory also holds the LUKS key.
     let dir = staging_dir.join("check");
@@ -1062,6 +1127,10 @@ pub fn spawn_installation(
                         released,
                     });
                 }
+                Err(err) if err == ESP_HAS_NIXOS => {
+                    let _ = tx.send(RunnerEvent::Log(format!("Stopped: {err}")));
+                    let _ = tx.send(RunnerEvent::EspHasNixos);
+                }
                 Err(err) => {
                     let _ = tx.send(RunnerEvent::Log(format!("ERROR: {err}")));
                     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Failed));
@@ -1121,6 +1190,12 @@ fn run_installation_blocking(
     let staging = PrivateStagingDir::create()?;
     let staging_dir = staging.path();
 
+    let _ = tx.send(RunnerEvent::Phase(InstallPhase::CheckingConfig));
+    if let PartitionMode::ExistingPartitions { esp_partition, .. } = &plan.partition_mode {
+        if plan.replace_nixos_on_esp.as_ref() != Some(esp_partition) {
+            check_esp(tx, cancel, esp_partition)?;
+        }
+    }
     if !plan.offline_mode {
         require_internet(tx, cancel)?;
     }
@@ -1195,21 +1270,7 @@ fn run_installation_blocking(
         } => {
             drop(luks_passphrase);
             let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
-            // A previous attempt that failed half-way leaves the target mounted below
-            // /mnt; the safety check below would then refuse every retry.
-            if mounted_at_or_below("/mnt") {
-                let _ = tx.send(RunnerEvent::Log(
-                    "Unmounting what an earlier attempt left below /mnt…".into(),
-                ));
-                let _ = stream_command(
-                    tx,
-                    cancel,
-                    "umount",
-                    &["-R".into(), "/mnt".into()],
-                    &[],
-                    true,
-                );
-            }
+            unmount_leftovers(tx, cancel);
             // Last-moment safety net: re-read both partitions from the kernel and refuse
             // anything that looks like Windows, BitLocker, LUKS or a mounted filesystem,
             // even if the UI state was stale.
@@ -1550,6 +1611,29 @@ mod tests {
             Some("attribute 'foo' missing".into())
         );
         assert_eq!(nix_error_reason(&lines("killed")), None);
+    }
+
+    #[test]
+    fn another_nixos_on_the_efi_partition_is_found() {
+        let esp = std::env::temp_dir().join(format!("vexel-esp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&esp);
+        fs::create_dir_all(&esp).unwrap();
+        assert!(!esp_has_nixos(&esp).unwrap(), "empty");
+
+        // Windows, and another Linux with systemd-boot.
+        fs::create_dir_all(esp.join("EFI/Microsoft/Boot")).unwrap();
+        fs::create_dir_all(esp.join("loader/entries")).unwrap();
+        fs::write(esp.join("loader/entries/arch.conf"), "").unwrap();
+        fs::create_dir_all(esp.join("EFI/nixos")).unwrap();
+        assert!(!esp_has_nixos(&esp).unwrap());
+
+        let entry = esp.join("loader/entries/nixos-generation-12.conf");
+        fs::write(&entry, "").unwrap();
+        assert!(esp_has_nixos(&esp).unwrap());
+        fs::remove_file(&entry).unwrap();
+        fs::write(esp.join("EFI/nixos/abc-linux-6.18-bzImage.efi"), "").unwrap();
+        assert!(esp_has_nixos(&esp).unwrap());
+        let _ = fs::remove_dir_all(&esp);
     }
 
     #[test]

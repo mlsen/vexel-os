@@ -266,6 +266,8 @@ pub enum Dialog {
     Quit,
     /// Stop the running installation.
     CancelInstall,
+    /// Install although the EFI partition holds the boot entries of another NixOS.
+    ReplaceNixosBoot,
 }
 
 /// How a cancelled installation ended, see `RunnerEvent::Cancelled`.
@@ -582,6 +584,14 @@ impl WizardState {
         }
     }
 
+    /// The runner found another NixOS on the EFI partition and stopped before it wrote
+    /// anything: back to the summary with the question.
+    pub fn ask_to_replace_nixos_boot(&mut self) {
+        self.end_installation();
+        self.phase = None;
+        self.open_dialog(Dialog::ReplaceNixosBoot);
+    }
+
     /// The running installation can still be stopped (see [`CancelToken`]).
     pub fn can_cancel_install(&self) -> bool {
         self.installing
@@ -609,6 +619,16 @@ impl WizardState {
                 t("install.quit.confirm"),
                 t("common.cancel"),
                 false,
+            ),
+            Dialog::ReplaceNixosBoot => (
+                t("install.esp.title"),
+                vexel_i18n::tf(
+                    "install.esp.body",
+                    &[("esp", self.selected_esp_path.as_deref().unwrap_or("EFI"))],
+                ),
+                t("install.esp.confirm"),
+                t("common.cancel"),
+                true,
             ),
             Dialog::CancelInstall => (
                 t("install.cancel.title"),
@@ -6275,6 +6295,22 @@ mod tests {
         assert!(state.target_left_incomplete());
         state.phase = Some(InstallPhase::Completed);
         assert!(!state.target_left_incomplete());
+    }
+
+    #[test]
+    fn replacing_another_nixos_boot_loader_is_asked_first() {
+        let mut state = WizardState::new(windows_probe(), "catppuccin-frappe".into(), false, false);
+        state.step = WizardStep::Summary;
+        state.installing = true;
+        state.phase = Some(InstallPhase::CheckingConfig);
+        state.cancel = Some(CancelToken::new());
+        state.ask_to_replace_nixos_boot();
+        assert!(!state.installing && !state.target_left_incomplete());
+        assert_eq!(state.phase, None);
+        assert!(!state.dialog_focus_confirm, "Enter changes nothing");
+        let (_, body, _, _, destructive) = state.dialog_texts().unwrap();
+        assert!(destructive);
+        assert!(body.contains("/dev/nvme0n1p1"), "{body}");
     }
 
     #[test]
