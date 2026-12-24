@@ -366,6 +366,9 @@ fn flake_input_args(offline_inputs_dir: &Path) -> Vec<String> {
     args
 }
 
+/// Thrown by the evaluation in [`build_check_args`].
+const NVIDIA_NOT_ON_MEDIUM: &str = "vexel-install: the NVIDIA driver is not on the medium";
+
 /// `nix eval` of the system `nixos-install` is going to build from the flake in `dir`.
 fn build_check_args(plan: &InstallPlan, dir: &Path, offline_inputs_dir: &Path) -> Vec<String> {
     let mut args: Vec<String> = [
@@ -381,10 +384,22 @@ fn build_check_args(plan: &InstallPlan, dir: &Path, offline_inputs_dir: &Path) -
     .map(String::from)
     .to_vec();
     args.push(format!(
-        "path:{}#nixosConfigurations.\"{}\".config.system.build.toplevel.drvPath",
+        "path:{}#nixosConfigurations.\"{}\".config",
         dir.display(),
         plan.host_name.trim()
     ));
+    let system = "config.system.build.toplevel.drvPath";
+    args.push("--apply".to_string());
+    args.push(if plan.offline_mode {
+        // Some hardware profiles bring the driver whatever GPU was picked. It evaluates,
+        // but could only be downloaded after the disk has been erased.
+        format!(
+            "config: if config.hardware.nvidia.enabled or false \
+             then throw \"{NVIDIA_NOT_ON_MEDIUM}\" else {system}"
+        )
+    } else {
+        format!("config: {system}")
+    });
     args.extend(flake_input_args(offline_inputs_dir));
     if plan.offline_mode {
         args.push("--offline".to_string());
@@ -582,6 +597,15 @@ fn check_configuration(
         false,
     );
     match res {
+        Err(err)
+            if err != CANCELLED
+                && output
+                    .stderr
+                    .iter()
+                    .any(|l| l.contains(NVIDIA_NOT_ON_MEDIUM)) =>
+        {
+            Err(vexel_i18n::t("install.check.nvidia_offline"))
+        }
         Err(err) if err != CANCELLED => Err(vexel_i18n::tf(
             "install.check.failed",
             &[(
@@ -1553,8 +1577,15 @@ mod tests {
             ..Default::default()
         };
         let check = build_check_args(&plan, Path::new("/run/x/check"), &base);
-        assert!(check.iter().any(|a| a
-            == "path:/run/x/check#nixosConfigurations.\"thinkpad\".config.system.build.toplevel.drvPath"));
+        assert!(check
+            .iter()
+            .any(|a| a == "path:/run/x/check#nixosConfigurations.\"thinkpad\".config"));
+        let applied = |args: &[String]| {
+            let at = args.iter().position(|a| a == "--apply").unwrap();
+            args[at + 1].clone()
+        };
+        assert!(applied(&check).ends_with("config.system.build.toplevel.drvPath"));
+        assert!(applied(&check).contains(NVIDIA_NOT_ON_MEDIUM));
         assert!(check.contains(&"--offline".to_string()));
         let inputs = flake_input_args(&base);
         assert!(inputs.contains(&"--no-write-lock-file".to_string()));
@@ -1567,6 +1598,10 @@ mod tests {
         plan.offline_mode = false;
         let check = build_check_args(&plan, Path::new("/run/x/check"), &base);
         assert!(!check.contains(&"--offline".to_string()));
+        assert_eq!(
+            applied(&check),
+            "config: config.system.build.toplevel.drvPath"
+        );
         let _ = fs::remove_dir_all(&base);
     }
 
