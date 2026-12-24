@@ -45,6 +45,8 @@ nix develop --command python3 scripts/check-offline-iso.py --profiles
 ```
 Checks that every installation the ISO promises offline (all disk layouts, languages, hardware profiles) can be built from what is on the medium, and that every hardware profile evaluates with every graphics preset it can be combined with. Takes about 10 minutes, plus building the medium's content. A gap here only shows during the installation, after the disk has been erased.
 
+It does not run `nixos-install`. Also install once in a VM **without any network card** (`-nic none`, what `install-vm --offline` uses): nix behaves differently there than with a card that has no internet.
+
 ### Automatic (Tag Push)
 ```bash
 git tag -a v0.1.0 -m "VEXEL OS v0.1.0"

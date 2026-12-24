@@ -322,6 +322,11 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
         // which left the new store without any source, building everything from scratch.
         args.push("substituters".to_string());
         args.push("auto?trusted=1".to_string());
+        // Without any network connection nix turns substitution off altogether, unless it is
+        // asked for by name, and then builds the whole system although it is on the medium.
+        args.push("--option".to_string());
+        args.push("substitute".to_string());
+        args.push("true".to_string());
         // Also copy what nixpkgs marks as "build locally" (unit files, wrappers …).
         // Otherwise it is rebuilt although the finished result is on the medium.
         args.push("--option".to_string());
@@ -1720,6 +1725,11 @@ mod tests {
         assert_eq!(
             option(&args, "always-allow-substitutes").as_deref(),
             Some("true")
+        );
+        assert_eq!(
+            option(&args, "substitute").as_deref(),
+            Some("true"),
+            "nix copies nothing on a machine without a network connection"
         );
         plan.offline_mode = false;
         let args = build_nixos_install_args(&plan, Path::new("/nonexistent"));
