@@ -1486,7 +1486,15 @@ impl OutputHandler for GreeterApp {
     fn new_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, output: wl_output::WlOutput) {
         self.spawn_surface_for_output(output, qh);
     }
-    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        output: wl_output::WlOutput,
+    ) {
+        // Nothing to do with a surface on it; one that was closed comes back.
+        self.spawn_surface_for_output(output, qh);
+    }
     fn output_destroyed(
         &mut self,
         _: &Connection,
@@ -1507,11 +1515,10 @@ impl LayerShellHandler for GreeterApp {
         if self.active_surface_idx >= self.surfaces.len() {
             self.active_surface_idx = self.surfaces.len().saturating_sub(1);
         }
-        if self.surfaces.is_empty() {
-            self.logged_in = true;
-        } else {
-            self.mark_all_dirty();
-        }
+        // Also without any surface left the greeter stays: with the last monitor unplugged
+        // or switched off, greetd would have to start everything anew. The next monitor
+        // gets its surface in `new_output`.
+        self.mark_all_dirty();
     }
 
     fn configure(
@@ -1583,6 +1590,8 @@ impl SeatHandler for GreeterApp {
 }
 
 impl KeyboardHandler for GreeterApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,
