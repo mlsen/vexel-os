@@ -128,6 +128,9 @@ in
     # Biometric fingerprint reader support (greetd login + vexel-lock)
     (lib.mkIf cfg.hardware.fingerprint {
       services.fprintd.enable = lib.mkDefault true;
+    })
+    # ... also when a hardware profile or the user has switched fprintd on.
+    (lib.mkIf config.services.fprintd.enable {
       # Password first at the greeter: pam_unix runs before pam_fprintd, so a typed
       # password logs in immediately instead of waiting for the reader to time out;
       # an empty password falls through to the fingerprint prompt. greetd's PAM
@@ -135,6 +138,11 @@ in
       # (vexel-lock talks to fprintd directly and needs no PAM service.)
       security.pam.services.login.rules.auth.fprintd.order =
         config.security.pam.services.login.rules.auth.unix.order + 10;
+
+      # The admin dialog (vexel-polkit) only asks for a password. With pam_fprintd in its
+      # service, a correct password waited for a finger until the reader timed out, without
+      # the dialog saying so. sudo keeps the fingerprint: it prints the request.
+      security.pam.services.polkit-1.fprintAuth = lib.mkDefault false;
 
       # vexel-greeter runs as "greeter" and asks fprintd whether the selected
       # user has enrolled fingers (fingerprint hint). Listing another user's
