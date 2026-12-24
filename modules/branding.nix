@@ -1,7 +1,10 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, vexelOsInputs, ... }:
 let
   cfg = config.vexelOs;
-  vexelPlymouthTheme = import ./plymouth-theme.nix { inherit pkgs; };
+  vexelPlymouthTheme = import ./plymouth-theme.nix {
+    inherit pkgs lib;
+    themesDir = "${vexelOsInputs.vexel-de}/themes";
+  };
 in
 {
   config = lib.mkIf cfg.enable {
@@ -18,7 +21,7 @@ in
       plymouth = {
         enable = lib.mkDefault true;
         themePackages = [ vexelPlymouthTheme ];
-        theme = lib.mkDefault "vexel-frappe";
+        theme = lib.mkDefault ("vexel-" + lib.removePrefix "catppuccin-" cfg.theme);
       };
       consoleLogLevel = lib.mkDefault 0;
       kernelParams = [

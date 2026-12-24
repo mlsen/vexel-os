@@ -5,7 +5,7 @@
 ## Highlights
 
 - **100% Real NixOS:** No nixpkgs fork or custom package repositories. Installations emit a clean, editable flake in `/etc/nixos/` that works with both `nixos-rebuild` / `nh` and `vexel-store` GUI updates & rollbacks.
-- **Cohesive Visual Identity:** Boot splash (`vexel-slate` Plymouth theme), login screen (`vexel-greeter`), installer (`vexel-install`), and desktop (`vexel-de`) all share the same VEXEL themes and lightweight native `vexel-ui` stack (`tiny-skia` + `cosmic-text` + `smithay-client-toolkit`).
+- **Cohesive Visual Identity:** Boot splash (generated Plymouth themes), login screen (`vexel-greeter`), installer (`vexel-install`), and desktop (`vexel-de`) all share the same VEXEL themes and lightweight native `vexel-ui` stack (`tiny-skia` + `cosmic-text` + `smithay-client-toolkit`).
 - **Offline-First Live ISO:** Pre-bundles the canonical Base Desktop store closure + `disko` + local flake inputs under `/etc/vexel-os/offline-inputs/` so standard installations finish without internet access.
 - **Declarative Storage (`disko`):** UEFI/GPT templates for **Btrfs** (`@`, `@home`, `@nix`, `@log` with `compress=zstd`) and **ext4**, each with optional **LUKS2** full-disk encryption.
 
