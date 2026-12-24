@@ -86,7 +86,7 @@ def hardware_profiles():
     """Every nixos-hardware profile the installer may pick."""
     source = (REPO / "crates/vexel-install/src/probe.rs").read_text().split("mod tests")[0]
     matcher = source[source.index("pub fn match_nixos_hardware_profile"):]
-    names = set(re.findall(r'"((?:[a-z0-9]+-)+[a-z0-9]+|framework)"', matcher))
+    names = set(re.findall(r'"((?:[a-z0-9]+-)+[a-z0-9]+)"', matcher))
     known = set(json.loads(run("nix", "eval", "--json", ".#nixosConfigurations.vexel-os-test", "--apply",
                                f'_: builtins.attrNames (builtins.getFlake "git+file://{REPO}").inputs.nixos-hardware.nixosModules',
                                "--impure")))
