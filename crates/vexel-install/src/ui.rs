@@ -386,6 +386,8 @@ pub struct WizardState {
     pub phase: Option<InstallPhase>,
     pub install_logs: Vec<String>,
     pub install_error: Option<String>,
+    /// An installation attempt has written to the target disk.
+    pub disk_written: bool,
     pub validation_error: Option<String>,
 
     /// The control the keyboard acts on when it is not a text field (those are
@@ -518,6 +520,7 @@ impl WizardState {
             phase: None,
             install_logs: Vec::new(),
             install_error: None,
+            disk_written: false,
             validation_error: None,
             kbd_focus: None,
             app_list_visible_rows: 1,
@@ -546,6 +549,7 @@ impl WizardState {
 
     /// The runner is done, however it ended: nothing is left to cancel.
     pub fn end_installation(&mut self) {
+        self.disk_written |= self.cancel.as_ref().is_some_and(CancelToken::disk_touched);
         self.installing = false;
         self.cancelling = false;
         self.cancel = None;
@@ -561,13 +565,9 @@ impl WizardState {
             && self.cancel.as_ref().is_some_and(CancelToken::can_cancel)
     }
 
-    /// An attempt was started and did not complete: the target may be half written.
+    /// An attempt wrote to the target and none completed since: it may be half written.
     pub fn target_left_incomplete(&self) -> bool {
-        match self.phase {
-            Some(InstallPhase::Failed) => true,
-            Some(InstallPhase::Cancelled) => self.cancel_outcome.is_some_and(|o| o.disk_touched),
-            _ => false,
-        }
+        self.disk_written && self.phase != Some(InstallPhase::Completed)
     }
 
     /// Title, text, confirming and dismissing button of the open dialog; the flag
@@ -3980,7 +3980,7 @@ pub fn render_installer(
                     let err_w = (cw - 24.0 * scale) as i32;
                     let text_h = text_engine
                         .measure_wrapped_height(err, err_w, 1.25, err_style)
-                        .min((64.0 * scale) as i32);
+                        .min((140.0 * scale) as i32);
                     let err_h = (text_h as f32 + 20.0 * scale).max(38.0 * scale);
                     canvas.fill_rounded_rect(cx, y, cw, err_h, 8.0 * scale, c_err.with_alpha(38));
                     canvas.stroke_rounded_rect(cx, y, cw, err_h, 8.0 * scale, 1.0 * scale, c_err);
@@ -6152,6 +6152,7 @@ mod tests {
 
         // Cancelled: the dialog goes away with the installation, quit is back.
         state.open_dialog(Dialog::CancelInstall);
+        cancel.mark_disk_touched();
         state.end_installation();
         state.phase = Some(InstallPhase::Cancelled);
         state.cancel_outcome = Some(CancelOutcome {
@@ -6166,7 +6167,28 @@ mod tests {
             hits.contains(&HitAction::StartInstall),
             "a new attempt is possible"
         );
+
+        // The next attempt ends before it writes anything: that does not repair the disk.
+        state.cancel = Some(CancelToken::new());
+        state.end_installation();
+        state.phase = Some(InstallPhase::Failed);
+        assert!(state.target_left_incomplete());
+        state.phase = Some(InstallPhase::Completed);
+        assert!(!state.target_left_incomplete());
     }
+
+    #[test]
+    fn a_failure_before_the_first_write_leaves_the_disk_as_it_was() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        state.cancel = Some(CancelToken::new());
+        state.end_installation();
+        state.phase = Some(InstallPhase::Failed);
+        assert!(!state.target_left_incomplete());
+        state.open_dialog(Dialog::Quit);
+        let (_, body, ..) = state.dialog_texts().unwrap();
+        assert_eq!(body, vexel_i18n::t("install.quit.body"));
+    }
+
     /// Renders `state` and walks Tab once around, returning the targets in order.
     fn tab_order(state: &mut WizardState) -> (Vec<(UiRect, HitAction)>, Vec<HitAction>) {
         let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();

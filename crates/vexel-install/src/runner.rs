@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::generator::{
-    generate_config, hash_password_for_nixos, render_disko_nix_full, FilesystemChoice, InstallPlan,
-    PartitionMode,
+    generate_config, hash_password_for_nixos, render_disko_nix_full, FilesystemChoice,
+    GeneratedConfig, InstallPlan, PartitionMode,
 };
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -87,6 +87,8 @@ impl Drop for PrivateStagingDir {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InstallPhase {
     Preparing,
+    /// Evaluating the generated configuration, before anything is written to a disk.
+    CheckingConfig,
     Partitioning,
     GeneratingHardwareConfig,
     WritingNixConfig,
@@ -104,6 +106,7 @@ impl InstallPhase {
     pub fn progress_fraction(self) -> f32 {
         match self {
             InstallPhase::Preparing => 0.08,
+            InstallPhase::CheckingConfig => 0.14,
             InstallPhase::Partitioning => 0.24,
             InstallPhase::GeneratingHardwareConfig => 0.40,
             InstallPhase::WritingNixConfig => 0.52,
@@ -122,6 +125,7 @@ impl InstallPhase {
                 return vexel_i18n::t("install.phase.bootloader")
             }
             (InstallPhase::Cancelled, _) => return vexel_i18n::t("install.phase.cancelled"),
+            (InstallPhase::CheckingConfig, _) => return vexel_i18n::t("install.phase.checking"),
             (InstallPhase::Preparing, true) => "Vorbereitung & Passwort-Hash…",
             (InstallPhase::Preparing, false) => "Preparing & hashing credentials…",
             (InstallPhase::Partitioning, true) => {
@@ -215,7 +219,7 @@ impl CancelToken {
         self.0.disk_touched.load(Ordering::SeqCst)
     }
 
-    fn mark_disk_touched(&self) {
+    pub(crate) fn mark_disk_touched(&self) {
         self.0.disk_touched.store(true, Ordering::SeqCst);
     }
 
@@ -297,6 +301,33 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
         format!("/mnt/etc/nixos#{}", plan.host_name.trim()),
     ];
 
+    args.extend(flake_input_args(offline_inputs_dir));
+
+    if plan.offline_mode {
+        // nixos-install does not accept `--offline` directly; forward via `--option`.
+        args.push("--option".to_string());
+        args.push("offline".to_string());
+        args.push("true".to_string());
+        args.push("--option".to_string());
+        // The live medium's own store, and nothing else. Not an empty list: these options
+        // come after nixos-install's `--extra-substituters auto?trusted=1` and replace it,
+        // which left the new store without any source, building everything from scratch.
+        args.push("substituters".to_string());
+        args.push("auto?trusted=1".to_string());
+        // Also copy what nixpkgs marks as "build locally" (unit files, wrappers …).
+        // Otherwise it is rebuilt although the finished result is on the medium.
+        args.push("--option".to_string());
+        args.push("always-allow-substitutes".to_string());
+        args.push("true".to_string());
+    }
+
+    args
+}
+
+/// Where the inputs of the generated flake come from, for `nixos-install` and the check
+/// before it.
+fn flake_input_args(offline_inputs_dir: &Path) -> Vec<String> {
+    let mut args = Vec::new();
     // Always override flake inputs from /etc/vexel-os/offline-inputs when present on the Live-ISO
     // so both offline and online installs reuse the bundled store closure without needing GitHub
     // access for vexel-os / private vexel-de during installation.
@@ -324,26 +355,154 @@ pub fn build_nixos_install_args(plan: &InstallPlan, offline_inputs_dir: &Path) -
         // Keep /mnt/etc/nixos free of ephemeral Live-ISO /etc/vexel-os/offline-inputs lock paths
         args.push("--no-write-lock-file".to_string());
     }
+    args
+}
 
+/// `nix eval` of the system `nixos-install` is going to build from the flake in `dir`.
+fn build_check_args(plan: &InstallPlan, dir: &Path, offline_inputs_dir: &Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "--extra-experimental-features",
+        "nix-command flakes",
+        "eval",
+        "--raw",
+        // A failure is cached without its reason, a second attempt would not tell it.
+        "--option",
+        "eval-cache",
+        "false",
+    ]
+    .map(String::from)
+    .to_vec();
+    args.push(format!(
+        "path:{}#nixosConfigurations.\"{}\".config.system.build.toplevel.drvPath",
+        dir.display(),
+        plan.host_name.trim()
+    ));
+    args.extend(flake_input_args(offline_inputs_dir));
     if plan.offline_mode {
-        // nixos-install does not accept `--offline` directly; forward via `--option`.
-        args.push("--option".to_string());
-        args.push("offline".to_string());
-        args.push("true".to_string());
-        args.push("--option".to_string());
-        // The live medium's own store, and nothing else. Not an empty list: these options
-        // come after nixos-install's `--extra-substituters auto?trusted=1` and replace it,
-        // which left the new store without any source, building everything from scratch.
-        args.push("substituters".to_string());
-        args.push("auto?trusted=1".to_string());
-        // Also copy what nixpkgs marks as "build locally" (unit files, wrappers …).
-        // Otherwise it is rebuilt although the finished result is on the medium.
-        args.push("--option".to_string());
-        args.push("always-allow-substitutes".to_string());
-        args.push("true".to_string());
+        args.push("--offline".to_string());
+    }
+    args
+}
+
+/// Stands in for the filesystems that `nixos-generate-config` only finds once the
+/// partitions are formatted and mounted. With disko the configuration brings its own.
+fn placeholder_filesystems(plan: &InstallPlan) -> String {
+    let PartitionMode::ExistingPartitions {
+        esp_partition,
+        root_partition,
+    } = &plan.partition_mode
+    else {
+        return String::new();
+    };
+    let mut mounts = vec![("/boot", esp_partition.trim(), "vfat")];
+    match plan.filesystem {
+        FilesystemChoice::Btrfs => {
+            for mount_point in ["/", "/home", "/nix", "/var/log"] {
+                mounts.push((mount_point, root_partition.trim(), "btrfs"));
+            }
+            if plan.enable_hibernation {
+                mounts.push(("/swap", root_partition.trim(), "btrfs"));
+            }
+        }
+        FilesystemChoice::Ext4 => mounts.push(("/", root_partition.trim(), "ext4")),
+    }
+    mounts
+        .into_iter()
+        .map(|(mount_point, device, fs_type)| {
+            format!(
+                "  fileSystems.\"{mount_point}\" = {{ device = \"{device}\"; fsType = \"{fs_type}\"; }};\n"
+            )
+        })
+        .collect()
+}
+
+/// The part of nix's error output that says what is wrong, without the trace.
+fn nix_error_reason(stderr: &[String]) -> Option<String> {
+    let start = stderr
+        .iter()
+        .rposition(|l| l.trim_start().starts_with("error:"))?;
+    let mut reason = String::new();
+    for line in stderr[start..].iter().map(|l| l.trim()) {
+        let line = line.strip_prefix("error:").unwrap_or(line).trim();
+        // Source excerpts and trace lines.
+        let noise = line.is_empty()
+            || line.starts_with('…')
+            || line.starts_with("at /")
+            || line.starts_with('|')
+            || line.starts_with(|c: char| c.is_ascii_digit()) && line.contains('|');
+        if noise {
+            continue;
+        }
+        if !reason.is_empty() {
+            reason.push(' ');
+        }
+        reason.push_str(line);
+        if reason.chars().count() > 400 {
+            reason = reason.chars().take(400).collect::<String>() + "…";
+            break;
+        }
+    }
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// Evaluates the configuration exactly as `nixos-install` will, on this machine's real
+/// hardware, while the disk is still untouched: a hardware profile that asks for a
+/// decision or a driver that does not exist must not show after erasing.
+fn check_configuration(
+    tx: &Sender<RunnerEvent>,
+    cancel: &CancelToken,
+    plan: &InstallPlan,
+    generated: &GeneratedConfig,
+    staging_dir: &Path,
+    offline_inputs_dir: &Path,
+) -> Result<(), String> {
+    let _ = tx.send(RunnerEvent::Phase(InstallPhase::CheckingConfig));
+    // A directory of its own: nix copies all of it into the store, which everyone can
+    // read, and the staging directory also holds the LUKS key.
+    let dir = staging_dir.join("check");
+    generated.write_to_dir(&dir, None)?;
+
+    let (res, output) = run_captured(
+        tx,
+        Some(cancel),
+        "nixos-generate-config",
+        &["--show-hardware-config".into(), "--no-filesystems".into()],
+        &[],
+        true,
+    );
+    res?;
+    let hardware = output.stdout.join("\n");
+    let wrapper = format!(
+        "{{ ... }}:\n{{\n  imports = [ ./detected-hardware.nix ];\n{}}}\n",
+        placeholder_filesystems(plan)
+    );
+    for (name, content) in [
+        ("detected-hardware.nix", hardware),
+        ("hardware-configuration.nix", wrapper),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, content)
+            .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
     }
 
-    args
+    let (res, output) = run_captured(
+        tx,
+        Some(cancel),
+        "nix",
+        &build_check_args(plan, &dir, offline_inputs_dir),
+        &[],
+        false,
+    );
+    match res {
+        Err(err) if err != CANCELLED => Err(vexel_i18n::tf(
+            "install.check.failed",
+            &[(
+                "reason",
+                nix_error_reason(&output.stderr).as_deref().unwrap_or(&err),
+            )],
+        )),
+        other => other,
+    }
 }
 
 pub fn build_disko_args_and_env(
@@ -467,6 +626,15 @@ fn stream_command(
     run_streamed(tx, Some(cancel), program, args, extra_env, privileged)
 }
 
+/// What a command printed, line by line; of a long output only the end.
+#[derive(Debug, Default)]
+struct CommandOutput {
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+}
+
+const MAX_CAPTURED_LINES: usize = 1000;
+
 /// Runs `program`, forwarding its output line by line. With a [`CancelToken`] the
 /// command is not started once a cancel was requested, and stopped when one
 /// arrives while it runs.
@@ -477,6 +645,36 @@ fn run_streamed(
     args: &[String],
     extra_env: &[(&str, String)],
     privileged: bool,
+) -> Result<(), String> {
+    run_captured(tx, cancel, program, args, extra_env, privileged).0
+}
+
+/// [`run_streamed`], returning the output as well.
+fn run_captured(
+    tx: &Sender<RunnerEvent>,
+    cancel: Option<&CancelToken>,
+    program: &str,
+    args: &[String],
+    extra_env: &[(&str, String)],
+    privileged: bool,
+) -> (Result<(), String>, CommandOutput) {
+    let output = Arc::new(Mutex::new(CommandOutput::default()));
+    let res = run_command(tx, cancel, program, args, extra_env, privileged, &output);
+    let output = output
+        .lock()
+        .map(|mut o| std::mem::take(&mut *o))
+        .unwrap_or_default();
+    (res, output)
+}
+
+fn run_command(
+    tx: &Sender<RunnerEvent>,
+    cancel: Option<&CancelToken>,
+    program: &str,
+    args: &[String],
+    extra_env: &[(&str, String)],
+    privileged: bool,
+    output: &Arc<Mutex<CommandOutput>>,
 ) -> Result<(), String> {
     if cancel.is_some_and(CancelToken::is_requested) {
         return Err(CANCELLED.into());
@@ -512,8 +710,10 @@ fn run_streamed(
     let watch_bootloader = (program == "nixos-install")
         .then(|| cancel.cloned())
         .flatten();
-    let forward = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+    type Lines = fn(&mut CommandOutput) -> &mut Vec<String>;
+    let forward = |pipe: Option<Box<dyn std::io::Read + Send>>, lines: Lines| {
         let tx = tx.clone();
+        let output = output.clone();
         let watch = watch_bootloader.clone();
         thread::spawn(move || {
             let Some(pipe) = pipe else { return };
@@ -523,12 +723,23 @@ fn run_streamed(
                         let _ = tx.send(RunnerEvent::Phase(InstallPhase::InstallingBootloader));
                     }
                 }
+                if let Ok(mut output) = output.lock() {
+                    let lines = lines(&mut output);
+                    if lines.len() >= MAX_CAPTURED_LINES {
+                        lines.drain(..MAX_CAPTURED_LINES / 2);
+                    }
+                    lines.push(line.clone());
+                }
                 let _ = tx.send(RunnerEvent::Log(line));
             }
         })
     };
-    let t_out = forward(child.stdout.take().map(|p| Box::new(p) as _));
-    let t_err = forward(child.stderr.take().map(|p| Box::new(p) as _));
+    let t_out = forward(child.stdout.take().map(|p| Box::new(p) as _), |o| {
+        &mut o.stdout
+    });
+    let t_err = forward(child.stderr.take().map(|p| Box::new(p) as _), |o| {
+        &mut o.stderr
+    });
 
     let mut term_sent_at: Option<Instant> = None;
     let mut killed = false;
@@ -889,6 +1100,15 @@ fn run_installation_blocking(
     let staging = PrivateStagingDir::create()?;
     let staging_dir = staging.path();
 
+    check_configuration(
+        tx,
+        cancel,
+        plan,
+        &generated,
+        staging_dir,
+        offline_inputs_dir,
+    )?;
+
     let use_disko = matches!(plan.partition_mode, PartitionMode::EraseDisk);
     let _luks_guard = match &plan.partition_mode {
         PartitionMode::EraseDisk => {
@@ -1226,6 +1446,108 @@ mod tests {
         assert!(!args.contains(&"vexel-os/nixos-hardware".to_string()));
 
         let _ = fs::remove_dir_all(&fake_inputs);
+    }
+
+    #[test]
+    fn the_check_looks_at_the_same_flake_as_nixos_install() {
+        let base = std::env::temp_dir().join(format!("vexel-check-args-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("nixpkgs")).unwrap();
+        fs::create_dir_all(base.join("vexel-os")).unwrap();
+        let mut plan = InstallPlan {
+            host_name: "thinkpad".into(),
+            offline_mode: true,
+            ..Default::default()
+        };
+        let check = build_check_args(&plan, Path::new("/run/x/check"), &base);
+        assert!(check.iter().any(|a| a
+            == "path:/run/x/check#nixosConfigurations.\"thinkpad\".config.system.build.toplevel.drvPath"));
+        assert!(check.contains(&"--offline".to_string()));
+        let inputs = flake_input_args(&base);
+        assert!(inputs.contains(&"--no-write-lock-file".to_string()));
+        for args in [&check, &build_nixos_install_args(&plan, &base)] {
+            assert!(
+                args.windows(inputs.len()).any(|w| w == inputs),
+                "{args:?} lacks {inputs:?}"
+            );
+        }
+        plan.offline_mode = false;
+        let check = build_check_args(&plan, Path::new("/run/x/check"), &base);
+        assert!(!check.contains(&"--offline".to_string()));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_a_dual_boot_needs_placeholder_filesystems() {
+        let mut plan = InstallPlan::default();
+        assert_eq!(placeholder_filesystems(&plan), "");
+        plan.partition_mode = PartitionMode::ExistingPartitions {
+            esp_partition: "/dev/sda1".into(),
+            root_partition: "/dev/sda2".into(),
+        };
+        plan.filesystem = FilesystemChoice::Ext4;
+        let ext4 = placeholder_filesystems(&plan);
+        assert!(ext4.contains(r#"fileSystems."/" = { device = "/dev/sda2"; fsType = "ext4"; };"#));
+        assert!(
+            ext4.contains(r#"fileSystems."/boot" = { device = "/dev/sda1"; fsType = "vfat"; };"#)
+        );
+        assert!(!ext4.contains("/home"));
+        plan.filesystem = FilesystemChoice::Btrfs;
+        plan.enable_hibernation = true;
+        for mount_point in ["/", "/boot", "/home", "/nix", "/var/log", "/swap"] {
+            let line = format!("fileSystems.\"{mount_point}\" = ");
+            assert!(placeholder_filesystems(&plan).contains(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_reason_of_a_nix_error_comes_without_its_trace() {
+        let lines = |s: &str| s.lines().map(String::from).collect::<Vec<_>>();
+        let stderr = lines(
+            "warning: Git tree is dirty\n\
+             error:\n\
+             \u{20}      … while calling the 'head' builtin\n\
+             \u{20}        at /nix/store/x-source/lib/attrsets.nix:1696:13:\n\
+             \u{20}         1695|         if pred here then\n\
+             \u{20}             |             ^\n\
+             \n\
+             \u{20}      error:\n\
+             \u{20}      Failed assertions:\n\
+             \u{20}      - Pick a model of this laptop.",
+        );
+        assert_eq!(
+            nix_error_reason(&stderr).as_deref(),
+            Some("Failed assertions: - Pick a model of this laptop.")
+        );
+        assert_eq!(
+            nix_error_reason(&lines(
+                "error: attribute 'foo' missing\n  at /nix/store/x:1:2:"
+            )),
+            Some("attribute 'foo' missing".into())
+        );
+        assert_eq!(nix_error_reason(&lines("killed")), None);
+    }
+
+    #[test]
+    fn captured_output_is_split_by_stream() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (res, output) = run_captured(
+            &tx,
+            None,
+            "sh",
+            &["-c".into(), "echo out; echo err >&2; exit 3".into()],
+            &[],
+            false,
+        );
+        assert!(res.is_err());
+        assert_eq!(output.stdout, ["out"]);
+        assert_eq!(output.stderr, ["err"]);
+        drop(tx);
+        assert_eq!(
+            rx.iter().count(),
+            3,
+            "the command and both lines are logged"
+        );
     }
 
     #[test]
