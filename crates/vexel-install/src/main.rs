@@ -299,13 +299,10 @@ impl InstallerApp {
         self.wizard.kb_test_input.clear();
     }
 
-    /// The text of the active field has changed.
-    fn note_typing(&mut self) {
-        if matches!(
-            self.wizard.active_field,
-            Some(ActiveField::LuksPass | ActiveField::LuksConfirm)
-        ) {
-            self.wizard.note_luks_typing();
+    /// The text of the active field has changed; `typed`: by a character, not by deleting.
+    fn note_typing(&mut self, typed: bool) {
+        if let Some(field) = self.wizard.active_field {
+            self.wizard.note_luks_typing(field, typed);
         }
     }
 
@@ -494,10 +491,18 @@ impl InstallerApp {
                     }
                     DropdownKind::Keyboard => {
                         if let Some(&(_, layout, variant)) = KB_PRESETS.get(idx) {
+                            let before = self.wizard.boot_keyboard();
                             self.wizard.selected_kb_preset = idx;
                             self.wizard.plan.kb_layout = layout.into();
                             self.wizard.plan.kb_variant = variant.into();
                             self.apply_keyboard_to_session(layout, variant);
+                            // The keys of the passphrase give other characters at boot
+                            // now. The short names do not tell US from US Dvorak.
+                            if self.wizard.kb_session == KbSessionState::Applied
+                                && self.wizard.boot_keyboard() != before
+                            {
+                                self.wizard.clear_luks_passphrase();
+                            }
                         }
                     }
                 }
@@ -564,9 +569,7 @@ impl InstallerApp {
             HitAction::SetPartModeDualBoot => {
                 self.wizard.plan.encrypt_luks = false;
                 self.wizard.plan.enable_tpm2 = false;
-                self.wizard.luks_pass_input.clear();
-                self.wizard.luks_confirm_input.clear();
-                self.wizard.note_luks_typing();
+                self.wizard.clear_luks_passphrase();
                 self.wizard.focus_field(None);
                 self.wizard.revalidate_dual_boot_selection();
                 self.wizard.sync_dual_boot_partitions();
@@ -1130,6 +1133,7 @@ impl KeyboardHandler for InstallerApp {
                 .unwrap_or(InputKey::Other),
         };
 
+        let typed = matches!(key, InputKey::Char(_)) && !self.modifiers.ctrl;
         if let Some(input) = self.wizard.active_input_mut() {
             match input.handle_key(
                 key,
@@ -1140,7 +1144,7 @@ impl KeyboardHandler for InstallerApp {
             ) {
                 TextInputEvent::Changed => {
                     self.wizard.validation_error = None;
-                    self.note_typing();
+                    self.note_typing(typed);
                     if self.wizard.open_dropdown.is_some() {
                         self.wizard.dropdown_highlight = 0;
                         self.wizard.dropdown_scroll = 0;
@@ -1656,8 +1660,7 @@ fn main() {
                                 Ok(()) => {
                                     app.wizard.user_pass_input.clear();
                                     app.wizard.user_pass_confirm_input.clear();
-                                    app.wizard.luks_pass_input.clear();
-                                    app.wizard.luks_confirm_input.clear();
+                                    app.wizard.clear_luks_passphrase();
                                 }
                                 Err(err) => app.wizard.install_error = Some(err),
                             }
@@ -1728,7 +1731,7 @@ fn main() {
                     TextInputEvent::Changed
                 ) {
                     app.dirty = true;
-                    app.note_typing();
+                    app.note_typing(key == InputKey::Other);
                 }
             }
         }

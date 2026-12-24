@@ -377,8 +377,8 @@ pub struct WizardState {
     pub live_kb_short: String,
     /// `live_kb_short` comes from the compositor and is not just the default.
     pub live_kb_known: bool,
-    /// The layouts the text now in the passphrase fields was typed with.
-    pub luks_typed_with: Vec<String>,
+    /// The layouts the text now in the passphrase field and in its confirmation was typed with.
+    pub luks_typed_with: [Vec<String>; 2],
     /// Whether the running session types with the layout picked above.
     pub kb_session: KbSessionState,
 
@@ -531,7 +531,7 @@ impl WizardState {
             selected_kb_preset: 0,
             live_kb_short: "US".into(),
             live_kb_known: false,
-            luks_typed_with: Vec::new(),
+            luks_typed_with: Default::default(),
             kb_session: KbSessionState::Untouched,
             open_dropdown: None,
             dropdown_filter,
@@ -645,20 +645,45 @@ impl WizardState {
         layout_short(self.plan.kb_layout.split(',').next().unwrap_or_default())
     }
 
-    /// Called whenever one of the passphrase fields has changed.
-    pub fn note_luks_typing(&mut self) {
-        if self.luks_pass_input.text().is_empty() && self.luks_confirm_input.text().is_empty() {
-            self.luks_typed_with.clear();
-        } else if self.live_kb_known && !self.luks_typed_with.contains(&self.live_kb_short) {
-            self.luks_typed_with.push(self.live_kb_short.clone());
+    /// The layout and variant of the passphrase prompt at boot.
+    pub fn boot_keyboard(&self) -> (String, String) {
+        let first = |list: &str| list.split(',').next().unwrap_or_default().to_string();
+        (first(&self.plan.kb_layout), first(&self.plan.kb_variant))
+    }
+
+    /// Called whenever the text of `field` has changed; `typed`: by typing a character, not
+    /// by deleting. Each field counts for itself: they are usually retyped one after the other.
+    pub fn note_luks_typing(&mut self, field: ActiveField, typed: bool) {
+        let (input, layouts) = match field {
+            ActiveField::LuksPass => (&self.luks_pass_input, &mut self.luks_typed_with[0]),
+            ActiveField::LuksConfirm => (&self.luks_confirm_input, &mut self.luks_typed_with[1]),
+            _ => return,
+        };
+        let length = input.text().chars().count();
+        // A single character that was just typed replaced everything before it.
+        if length == 0 || (typed && length == 1) {
+            layouts.clear();
         }
+        if length > 0 && self.live_kb_known && !layouts.contains(&self.live_kb_short) {
+            layouts.push(self.live_kb_short.clone());
+        }
+    }
+
+    pub fn clear_luks_passphrase(&mut self) {
+        self.luks_pass_input.clear();
+        self.luks_confirm_input.clear();
+        self.luks_typed_with = Default::default();
     }
 
     /// What is in the passphrase fields was typed with another layout than the one it
     /// will be asked for with: the same keys then give another passphrase.
     fn luks_layout_mismatch(&self) -> Option<String> {
         let boot = self.boot_kb_short();
-        let typed = self.luks_typed_with.iter().find(|typed| **typed != boot)?;
+        let typed = self
+            .luks_typed_with
+            .iter()
+            .flatten()
+            .find(|typed| **typed != boot)?;
         Some(vexel_i18n::tf(
             "install.kb.boot_retype",
             &[("typed", typed), ("boot", &boot)],
@@ -6275,10 +6300,18 @@ mod tests {
             ))
         };
         let fill = |state: &mut WizardState, text: &str| {
-            state.luks_pass_input.set_text(text);
-            state.note_luks_typing();
-            state.luks_confirm_input.set_text(text);
-            state.note_luks_typing();
+            for field in [ActiveField::LuksPass, ActiveField::LuksConfirm] {
+                state.focus_field(Some(field));
+                state.active_input_mut().unwrap().clear();
+                state.note_luks_typing(field, false);
+                for ch in text.chars() {
+                    state
+                        .active_input_mut()
+                        .unwrap()
+                        .insert_str(&ch.to_string());
+                    state.note_luks_typing(field, true);
+                }
+            }
         };
 
         // Switched to DE with Super+K, but the prompt at boot is US.
@@ -6288,14 +6321,49 @@ mod tests {
         // Switching back alone does not change what was typed ...
         state.set_live_keyboard("US".into());
         assert_eq!(state.validate_disk_selection(), retype("DE", "US"));
-        // ... typing it again does.
-        fill(&mut state, "");
+        // ... typing it again does, one field after the other.
         fill(&mut state, "xyz-12345678");
         assert_eq!(state.validate_disk_selection(), Ok(()));
+
+        // Also by typing over the selected text, without emptying the field first.
+        state.set_live_keyboard("DE".into());
+        fill(&mut state, "xyz-12345678");
+        state.set_live_keyboard("US".into());
+        for field in [ActiveField::LuksPass, ActiveField::LuksConfirm] {
+            state.focus_field(Some(field));
+            state.active_input_mut().unwrap().select_all();
+            for ch in "abc-12345678".chars() {
+                state
+                    .active_input_mut()
+                    .unwrap()
+                    .insert_str(&ch.to_string());
+                state.note_luks_typing(field, true);
+            }
+        }
+        assert_eq!(state.validate_disk_selection(), Ok(()));
+
+        // Deleting down to one character does not make it a new one.
+        state.set_live_keyboard("DE".into());
+        fill(&mut state, "xyz-12345678");
+        state.set_live_keyboard("US".into());
+        state.luks_pass_input.set_text("x");
+        state.note_luks_typing(ActiveField::LuksPass, false);
+        assert!(state.luks_layout_mismatch().is_some());
+        state.set_live_keyboard("US".into());
+        fill(&mut state, "xyz-12345678");
 
         // Another layout picked for the system afterwards.
         state.plan.kb_layout = "de,us".into();
         assert_eq!(state.validate_disk_selection(), retype("US", "DE"));
+
+        // US and US Dvorak share the short name; what is typed at boot still differs.
+        let us = state.boot_keyboard();
+        state.plan.kb_layout = "us".into();
+        state.plan.kb_variant = "dvorak".into();
+        assert_ne!(state.boot_keyboard(), us);
+        state.plan.kb_layout = "de,us".into();
+        state.plan.kb_variant = ",altgr-intl".into();
+        assert_eq!(state.boot_keyboard(), ("de".into(), String::new()));
 
         // A session that could not be switched must not block the installation.
         state.kb_session = KbSessionState::Failed("no compositor".into());
