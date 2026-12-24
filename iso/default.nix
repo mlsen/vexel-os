@@ -62,6 +62,30 @@ let
     ++ ((pkgs.formats.toml { }).generate "offline-build-tools.toml" { }).nativeBuildInputs
     ++ import ./offline-build-inputs.nix { inherit self nixpkgs lib; };
 
+  # What the nixos-hardware profiles add that the base system does not have. vexel-install
+  # picks the profile of the machine by itself, also offline, and a missing package only
+  # shows in nixos-install, after the disk has been erased. The list is what
+  # `scripts/check-offline-iso.py --profiles` reports as missing without it. Profiles with
+  # the NVIDIA driver are not covered, the installer asks for internet there.
+  hardwareProfilePackages = lib.concatMap (p: map (o: p.${o}) (p.meta.outputsToInstall or [ "out" ])) (
+    (with pkgs; [
+      acpilight
+      alsa-tools
+      alsa-utils
+      asusctl
+      framework-tool
+      fw-ectool
+      iio-sensor-proxy
+      intel-compute-runtime
+      intel-compute-runtime-legacy1
+      intel-vaapi-driver
+      qmk-udev-rules
+      throttled
+    ])
+    # Built for the kernel of the installed system, not the one of the live medium.
+    ++ [ baseClosure.config.boot.kernelPackages.framework-laptop-kmod ]
+  );
+
   offlineManifest = pkgs.writeText "vexel-os-offline-manifest.json" (builtins.toJSON {
     distro = "VEXEL OS";
     stateVersion = "26.11";
@@ -108,7 +132,7 @@ in
       disko
       nixos-hardware
       vexel-mail
-    ] ++ offlineBuildTools);
+    ] ++ offlineBuildTools ++ hardwareProfilePackages);
   };
 
   # Use VEXEL OS module for desktop/audio/hardware/branding, without bootloader/greeter on Live-ISO

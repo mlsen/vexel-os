@@ -1,6 +1,6 @@
 # VEXEL OS — Release & Cloudflare R2 Setup
 
-VEXEL OS publishes its universal bootable Live-/Installer-ISO (`vexel-os-<tag>-x86_64-linux.iso`, ~3.1 GiB, works both offline and online) via [.github/workflows/release.yml](../.github/workflows/release.yml). An optional online-only variant (`iso-online`) can still be built manually via `workflow_dispatch`.
+VEXEL OS publishes its universal bootable Live-/Installer-ISO (`vexel-os-<tag>-x86_64-linux.iso`, ~3.3 GiB, works both offline and online) via [.github/workflows/release.yml](../.github/workflows/release.yml). An optional online-only variant (`iso-online`) can still be built manually via `workflow_dispatch`.
 
 Because full graphical Linux ISOs with complete hardware firmware exceed GitHub's 2 GiB release asset limit, the workflow uploads the `.iso` images and `SHA256SUMS` to **Cloudflare R2** (or any S3-compatible object storage such as Hetzner Object Storage) and publishes a GitHub Release with direct download links and checksums.
 
@@ -43,7 +43,7 @@ Configure under **GitHub Repo → Settings → Secrets and variables → Actions
 ```bash
 nix develop --command python3 scripts/check-offline-iso.py --profiles
 ```
-Checks that every installation the ISO promises offline (all disk layouts, languages, hardware profiles) can be built from what is on the medium. A gap here only shows during the installation, after the disk has been erased.
+Checks that every installation the ISO promises offline (all disk layouts, languages, hardware profiles) can be built from what is on the medium, and that every hardware profile evaluates with every graphics preset it can be combined with. Takes about 10 minutes, plus building the medium's content. A gap here only shows during the installation, after the disk has been erased.
 
 ### Automatic (Tag Push)
 ```bash
@@ -77,4 +77,4 @@ s3://<R2_BUCKET>/
         └── SHA256SUMS
 ```
 
-> **Storage tip (R2 10 GB Free Tier):** One universal Live-ISO uses ~3.1 GiB, so up to 3 releases fit inside the 10 GB free tier simultaneously (egress/downloads are always free).
+> **Storage tip (R2 10 GB Free Tier):** One universal Live-ISO uses ~3.3 GiB, so 2 releases fit inside the 10 GB free tier simultaneously (egress/downloads are always free).
