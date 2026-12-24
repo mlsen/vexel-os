@@ -41,7 +41,10 @@ in
 
       # With the "auto" preset it is up to the profile whether there is an NVIDIA GPU, and
       # some insist on the driver. This only permits it, nothing is installed by it.
-      nixpkgs.config.allowUnfreePackages = [ "nvidia-x11" "nvidia-kernel-modules" "nvidia-settings" ];
+      # (Not next to a user's own nixpkgs.pkgs, with which NixOS rejects any config.)
+      nixpkgs.config = lib.mkIf (!options.nixpkgs.pkgs.isDefined) {
+        allowUnfreePackages = [ "nvidia-x11" "nvidia-kernel-modules" "nvidia-settings" ];
+      };
     }
 
     # No NVIDIA driver on a machine without an NVIDIA GPU, even if its hardware profile is
@@ -104,6 +107,14 @@ in
         open = lib.mkDefault (gpu == "nvidia-open");
         powerManagement.enable = lib.mkDefault true;
         nvidiaSettings = lib.mkDefault true;
+      };
+    })
+    # GTX 750 to GTX 10xx and Volta: the current driver no longer knows them, and they have
+    # no GPU system processor, which the open kernel modules need.
+    (lib.mkIf (gpu == "nvidia-legacy-580") {
+      hardware.nvidia = {
+        package = lib.mkOverride 900 config.boot.kernelPackages.nvidiaPackages.legacy_580;
+        open = lib.mkOverride 900 false;
       };
     })
 

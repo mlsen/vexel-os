@@ -111,14 +111,34 @@
 
     hardware = {
       gpu = lib.mkOption {
-        type = lib.types.enum [ "auto" "amd" "intel" "nvidia" "nvidia-open" "none" ];
+        type = lib.types.enum [
+          "auto"
+          "amd"
+          "intel"
+          "nvidia"
+          "nvidia-open"
+          "nvidia-legacy-580"
+          "none"
+        ];
         default = "auto";
-        description = "GPU driver and early-KMS preset.";
+        description = ''
+          GPU driver and early-KMS preset.
+
+          For NVIDIA the right preset depends on the generation of the GPU:
+
+          - `"nvidia-open"`: current driver with NVIDIA's open kernel modules. For Turing and
+            newer (GTX 16xx, RTX 20xx and later); RTX 50xx works with nothing else.
+          - `"nvidia-legacy-580"`: driver branch 580 with the closed kernel modules. For
+            Maxwell, Pascal and Volta (GTX 750, GTX 9xx, GTX 10xx, MX1xx to MX3xx, Titan V),
+            which later drivers no longer support.
+          - `"nvidia"`: current driver with the closed kernel modules. Only for Turing up to
+            RTX 40xx, if the open modules cause trouble there.
+        '';
       };
 
       # Hybrid graphics: an NVIDIA GPU next to the processor's Intel or AMD GPU.
       # vexel-install fills this in from the PCI bus; it only applies to the
-      # "nvidia" / "nvidia-open" presets.
+      # "nvidia*" presets.
       prime = {
         enable = lib.mkOption {
           type = lib.types.bool;
