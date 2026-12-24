@@ -88,6 +88,15 @@ Your installed system lives cleanly in `/etc/nixos/`:
 └── vexel-managed.nix          # Reserved for GUI-managed declarative tweaks
 ```
 
+### NVIDIA GPUs
+Which driver works depends on the generation of the GPU. Set it in `/etc/nixos/configuration.nix` if the screen stays black or the desktop is slow:
+
+| GPU | `vexelOs.hardware.gpu` |
+|---|---|
+| GTX 16xx, RTX 20xx and newer (RTX 50xx needs this one) | `"nvidia-open"` |
+| GTX 750, GTX 9xx, GTX 10xx, MX1xx to MX3xx, Titan V | `"nvidia-legacy-580"` |
+| GTX 16xx up to RTX 40xx, if the open modules cause trouble | `"nvidia"` |
+
 ### Updating & Rolling Back
 - Installed systems track the `stable` branch of `github:mlsen/vexel-os` (see `/etc/nixos/flake.nix`); `main` carries unreleased development.
 - **GUI:** Open **VEXEL Store** → *System* tab to check for updates, rebuild, or roll back to any previous NixOS generation.
