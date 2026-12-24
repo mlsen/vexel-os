@@ -1,12 +1,21 @@
-{ config, lib, pkgs, ... }:
+{ config, lib, options, pkgs, ... }:
+# A nixos-hardware profile (vexel-install adds the one of the detected machine) sets many
+# of the same options with mkDefault. Two different mkDefault values are an evaluation
+# error, and in nixos-install that comes after the disk has been erased. So what this
+# module really wants to decide has priority 900 (beats a profile, the user's own plain
+# value still wins); `scripts/check-offline-iso.py --profiles` evaluates all of them.
 let
   cfg = config.vexelOs;
   isX86 = pkgs.stdenv.hostPlatform.isx86_64;
   gpu = cfg.hardware.gpu;
-  isNvidia = gpu == "nvidia" || gpu == "nvidia-open";
+  isNvidia = lib.elem gpu [ "nvidia" "nvidia-open" "nvidia-legacy-580" ];
   prime = cfg.hardware.prime;
   # Hybrid graphics: the NVIDIA driver plus the integrated GPU's own setup.
   primeWith = vendor: isNvidia && prime.enable && prime.integratedGpu == vendor;
+
+  # A profile's own fingerprint driver that nixpkgs refuses to build (unfree licence).
+  todDriver = options.services.fprintd.tod.driver;
+  todDriverRefused = todDriver.isDefined && !(todDriver.value.meta.available or true);
 in
 {
   config = lib.mkIf cfg.enable (lib.mkMerge [
@@ -15,12 +24,31 @@ in
       hardware.cpu.intel.updateMicrocode = lib.mkIf isX86 (lib.mkDefault true);
       hardware.cpu.amd.updateMicrocode = lib.mkIf isX86 (lib.mkDefault true);
 
-      # 32-bit graphics stack (~700 MiB of 32-bit Mesa/LLVM) is enabled by profiles.gaming
+      # 32-bit graphics stack (~700 MiB of 32-bit Mesa/LLVM) is enabled by profiles.gaming,
+      # not by a hardware profile: it is not on the offline medium either.
       hardware.graphics = {
         enable = lib.mkDefault true;
-        enable32Bit = lib.mkDefault false;
+        enable32Bit = lib.mkOverride 900 false;
       };
+
+      # Some Dell profiles need an unfree fingerprint driver. Without permission for it
+      # the whole system would not evaluate, so only the reader is left out.
+      services.fprintd.tod.enable = lib.mkIf todDriverRefused (lib.mkForce false);
+      warnings = lib.optional (todDriverRefused && config.services.fprintd.enable) (
+        "The fingerprint reader of this machine needs the unfree driver "
+        + "'${lib.getName todDriver.value}'. Set nixpkgs.config.allowUnfree = true; to use it."
+      );
+
+      # With the "auto" preset it is up to the profile whether there is an NVIDIA GPU, and
+      # some insist on the driver. This only permits it, nothing is installed by it.
+      nixpkgs.config.allowUnfreePackages = [ "nvidia-x11" "nvidia-kernel-modules" "nvidia-settings" ];
     }
+
+    # No NVIDIA driver on a machine without an NVIDIA GPU, even if its hardware profile is
+    # written for the variant that has one.
+    (lib.mkIf (gpu == "intel") {
+      services.xserver.videoDrivers = lib.mkOverride 900 [ "modesetting" "fbdev" ];
+    })
 
     # Intel / Auto VA-API & QSV hardware video acceleration
     (lib.mkIf ((gpu == "intel" || gpu == "auto" || primeWith "intel") && isX86) {
@@ -58,9 +86,12 @@ in
         # Not mkDefault: nixpkgs itself defines this option at that priority.
         offload.enable = true;
         offload.enableOffloadCmd = lib.mkDefault true;
-        nvidiaBusId = prime.nvidiaBusId;
-        intelBusId = lib.mkIf (prime.integratedGpu == "intel") prime.integratedBusId;
-        amdgpuBusId = lib.mkIf (prime.integratedGpu == "amd") prime.integratedBusId;
+        # Excludes offload; one profile (ThinkPad T14 Gen 1 with NVIDIA) switches it on.
+        sync.enable = lib.mkOverride 900 false;
+        # Read from this machine's PCI bus, so they beat the fixed IDs of a hardware profile.
+        nvidiaBusId = lib.mkOverride 90 prime.nvidiaBusId;
+        intelBusId = lib.mkIf (prime.integratedGpu == "intel") (lib.mkOverride 90 prime.integratedBusId);
+        amdgpuBusId = lib.mkIf (prime.integratedGpu == "amd") (lib.mkOverride 90 prime.integratedBusId);
       };
     })
 
