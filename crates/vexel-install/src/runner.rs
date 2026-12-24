@@ -1012,7 +1012,7 @@ fn target_swaps(proc_swaps: &str, target_paths: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// After a cancel: gives the target back, so the disk can be removed and a new
+/// After a cancel or a failure: gives the target back, so the disk can be removed and a new
 /// attempt finds nothing in its way. Swap first (it would keep the filesystem
 /// busy), then the mounts, then the LUKS mappings below them. `true` when
 /// nothing is left.
@@ -1109,6 +1109,17 @@ pub fn spawn_installation(
                 &cancel,
                 &tx,
             );
+            if let Some(err) = res
+                .as_ref()
+                .err()
+                .filter(|e| ![CANCELLED, ESP_HAS_NIXOS].contains(&e.as_str()))
+            {
+                let _ = tx.send(RunnerEvent::Log(format!("ERROR: {err}")));
+            }
+            // Nothing of ours is mounted before the target is written to (and never in a
+            // dry run): whatever else sits below /mnt then is the user's and stays.
+            let release = res.is_err() && dry_run_dir.is_none() && cancel.disk_touched();
+            let released = !release || release_target(&tx, &plan);
             match res {
                 Ok(()) => {
                     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Completed));
@@ -1118,12 +1129,6 @@ pub fn spawn_installation(
                 // that failed on its own right before is still a failure.
                 Err(err) if err == CANCELLED && cancel.is_requested() => {
                     let _ = tx.send(RunnerEvent::Log("Installation cancelled.".into()));
-                    // Nothing of ours is mounted before the target is written to
-                    // (and never in a dry run): whatever else sits below /mnt then
-                    // is the user's and stays.
-                    let released = dry_run_dir.is_some()
-                        || !cancel.disk_touched()
-                        || release_target(&tx, &plan);
                     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Cancelled));
                     let _ = tx.send(RunnerEvent::Cancelled {
                         disk_touched: cancel.disk_touched(),
@@ -1134,8 +1139,11 @@ pub fn spawn_installation(
                     let _ = tx.send(RunnerEvent::Log(format!("Stopped: {err}")));
                     let _ = tx.send(RunnerEvent::EspHasNixos);
                 }
-                Err(err) => {
-                    let _ = tx.send(RunnerEvent::Log(format!("ERROR: {err}")));
+                Err(mut err) => {
+                    if !released {
+                        err.push_str(if err.ends_with('.') { " " } else { ". " });
+                        err.push_str(&vexel_i18n::t("install.cancel.not_released"));
+                    }
                     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Failed));
                     let _ = tx.send(RunnerEvent::Finished(Err(err)));
                 }
