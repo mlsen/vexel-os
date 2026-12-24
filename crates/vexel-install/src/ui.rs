@@ -259,6 +259,16 @@ pub const KB_PRESETS: &[(&str, &str, &str)] = &[
     ("US Dvorak", "us", "dvorak"),
 ];
 
+/// `us` -> `US`: how the compositor names a layout, see `KeyboardLayoutInfo`.
+fn layout_short(layout: &str) -> String {
+    layout
+        .chars()
+        .filter(char::is_ascii_alphabetic)
+        .take(2)
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
 /// A question the user has to answer before anything else happens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialog {
@@ -350,6 +360,10 @@ pub struct WizardState {
     pub selected_disk_idx: Option<usize>,
     pub selected_kb_preset: usize,
     pub live_kb_short: String,
+    /// `live_kb_short` comes from the compositor and is not just the default.
+    pub live_kb_known: bool,
+    /// The layouts the text now in the passphrase fields was typed with.
+    pub luks_typed_with: Vec<String>,
     /// Whether the running session types with the layout picked above.
     pub kb_session: KbSessionState,
 
@@ -494,6 +508,8 @@ impl WizardState {
             selected_disk_idx,
             selected_kb_preset: 0,
             live_kb_short: "US".into(),
+            live_kb_known: false,
+            luks_typed_with: Vec::new(),
             kb_session: KbSessionState::Untouched,
             open_dropdown: None,
             dropdown_filter,
@@ -556,6 +572,38 @@ impl WizardState {
     pub fn wifi_connected(&mut self) {
         self.offline_by_hand = false;
         self.set_network(NetworkState::Checking);
+    }
+
+    /// The layout the compositor says is active now.
+    pub fn set_live_keyboard(&mut self, short: String) {
+        self.live_kb_short = short;
+        self.live_kb_known = true;
+    }
+
+    /// The disk passphrase is asked for before anyone can switch layouts: with the first
+    /// one of the list.
+    pub fn boot_kb_short(&self) -> String {
+        layout_short(self.plan.kb_layout.split(',').next().unwrap_or_default())
+    }
+
+    /// Called whenever one of the passphrase fields has changed.
+    pub fn note_luks_typing(&mut self) {
+        if self.luks_pass_input.text().is_empty() && self.luks_confirm_input.text().is_empty() {
+            self.luks_typed_with.clear();
+        } else if self.live_kb_known && !self.luks_typed_with.contains(&self.live_kb_short) {
+            self.luks_typed_with.push(self.live_kb_short.clone());
+        }
+    }
+
+    /// What is in the passphrase fields was typed with another layout than the one it
+    /// will be asked for with: the same keys then give another passphrase.
+    fn luks_layout_mismatch(&self) -> Option<String> {
+        let boot = self.boot_kb_short();
+        let typed = self.luks_typed_with.iter().find(|typed| **typed != boot)?;
+        Some(vexel_i18n::tf(
+            "install.kb.boot_retype",
+            &[("typed", typed), ("boot", &boot)],
+        ))
     }
 
     pub fn select_gpu(&mut self, gpu: GpuVendor) {
@@ -1111,6 +1159,16 @@ impl WizardState {
                 self.luks_confirm_input.text(),
                 self.german,
             )?;
+            // Elsewhere the session's layouts are not the installer's to change; the note
+            // at the fields has to do.
+            let session_follows = self.probe.is_live_medium
+                && matches!(
+                    self.kb_session,
+                    KbSessionState::Untouched | KbSessionState::Applied
+                );
+            if let Some(mismatch) = self.luks_layout_mismatch().filter(|_| session_follows) {
+                return Err(mismatch);
+            }
         }
         Ok(())
     }
@@ -1731,6 +1789,12 @@ pub fn render_installer(
             } else {
                 "● Online Ready"
             }
+        } else if state.probe.network == NetworkState::NoInternet {
+            if de {
+                "● Kein Internet"
+            } else {
+                "● No Internet"
+            }
         } else if de {
             "● Kein Netzwerk"
         } else {
@@ -2164,7 +2228,7 @@ pub fn render_installer(
                     },
                 ),
                 (
-                    state.probe.network == NetworkState::Online || state.probe.offline_ready,
+                    state.probe.network == NetworkState::Online || state.plan.offline_mode,
                     if de {
                         "Netzwerk & Offline-Closure"
                     } else {
@@ -3097,6 +3161,33 @@ pub fn render_installer(
                 }
                 if let Some(eye) = d2.action_rect {
                     hits.push((eye, HitAction::TogglePasswordEye(ActiveField::LuksConfirm)));
+                }
+                if state.live_kb_known {
+                    let boot = state.boot_kb_short();
+                    let (note, color) = if let Some(mismatch) = state.luks_layout_mismatch() {
+                        (mismatch, c_err)
+                    } else if state.live_kb_short != boot {
+                        let args = [("active", state.live_kb_short.as_str()), ("boot", &boot)];
+                        (vexel_i18n::tf("install.kb.boot_differs", &args), c_warn)
+                    } else {
+                        let args = [("boot", boot.as_str())];
+                        (vexel_i18n::tf("install.kb.boot_same", &args), c_muted)
+                    };
+                    text_engine.draw_text_ellipsized(
+                        canvas,
+                        &note,
+                        cx as i32,
+                        (y + 37.0 * scale) as i32,
+                        cw as i32,
+                        (15.0 * scale) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 10.5 * scale,
+                            color,
+                            align: TextAlign::Left,
+                            ..Default::default()
+                        },
+                    );
                 }
             }
         }
@@ -5949,6 +6040,46 @@ mod tests {
         assert_eq!(state.selected_root_path, None);
         assert_eq!(state.dual_confirm_input.text(), "");
         assert!(state.validate_current_step().is_err());
+    }
+
+    #[test]
+    fn the_passphrase_has_to_be_typed_with_the_layout_of_the_boot_prompt() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        state.probe.is_live_medium = true;
+        state.plan.encrypt_luks = true;
+        assert_eq!(state.boot_kb_short(), "US", "the default is us,de");
+        let retype = |typed: &str, boot: &str| {
+            Err(vexel_i18n::tf(
+                "install.kb.boot_retype",
+                &[("typed", typed), ("boot", boot)],
+            ))
+        };
+        let fill = |state: &mut WizardState, text: &str| {
+            state.luks_pass_input.set_text(text);
+            state.note_luks_typing();
+            state.luks_confirm_input.set_text(text);
+            state.note_luks_typing();
+        };
+
+        // Switched to DE with Super+K, but the prompt at boot is US.
+        state.set_live_keyboard("DE".into());
+        fill(&mut state, "xyz-12345678");
+        assert_eq!(state.validate_disk_selection(), retype("DE", "US"));
+        // Switching back alone does not change what was typed ...
+        state.set_live_keyboard("US".into());
+        assert_eq!(state.validate_disk_selection(), retype("DE", "US"));
+        // ... typing it again does.
+        fill(&mut state, "");
+        fill(&mut state, "xyz-12345678");
+        assert_eq!(state.validate_disk_selection(), Ok(()));
+
+        // Another layout picked for the system afterwards.
+        state.plan.kb_layout = "de,us".into();
+        assert_eq!(state.validate_disk_selection(), retype("US", "DE"));
+
+        // A session that could not be switched must not block the installation.
+        state.kb_session = KbSessionState::Failed("no compositor".into());
+        assert_eq!(state.validate_disk_selection(), Ok(()));
     }
 
     #[test]

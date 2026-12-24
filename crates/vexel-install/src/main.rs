@@ -186,6 +186,7 @@ struct InstallerApp {
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
+    last_layout_group: u32,
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
 }
 
@@ -285,10 +286,20 @@ impl InstallerApp {
             }
         };
         if let Some(short) = query_wm_keyboard_layout() {
-            self.wizard.live_kb_short = short;
+            self.wizard.set_live_keyboard(short);
         }
         // What was typed with the old layout says nothing about the new one.
         self.wizard.kb_test_input.clear();
+    }
+
+    /// The text of the active field has changed.
+    fn note_typing(&mut self) {
+        if matches!(
+            self.wizard.active_field,
+            Some(ActiveField::LuksPass | ActiveField::LuksConfirm)
+        ) {
+            self.wizard.note_luks_typing();
+        }
     }
 
     fn handle_action(&mut self, action: HitAction) {
@@ -499,7 +510,7 @@ impl InstallerApp {
             HitAction::SwitchLiveKbLayout => {
                 self.wizard.close_dropdown();
                 if let Some(short) = switch_wm_keyboard_layout() {
-                    self.wizard.live_kb_short = short;
+                    self.wizard.set_live_keyboard(short);
                     self.dirty = true;
                 }
             }
@@ -558,6 +569,7 @@ impl InstallerApp {
                 self.wizard.plan.enable_tpm2 = false;
                 self.wizard.luks_pass_input.clear();
                 self.wizard.luks_confirm_input.clear();
+                self.wizard.note_luks_typing();
                 self.wizard.focus_field(None);
                 self.wizard.revalidate_dual_boot_selection();
                 self.wizard.sync_dual_boot_partitions();
@@ -1129,6 +1141,7 @@ impl KeyboardHandler for InstallerApp {
             ) {
                 TextInputEvent::Changed => {
                     self.wizard.validation_error = None;
+                    self.note_typing();
                     if self.wizard.open_dropdown.is_some() {
                         self.wizard.dropdown_highlight = 0;
                         self.wizard.dropdown_scroll = 0;
@@ -1177,9 +1190,17 @@ impl KeyboardHandler for InstallerApp {
         _: &wl_keyboard::WlKeyboard,
         _: u32,
         modifiers: Modifiers,
-        _: u32,
+        layout: u32,
     ) {
         self.modifiers = modifiers;
+        // Super+K, wherever it was pressed.
+        if layout != self.last_layout_group {
+            self.last_layout_group = layout;
+            if let Some(short) = query_wm_keyboard_layout() {
+                self.wizard.set_live_keyboard(short);
+                self.dirty = true;
+            }
+        }
     }
 }
 
@@ -1538,7 +1559,7 @@ fn main() {
     };
     let mut wizard = WizardState::new(probe, theme.meta.id.clone(), cli.welcome, cli.offline);
     if let Some(short) = query_wm_keyboard_layout() {
-        wizard.live_kb_short = short;
+        wizard.set_live_keyboard(short);
     }
 
     let (wifi_tx, wifi_rx) = mpsc::channel();
@@ -1578,6 +1599,7 @@ fn main() {
         pointer: None,
         keyboard: None,
         modifiers: Modifiers::default(),
+        last_layout_group: 0,
         key_repeater: KeyRepeater::desktop_default(),
     };
 
@@ -1686,6 +1708,7 @@ fn main() {
                     TextInputEvent::Changed
                 ) {
                     app.dirty = true;
+                    app.note_typing();
                 }
             }
         }

@@ -64,12 +64,12 @@ The Live-ISO automatically boots into VEXEL DE and presents the **Welcome Dialog
 3. **Storage & Encryption:**
    - Choose your target NVMe/SATA drive (the active Live-USB boot medium is automatically locked to prevent accidental erasure).
    - Pick **Btrfs** (recommended: `@`, `@home`, `@nix`, `@log` with `compress=zstd`) or **ext4**.
-   - Optionally enable **LUKS2 full-disk encryption** and enter your disk passphrase.
+   - Optionally enable **LUKS2 full-disk encryption** and enter your disk passphrase. It is asked for at boot with the first layout of the chosen preset; the installer says so at the field and does not accept a passphrase typed with another one.
 4. **User & Host:** Set hostname, username, full name, password (hashed locally via `yescrypt`/SHA-512 — never stored in plaintext), and optional auto-login.
 5. **Hardware & Profiles:** Review detected GPU driver preset (`auto` / `amd` / `intel` / NVIDIA, where the installer picks the driver generation that fits the card) and laptop power tuning (`thermald`, `power-profiles-daemon`, `upower`, `fwupd`), then toggle optional `dev` and `gaming` profiles.
 6. **Summary, Config Preview & Install:**
    - Click **Preview NixOS Config** to inspect the exact `flake.nix`, `configuration.nix`, and `disko.nix` that will be written to `/etc/nixos/`.
-   - Click **Install Now** and watch the live progress bar & log as `disko`, `nixos-generate-config`, and `nixos-install` run.
+   - Click **Install Now**. The installer first checks the internet connection (unless installing offline), looks for another NixOS on a shared EFI partition and evaluates the generated configuration; if any of this fails, the disk has not been touched. Then watch the live progress bar & log as `disko`, `nixos-generate-config`, and `nixos-install` run.
    - Click **Reboot Now** when finished and remove the USB stick!
 
 ---
