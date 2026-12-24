@@ -26,5 +26,5 @@ jobs:
           name: vexel-os
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
 
-      - name: Build vexel-de, vexel-mail and vexel-os-tools
-        run: nix build .#vexel-de .#vexel-mail .#vexel-os-tools --no-link -L
+      - name: Build vexel-de, vexel-mail, vexel-os-tools and the changed nixpkgs packages
+        run: nix build .#vexel-de .#vexel-mail .#vexel-os-tools .#cache-extras --no-link -L

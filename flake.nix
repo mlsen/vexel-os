@@ -208,6 +208,21 @@
         base // pkgs.lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
           iso = self.nixosConfigurations.vexel-iso.config.system.build.isoImage;
           iso-online = self.nixosConfigurations.vexel-iso-online.config.system.build.isoImage;
+
+          # What every installation needs besides our own programs and cache.nixos.org does
+          # not have, because VEXEL OS changes it: CI pushes it to Cachix, or each machine
+          # would build it itself whenever nixpkgs moves.
+          cache-extras =
+            let
+              config = self.nixosConfigurations.vexel-os-test.config;
+              changed = [ "colloid-icon-theme" "bibata-modern-cursors" ];
+            in
+            pkgs.writeText "vexel-os-cache-extras" (pkgs.lib.concatLines (map toString (
+              [ config.i18n.glibcLocales ]
+              ++ config.boot.plymouth.themePackages
+              ++ pkgs.lib.filter (p: pkgs.lib.elem (pkgs.lib.getName p) changed)
+                config.environment.systemPackages
+            )));
         });
 
       checks = forAllSystems (pkgs: {
