@@ -12,7 +12,7 @@ use crate::generator::{
     OPTIONAL_APPS,
 };
 use crate::probe::{
-    esp_partition_blocker, format_bytes, root_partition_blocker, GpuVendor, NetworkState,
+    esp_partition_blocker, format_bytes, root_partition_blocker, DiskInfo, GpuVendor, NetworkState,
     PartitionBlocker, PartitionInfo, SystemProbe, MIN_DUALBOOT_ROOT_BYTES,
 };
 use crate::runner::{CancelToken, InstallPhase};
@@ -114,6 +114,9 @@ pub enum HitAction {
 
     // Step 2: System check
     ToggleOfflineMode,
+    /// The next networks / disks of a list that does not fit.
+    MoreWifi,
+    MoreDisks,
     RescanWifi,
     SelectWifi(usize),
     ConnectWifi,
@@ -259,6 +262,18 @@ pub const KB_PRESETS: &[(&str, &str, &str)] = &[
     ("US Dvorak", "us", "dvorak"),
 ];
 
+/// Wi-Fi networks next to each other on the system page.
+const WIFI_CHIPS: usize = 4;
+
+/// Logical height of what follows the disks on the storage page: filesystem, options and the
+/// passphrase with its note.
+const DISK_PAGE_REST: f32 = 264.0;
+
+/// Label of the button that pages through a list of which `hidden` entries do not fit.
+fn more_label(hidden: usize) -> String {
+    vexel_i18n::tf("install.list.more", &[("count", &hidden.to_string())])
+}
+
 /// `us` -> `US`: how the compositor names a layout, see `KeyboardLayoutInfo`.
 fn layout_short(layout: &str) -> String {
     layout
@@ -403,6 +418,13 @@ pub struct WizardState {
     pub install_logs: Vec<String>,
     /// The user chose online or offline; the connection no longer decides it.
     pub offline_by_hand: bool,
+    /// "Re-scan" was pressed and has not answered yet.
+    pub rescanning: bool,
+    /// First disk shown when there are more than fit; `None` follows the selection.
+    pub disk_scroll: Option<usize>,
+    /// What the last frame showed of the disks: the first one and how many.
+    pub disk_window: (usize, usize),
+    pub wifi_scroll: usize,
     pub install_error: Option<String>,
     /// An installation attempt has written to the target disk.
     pub disk_written: bool,
@@ -541,6 +563,10 @@ impl WizardState {
             phase: None,
             install_logs: Vec::new(),
             install_error: None,
+            rescanning: false,
+            disk_scroll: None,
+            disk_window: (0, 1),
+            wifi_scroll: 0,
             disk_written: false,
             validation_error: None,
             kbd_focus: None,
@@ -551,6 +577,39 @@ impl WizardState {
             cancelling: false,
             cancel_outcome: None,
         }
+    }
+
+    /// The answer to "Re-scan". Keeps what is found out separately (network, Wi-Fi) and
+    /// what the user has chosen since.
+    pub fn apply_rescan(&mut self, probe: SystemProbe) {
+        self.rescanning = false;
+        // The installation works on what was confirmed.
+        if self.installing {
+            return;
+        }
+        let mut before = std::mem::replace(&mut self.probe, probe);
+        self.probe.network = before.network;
+        self.probe.wifi_networks = std::mem::take(&mut before.wifi_networks);
+        self.plan.gpu_prime = self.probe.gpu_prime.clone();
+        self.plan.nvidia_driver = self.probe.nvidia_driver;
+        self.disk_scroll = None;
+        let disks = &self.probe.disks;
+        self.selected_disk_idx = if before.first_installable_disk().is_none() {
+            disks.iter().position(|d| !d.is_boot_medium)
+        } else {
+            // A chosen disk that is gone is not silently replaced by another one. (Disks
+            // without a serial number can look the same: then the name decides.)
+            let selected = self.selected_disk_idx.and_then(|i| before.disks.get(i));
+            selected.and_then(|want| {
+                let same = |d: &DiskInfo| !d.is_boot_medium && d.identity() == want.identity();
+                disks
+                    .iter()
+                    .position(|d| same(d) && d.path == want.path)
+                    .or_else(|| disks.iter().position(same))
+            })
+        };
+        self.sync_inputs_to_plan();
+        self.revalidate_dual_boot_selection();
     }
 
     /// The network monitor's latest answer.
@@ -604,6 +663,12 @@ impl WizardState {
             "install.kb.boot_retype",
             &[("typed", typed), ("boot", &boot)],
         ))
+    }
+
+    /// TPM2 unlocking is prepared, but the key can only be bound to the chip from the
+    /// installed system: its boot chain is what the TPM measures.
+    fn tpm2_left_to_set_up(&self) -> bool {
+        self.plan.encrypt_luks && self.plan.enable_tpm2
     }
 
     pub fn select_gpu(&mut self, gpu: GpuVendor) {
@@ -940,6 +1005,38 @@ impl WizardState {
             }
             return true;
         }
+        // Likewise the disks and Wi-Fi networks, when there are more than fit.
+        let next = match focus {
+            HitAction::SelectDisk(idx) => {
+                let disks = &self.probe.disks;
+                let selectable = |i: &usize| !disks[*i].is_boot_medium;
+                Some(if forward {
+                    (idx + 1..disks.len()).find(selectable)
+                } else {
+                    (0..idx.min(disks.len())).rev().find(selectable)
+                })
+                .map(|next| next.map(HitAction::SelectDisk))
+            }
+            HitAction::SelectWifi(idx) => {
+                let next = if forward {
+                    Some(idx + 1)
+                } else {
+                    idx.checked_sub(1)
+                };
+                Some(
+                    next.filter(|next| *next < self.probe.wifi_networks.len())
+                        .map(HitAction::SelectWifi),
+                )
+            }
+            _ => None,
+        };
+        if let Some(next) = next {
+            if let Some(next) = next {
+                self.kbd_focus = Some(next);
+                self.scroll_into_view(next);
+            }
+            return true;
+        }
         let members: Vec<HitAction> = focus_stops(hits)
             .into_iter()
             .find(|stop| focus_group(stop[0]) == Some(group))
@@ -953,6 +1050,55 @@ impl WizardState {
             self.kbd_focus = Some(members[next]);
         }
         true
+    }
+
+    fn scroll_into_view(&mut self, item: HitAction) {
+        let into_view = |first: usize, rows: usize, idx: usize| {
+            if idx < first {
+                idx
+            } else {
+                first.max((idx + 1).saturating_sub(rows.max(1)))
+            }
+        };
+        match item {
+            HitAction::SelectDisk(idx) => {
+                let (first, rows) = self.disk_window;
+                self.disk_scroll = Some(into_view(first, rows, idx));
+            }
+            HitAction::SelectWifi(idx) => {
+                self.wifi_scroll = into_view(self.wifi_scroll, WIFI_CHIPS, idx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Scrolls the disk list by `rows`; the next frame keeps it inside the list.
+    pub fn scroll_disks(&mut self, rows: i32) {
+        let first = self.disk_window.0.saturating_add_signed(rows as isize);
+        let last = self.probe.disks.len().saturating_sub(self.disk_window.1);
+        self.disk_scroll = Some(first.min(last));
+    }
+
+    /// The "more" buttons: the next part of the list, and after the last the first again.
+    pub fn show_more(&mut self, action: HitAction) {
+        let next_part = |first: usize, rows: usize, total: usize| {
+            if first + rows >= total {
+                0
+            } else {
+                (first + rows).min(total - rows)
+            }
+        };
+        match action {
+            HitAction::MoreDisks => {
+                let (first, rows) = self.disk_window;
+                self.disk_scroll = Some(next_part(first, rows, self.probe.disks.len()));
+            }
+            HitAction::MoreWifi => {
+                let total = self.probe.wifi_networks.len();
+                self.wifi_scroll = next_part(self.wifi_scroll, WIFI_CHIPS, total);
+            }
+            _ => {}
+        }
     }
 
     pub fn installable_partitions(&self) -> Vec<&PartitionInfo> {
@@ -1854,7 +2000,8 @@ pub fn render_installer(
     let cx = side_w + pad;
     let cw = (w - side_w - pad * 2.0).max(200.0);
     let cy_top = 24.0 * scale;
-    let content_bottom = h - foot_h - 10.0 * scale;
+    let fy_top = h - foot_h;
+    let content_bottom = fy_top - 10.0 * scale;
 
     let mut dropdown_anchor: Option<(DropdownKind, UiRect)> = None;
 
@@ -2134,7 +2281,13 @@ pub fn render_installer(
         }
 
         WizardStep::SystemCheck => {
-            let rescan_label = if de { "↻ Neu prüfen" } else { "↻ Re-scan" };
+            let rescan_label = &if state.rescanning {
+                vexel_i18n::t("install.rescan.running")
+            } else if de {
+                "↻ Neu prüfen".to_string()
+            } else {
+                "↻ Re-scan".to_string()
+            };
             let (rescan_r, header_bottom) = draw_header_with_action(
                 canvas,
                 text_engine,
@@ -2158,13 +2311,13 @@ pub fn render_installer(
                 text_engine,
                 rescan_r,
                 rescan_label,
-                hovered == Some(HitAction::RescanHardware),
+                !state.rescanning && hovered == Some(HitAction::RescanHardware),
                 scale,
                 ui_font,
                 c_surface,
                 c_surface_alt,
                 c_border,
-                c_text,
+                if state.rescanning { c_muted } else { c_text },
             );
             hits.push((rescan_r, HitAction::RescanHardware));
 
@@ -2405,6 +2558,29 @@ pub fn render_installer(
                 c_text,
             );
             hits.push((scan_r, HitAction::RescanWifi));
+            let wifi_total = state.probe.wifi_networks.len();
+            state.wifi_scroll = state.wifi_scroll.min(wifi_total.saturating_sub(WIFI_CHIPS));
+            if wifi_total > WIFI_CHIPS {
+                let label = more_label(wifi_total - WIFI_CHIPS);
+                let more_w =
+                    secondary_btn_width(text_engine, &label, scale, ui_font, 104.0 * scale);
+                let more_r =
+                    UiRect::new(scan_r.x - more_w - 8.0 * scale, scan_r.y, more_w, scan_r.h);
+                draw_secondary_btn(
+                    canvas,
+                    text_engine,
+                    more_r,
+                    &label,
+                    hovered == Some(HitAction::MoreWifi),
+                    scale,
+                    ui_font,
+                    c_surface,
+                    c_surface_alt,
+                    c_border,
+                    c_text,
+                );
+                hits.push((more_r, HitAction::MoreWifi));
+            }
             y = wifi_hdr_y + 30.0 * scale;
 
             if state.probe.wifi_networks.is_empty() {
@@ -2431,8 +2607,11 @@ pub fn render_installer(
                 let chip_gap = 6.0 * scale;
                 let chip_w = (cw - chip_gap * 3.0) / 4.0;
                 let chip_h = 30.0 * scale;
-                for (i, net) in state.probe.wifi_networks.iter().take(4).enumerate() {
-                    let r = UiRect::new(cx + i as f32 * (chip_w + chip_gap), y, chip_w, chip_h);
+                let first = state.wifi_scroll;
+                let shown = state.probe.wifi_networks.iter().enumerate();
+                for (i, net) in shown.skip(first).take(WIFI_CHIPS) {
+                    let column = (i - first) as f32;
+                    let r = UiRect::new(cx + column * (chip_w + chip_gap), y, chip_w, chip_h);
                     let selected = state.selected_wifi_ssid.as_deref() == Some(net.ssid.as_str());
                     let bg = if net.active {
                         c_ok.with_alpha(36)
@@ -2788,7 +2967,25 @@ pub fn render_installer(
                 );
                 y += 40.0 * scale;
             } else {
-                for (i, disk) in state.probe.disks.iter().take(4).enumerate() {
+                // As many as fit above everything that follows on this page.
+                let row_step = 62.0 * scale;
+                let more_h = 28.0 * scale;
+                let total = state.probe.disks.len();
+                let room = fy_top - y - DISK_PAGE_REST * scale + 0.5;
+                let mut rows = (room / row_step).max(1.0) as usize;
+                if rows < total {
+                    rows = ((room - more_h) / row_step).max(1.0) as usize;
+                }
+                let follow_selection = state
+                    .selected_disk_idx
+                    .map_or(0, |i| (i + 1).saturating_sub(rows));
+                let first = state
+                    .disk_scroll
+                    .unwrap_or(follow_selection)
+                    .min(total.saturating_sub(rows));
+                state.disk_window = (first, rows);
+                let shown = state.probe.disks.iter().enumerate();
+                for (i, disk) in shown.skip(first).take(rows) {
                     let r = UiRect::new(cx, y, cw, 54.0 * scale);
                     let selected = state.selected_disk_idx == Some(i);
                     let bg = if disk.is_boot_medium {
@@ -2887,7 +3084,28 @@ pub fn render_installer(
                         hits.push((r, HitAction::SelectDisk(i)));
                     }
 
-                    y += 62.0 * scale;
+                    y += row_step;
+                }
+                if rows < total {
+                    let label = more_label(total - rows);
+                    let more_w =
+                        secondary_btn_width(text_engine, &label, scale, ui_font, 104.0 * scale);
+                    let more_r = UiRect::new(cx, y - 2.0 * scale, more_w, 24.0 * scale);
+                    draw_secondary_btn(
+                        canvas,
+                        text_engine,
+                        more_r,
+                        &label,
+                        hovered == Some(HitAction::MoreDisks),
+                        scale,
+                        ui_font,
+                        c_surface,
+                        c_surface_alt,
+                        c_border,
+                        c_text,
+                    );
+                    hits.push((more_r, HitAction::MoreDisks));
+                    y += more_h;
                 }
             }
 
@@ -3010,11 +3228,10 @@ pub fn render_installer(
                 } else {
                     "TPM2 auto-unlock"
                 },
-                match (luks_on, de) {
-                    (true, true) => "Entsperrt automatisch per TPM-Chip",
-                    (true, false) => "Unlocks automatically via TPM chip",
-                    (false, true) => "Erfordert Festplattenverschlüsselung",
-                    (false, false) => "Requires disk encryption",
+                &match (luks_on, de) {
+                    (true, _) => vexel_i18n::t("install.tpm.card"),
+                    (false, true) => "Erfordert Festplattenverschlüsselung".to_string(),
+                    (false, false) => "Requires disk encryption".to_string(),
                 },
                 luks_on && hovered == Some(HitAction::ToggleTpm2),
                 scale,
@@ -4116,6 +4333,9 @@ pub fn render_installer(
                                 text.push_str(&vexel_i18n::t("install.cancel.not_released"));
                             }
                             Some((text, c_warn))
+                        }
+                        _ if phase == InstallPhase::Completed && state.tpm2_left_to_set_up() => {
+                            Some((vexel_i18n::t("install.tpm.finish_setup"), c_accent))
                         }
                         _ => None,
                     };
@@ -6140,6 +6360,155 @@ mod tests {
         }
         state.set_network(NetworkState::Online);
         assert_eq!(state.validate_all_before_install(), Ok(()));
+    }
+
+    /// `sample_probe` with `count` disks; the last one is the boot medium.
+    fn probe_with_disks(count: usize) -> SystemProbe {
+        let mut probe = sample_probe();
+        let template = probe.disks[0].clone();
+        probe.disks = (0..count)
+            .map(|i| DiskInfo {
+                name: format!("sd{i}"),
+                path: format!("/dev/sd{i}"),
+                serial: format!("serial-{i}"),
+                is_boot_medium: i + 1 == count,
+                ..template.clone()
+            })
+            .collect();
+        probe
+    }
+
+    #[test]
+    fn every_disk_and_every_network_can_be_reached() {
+        let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
+        let mut text = TextEngine::new();
+        let mut hits_of = |state: &mut WizardState| {
+            let mut canvas = Canvas::new(980, 680).unwrap();
+            render_installer(&mut canvas, &mut text, &theme, state, None, 1.0).hits
+        };
+        let shown = |hits: &[(UiRect, HitAction)]| -> Vec<HitAction> {
+            let listed =
+                |a: &HitAction| matches!(a, HitAction::SelectDisk(_) | HitAction::SelectWifi(_));
+            hits.iter().map(|(_, a)| *a).filter(listed).collect()
+        };
+        let mut probe = probe_with_disks(8);
+        probe.wifi_networks = (0..11)
+            .map(|i| crate::probe::WifiNetwork {
+                ssid: format!("net-{i}"),
+                signal: 90 - i,
+                security: "WPA2".into(),
+                secured: true,
+                active: false,
+            })
+            .collect();
+        let mut state = WizardState::new(probe, "catppuccin-frappe".into(), false, false);
+
+        for (step, more, count) in [
+            (WizardStep::Disk, HitAction::MoreDisks, 7),
+            (WizardStep::SystemCheck, HitAction::MoreWifi, 11),
+        ] {
+            state.step = step;
+            // By mouse, page by page.
+            let mut seen = Vec::new();
+            for _ in 0..5 {
+                let hits = hits_of(&mut state);
+                assert!(hits.iter().any(|(_, a)| *a == more), "{step:?}");
+                seen.extend(shown(&hits));
+                state.show_more(more);
+            }
+            seen.sort_by_key(|a| format!("{a:?}"));
+            seen.dedup();
+            assert_eq!(seen.len(), count, "{step:?}: {seen:?}");
+
+            // With the arrow keys; the focused entry is always on screen.
+            state.disk_scroll = Some(0);
+            state.wifi_scroll = 0;
+            let first = shown(&hits_of(&mut state))[0];
+            state.kbd_focus = Some(first);
+            let mut walked = vec![first];
+            for forward in [true, false] {
+                for _ in 0..count - 1 {
+                    let hits = hits_of(&mut state);
+                    assert!(state.move_focus_in_group(&hits, forward));
+                    let focus = state.kbd_focus.unwrap();
+                    assert!(shown(&hits_of(&mut state)).contains(&focus), "{focus:?}");
+                    walked.push(focus);
+                }
+            }
+            assert_eq!(state.kbd_focus, Some(first), "there and back");
+            walked.sort_by_key(|a| format!("{a:?}"));
+            walked.dedup();
+            assert_eq!(walked.len(), count, "{step:?}");
+        }
+
+        // A selected disk further down is shown right away.
+        state.step = WizardStep::Disk;
+        state.disk_scroll = None;
+        state.selected_disk_idx = Some(6);
+        assert!(shown(&hits_of(&mut state)).contains(&HitAction::SelectDisk(6)));
+
+        // What fits needs no button.
+        let mut state = WizardState::new(
+            probe_with_disks(3),
+            "catppuccin-frappe".into(),
+            false,
+            false,
+        );
+        state.step = WizardStep::Disk;
+        assert!(!hits_of(&mut state)
+            .iter()
+            .any(|(_, a)| *a == HitAction::MoreDisks));
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_choice_and_never_picks_another_disk() {
+        let mut state = WizardState::new(
+            probe_with_disks(4),
+            "catppuccin-frappe".into(),
+            false,
+            false,
+        );
+        state.selected_disk_idx = Some(2);
+        state.sync_inputs_to_plan();
+        state.set_network(NetworkState::NoInternet);
+        state.rescanning = true;
+
+        // The same disks in another order: names moved, the choice stays with the disk.
+        let mut probe = probe_with_disks(4);
+        probe.disks.swap(0, 2);
+        probe.disks[0].path = "/dev/sd0".into();
+        probe.disks[2].path = "/dev/sd2".into();
+        probe.network = NetworkState::Checking;
+        state.apply_rescan(probe);
+        assert!(!state.rescanning);
+        assert_eq!(state.selected_disk_idx, Some(0));
+        assert_eq!(state.plan.disk_device, "/dev/sd0");
+        assert_eq!(state.probe.network, NetworkState::NoInternet);
+
+        // Unplugged: nothing is selected, instead of the next best disk.
+        let mut probe = probe_with_disks(4);
+        probe.disks.remove(2);
+        state.apply_rescan(probe);
+        assert_eq!(state.selected_disk_idx, None);
+        assert!(state.validate_disk_selection().is_err());
+
+        // While it installs an old answer changes nothing.
+        state.selected_disk_idx = Some(1);
+        state.sync_inputs_to_plan();
+        state.installing = true;
+        state.apply_rescan(probe_with_disks(1));
+        assert_eq!(state.plan.disk_device, "/dev/sd1");
+        assert_eq!(state.probe.disks.len(), 3);
+    }
+
+    #[test]
+    fn the_tpm_is_said_to_need_a_step_after_the_installation() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        assert!(!state.tpm2_left_to_set_up());
+        state.plan.enable_tpm2 = true;
+        assert!(!state.tpm2_left_to_set_up(), "nothing to unlock");
+        state.plan.encrypt_luks = true;
+        assert!(state.tpm2_left_to_set_up());
     }
 
     #[test]

@@ -37,7 +37,9 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
 use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme, VexelConfig};
-use vexel_ui::{Canvas, InputKey, KeyRepeater, TextEngine, TextInputEvent, UiRect};
+use vexel_ui::{
+    AxisInput, Canvas, InputKey, KeyRepeater, ScrollAccumulator, TextEngine, TextInputEvent, UiRect,
+};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
@@ -179,6 +181,8 @@ struct InstallerApp {
     wifi_rx: Receiver<WifiEvent>,
     /// A scan or connect is running on a worker thread (nmcli blocks for seconds).
     wifi_busy: bool,
+    /// The running "Re-scan".
+    rescan_rx: Option<Receiver<SystemProbe>>,
     network_rx: Receiver<NetworkState>,
     /// Makes the network monitor check right away.
     network_wake: Sender<()>,
@@ -189,6 +193,7 @@ struct InstallerApp {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     modifiers: Modifiers,
     last_layout_group: u32,
+    scroll: ScrollAccumulator,
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
 }
 
@@ -447,31 +452,21 @@ impl InstallerApp {
                 let _ = Command::new("systemctl").arg("reboot").spawn();
             }
             HitAction::RescanHardware => {
-                let prev_disk = self.wizard.plan.disk_device.clone();
-                let prev_wifi = std::mem::take(&mut self.wizard.probe.wifi_networks);
-                let network = self.wizard.probe.network;
-                self.wizard.probe = SystemProbe::detect();
-                self.wizard.probe.wifi_networks = prev_wifi;
-                self.wizard.probe.network = network;
-                let _ = self.network_wake.send(());
-                self.wizard.plan.gpu_prime = self.wizard.probe.gpu_prime.clone();
-                self.wizard.plan.nvidia_driver = self.wizard.probe.nvidia_driver;
-                self.start_wifi_scan();
-                self.wizard.selected_disk_idx = self
-                    .wizard
-                    .probe
-                    .disks
-                    .iter()
-                    .position(|d| !d.is_boot_medium && !prev_disk.is_empty() && d.path == prev_disk)
-                    .or_else(|| {
-                        self.wizard
-                            .probe
-                            .disks
-                            .iter()
-                            .position(|d| !d.is_boot_medium)
+                if self.rescan_rx.is_none() {
+                    // lsblk and lspci can hang on a dying disk or a sleeping device.
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(SystemProbe::detect());
                     });
-                self.wizard.sync_inputs_to_plan();
-                self.wizard.revalidate_dual_boot_selection();
+                    self.rescan_rx = Some(rx);
+                    self.wizard.rescanning = true;
+                    let _ = self.network_wake.send(());
+                    self.start_wifi_scan();
+                    self.dirty = true;
+                }
+            }
+            HitAction::MoreWifi | HitAction::MoreDisks => {
+                self.wizard.show_more(action);
                 self.dirty = true;
             }
             HitAction::ToggleDropdown(kind) => {
@@ -1246,16 +1241,21 @@ impl PointerHandler for InstallerApp {
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Axis { vertical, .. } => {
-                    let delta = if vertical.discrete != 0 {
-                        vertical.discrete * 3
-                    } else if vertical.absolute > 0.0 {
-                        3
-                    } else if vertical.absolute < 0.0 {
-                        -3
-                    } else {
-                        0
-                    };
+                PointerEventKind::Axis {
+                    vertical, source, ..
+                } => {
+                    let axis =
+                        AxisInput::new(vertical.absolute, vertical.discrete, vertical.stop, source);
+                    if self.wizard.open_dropdown.is_none() && self.wizard.step == WizardStep::Disk {
+                        let rows = self.scroll.rows(axis, 62.0, 1.0);
+                        if rows != 0 {
+                            self.wizard.scroll_disks(rows);
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    // Lines of the log and the preview; the lists below move by one entry.
+                    let delta = self.scroll.rows(axis, 16.0, 3.0);
                     if delta != 0 && self.wizard.open_dropdown.is_some() {
                         if delta > 0 {
                             self.wizard.dropdown_scroll =
@@ -1594,6 +1594,7 @@ fn main() {
         wifi_tx,
         wifi_rx,
         wifi_busy: false,
+        rescan_rx: None,
         network_rx,
         network_wake,
 
@@ -1603,6 +1604,7 @@ fn main() {
         keyboard: None,
         modifiers: Modifiers::default(),
         last_layout_group: 0,
+        scroll: ScrollAccumulator::default(),
         key_repeater: KeyRepeater::desktop_default(),
     };
 
@@ -1692,6 +1694,21 @@ fn main() {
         while let Ok(ev) = app.wifi_rx.try_recv() {
             app.handle_wifi_event(ev);
         }
+        if let Some(rx) = &app.rescan_rx {
+            match rx.try_recv() {
+                Ok(probe) => {
+                    app.wizard.apply_rescan(probe);
+                    app.rescan_rx = None;
+                    app.dirty = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    app.wizard.rescanning = false;
+                    app.rescan_rx = None;
+                    app.dirty = true;
+                }
+            }
+        }
         while let Ok(network) = app.network_rx.try_recv() {
             if network != app.wizard.probe.network {
                 app.wizard.set_network(network);
@@ -1729,7 +1746,7 @@ fn main() {
             };
             let idle_ms = if app.wizard.installing {
                 32
-            } else if app.wifi_busy {
+            } else if app.wifi_busy || app.rescan_rx.is_some() {
                 100
             } else {
                 250
