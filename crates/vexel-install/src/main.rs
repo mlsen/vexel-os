@@ -900,6 +900,8 @@ impl SeatHandler for InstallerApp {
 }
 
 impl KeyboardHandler for InstallerApp {
+    vexel_ui::follow_keyboard_repeat!(key_repeater);
+
     fn enter(
         &mut self,
         _: &Connection,
