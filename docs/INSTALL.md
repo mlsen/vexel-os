@@ -93,8 +93,10 @@ Your installed system lives cleanly in `/etc/nixos/`:
 - **GUI:** Open **VEXEL Store** → *System* tab to check for updates, rebuild, or roll back to any previous NixOS generation.
 - **CLI:**
   ```bash
-  # Update flake inputs and switch
-  nh os switch --update
+  # Update flake inputs and switch. /etc/nixos belongs to root, so `nh os switch --update`
+  # cannot write flake.lock and stops with "Permission denied".
+  sudo nix flake update --flake /etc/nixos
+  nh os switch
 
   # Rebuild after editing /etc/nixos/configuration.nix
   nh os switch
