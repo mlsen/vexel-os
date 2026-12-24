@@ -33,7 +33,7 @@ use smithay_client_toolkit::{
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vexel_protocol::ipc::default_socket_path;
-use vexel_protocol::{IpcMethod, IpcRequest, IpcResponse, Theme, VexelConfig};
+use vexel_protocol::{Appearance, IpcMethod, IpcRequest, IpcResponse, Theme, VexelConfig};
 use vexel_ui::{
     draw_spinner, render_theme_wallpaper, Canvas, Color, InputKey, KeyRepeater, TextAlign,
     TextEngine, TextInput, TextInputEvent, TextStyle, UiRect,
@@ -627,35 +627,10 @@ impl GreeterApp {
             .map(|c| c.width() != phys_w || c.height() != phys_h)
             .unwrap_or(true);
         if wp_stale {
-            if let Some(mut wp_canvas) = Canvas::new(phys_w, phys_h) {
-                if let Some(wp) = render_theme_wallpaper(
-                    (w_log / 2).max(160),
-                    (h_log / 2).max(100),
-                    &self.theme.meta.id,
-                    c_bg,
-                    c_accent,
-                    0.80,
-                ) {
-                    wp_canvas.draw_rgba_scaled(
-                        wp.as_rgba_bytes(),
-                        wp.width(),
-                        wp.height(),
-                        0,
-                        0,
-                        phys_w as i32,
-                        phys_h as i32,
-                    );
-                    wp_canvas.fill_rect_fast(
-                        0,
-                        0,
-                        phys_w as i32,
-                        phys_h as i32,
-                        Color::rgba(6, 9, 14, 88),
-                    );
-                } else {
-                    wp_canvas.clear(c_bg);
-                }
-                self.surfaces[idx].wallpaper_cache = Some(wp_canvas);
+            if let Some(background) =
+                render_background(&self.theme, (w_log, h_log), (phys_w, phys_h))
+            {
+                self.surfaces[idx].wallpaper_cache = Some(background);
             }
         }
         if let Some(ref wp_cached) = self.surfaces[idx].wallpaper_cache {
@@ -2379,6 +2354,44 @@ fn main() {
     }
 }
 
+/// The wallpaper with a veil over it, so that the clock and the date stand out: a dark one
+/// under the light text of dark themes, a light one under the dark text of light themes.
+fn render_background(
+    theme: &Theme,
+    (w_log, h_log): (u32, u32),
+    (phys_w, phys_h): (u32, u32),
+) -> Option<Canvas> {
+    let c_bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(20, 23, 31, 255));
+    let c_accent = Color::from_hex_or(&theme.colors.accent, Color::rgba(76, 139, 245, 255));
+    let mut canvas = Canvas::new(phys_w, phys_h)?;
+    if let Some(wp) = render_theme_wallpaper(
+        (w_log / 2).max(160),
+        (h_log / 2).max(100),
+        &theme.meta.id,
+        c_bg,
+        c_accent,
+        0.80,
+    ) {
+        canvas.draw_rgba_scaled(
+            wp.as_rgba_bytes(),
+            wp.width(),
+            wp.height(),
+            0,
+            0,
+            phys_w as i32,
+            phys_h as i32,
+        );
+        let veil = match theme.meta.appearance {
+            Appearance::Dark => Color::rgba(6, 9, 14, 88),
+            Appearance::Light => Color::rgba(255, 255, 255, 88),
+        };
+        canvas.fill_rect_fast(0, 0, phys_w as i32, phys_h as i32, veil);
+    } else {
+        canvas.clear(c_bg);
+    }
+    Some(canvas)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2487,5 +2500,47 @@ mod tests {
     fn embedded_fallback_theme_parses_cleanly() {
         let theme = Theme::from_toml_str(FALLBACK_THEME_TOML).expect("valid embedded theme");
         assert_eq!(theme.meta.id, "catppuccin-frappe");
+    }
+
+    #[test]
+    fn clock_and_date_are_readable_on_the_background_of_every_theme() {
+        fn luminance(rgb: [u8; 3]) -> f32 {
+            let [r, g, b] = rgb.map(|c| {
+                let c = f32::from(c) / 255.0;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            });
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        fn contrast(a: f32, b: f32) -> f32 {
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
+
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../vexel-de/themes");
+        let mut checked = 0;
+        for file in std::fs::read_dir(dir).unwrap().flatten() {
+            let theme = Theme::from_file(file.path()).unwrap();
+            let (w, h) = (640u32, 360u32);
+            let background = render_background(&theme, (1920, 1080), (w, h)).unwrap();
+            let pixels = background.as_rgba_bytes();
+            for (name, hex) in [
+                ("clock", &theme.colors.text_primary),
+                ("date", &theme.colors.text_secondary),
+            ] {
+                let c = Color::from_hex_or(hex, Color::BLACK);
+                let text = luminance([c.r, c.g, c.b]);
+                // The band in the middle that holds both lines.
+                let worst = (h * 14 / 100..h * 28 / 100)
+                    .flat_map(|y| (w / 4..w * 3 / 4).map(move |x| ((y * w + x) * 4) as usize))
+                    .map(|i| contrast(text, luminance([pixels[i], pixels[i + 1], pixels[i + 2]])))
+                    .fold(f32::MAX, f32::min);
+                assert!(worst >= 4.5, "{name} on {}: {worst}", theme.meta.id);
+            }
+            checked += 1;
+        }
+        assert!(checked >= 4);
     }
 }
