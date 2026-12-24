@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 use crate::generator::{
-    generate_config, hash_password_for_nixos, render_disko_nix_full, FilesystemChoice,
-    GeneratedConfig, InstallPlan, PartitionMode,
+    generate_config, hash_password_for_nixos, installed_flake_lock, render_disko_nix_full,
+    FilesystemChoice, GeneratedConfig, InstallPlan, PartitionMode,
 };
 use crate::probe::{detect_network, NetworkState};
 
@@ -534,7 +534,8 @@ fn require_internet(tx: &Sender<RunnerEvent>, cancel: &CancelToken) -> Result<()
 
 /// Evaluates the configuration exactly as `nixos-install` will, on this machine's real
 /// hardware, while the disk is still untouched: a hardware profile that asks for a
-/// decision or a driver that does not exist must not show after erasing.
+/// decision or a driver that does not exist must not show after erasing. Returns the
+/// flake.lock that was evaluated: the one from the medium, or what nix resolved online.
 fn check_configuration(
     tx: &Sender<RunnerEvent>,
     cancel: &CancelToken,
@@ -542,11 +543,12 @@ fn check_configuration(
     generated: &GeneratedConfig,
     staging_dir: &Path,
     offline_inputs_dir: &Path,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     // A directory of its own: nix copies all of it into the store, which everyone can
     // read, and the staging directory also holds the LUKS key.
     let dir = staging_dir.join("check");
-    generated.write_to_dir(&dir, None)?;
+    let lock = installed_flake_lock(plan, offline_inputs_dir)?;
+    generated.write_to_dir(&dir, lock.as_deref())?;
 
     let (res, output) = run_captured(
         tx,
@@ -587,7 +589,8 @@ fn check_configuration(
                 nix_error_reason(&output.stderr).as_deref().unwrap_or(&err),
             )],
         )),
-        other => other,
+        Err(err) => Err(err),
+        Ok(()) => Ok(fs::read_to_string(dir.join("flake.lock")).ok()),
     }
 }
 
@@ -1175,8 +1178,8 @@ fn run_installation_blocking(
             "Dry-run mode: writing generated NixOS flake to {}",
             dir.display()
         )));
-        let lock_src = offline_inputs_dir.join("flake.lock");
-        generated.write_to_dir(dir, lock_src.is_file().then_some(lock_src.as_path()))?;
+        let lock = installed_flake_lock(plan, offline_inputs_dir)?;
+        generated.write_to_dir(dir, lock.as_deref())?;
         let install_args = build_nixos_install_args(plan, offline_inputs_dir);
         let _ = tx.send(RunnerEvent::Log(format!(
             "Planned command: nixos-install {}",
@@ -1199,7 +1202,7 @@ fn run_installation_blocking(
     if !plan.offline_mode {
         require_internet(tx, cancel)?;
     }
-    check_configuration(
+    let flake_lock = check_configuration(
         tx,
         cancel,
         plan,
@@ -1452,18 +1455,15 @@ fn run_installation_blocking(
 
     // Step 3: Stage /mnt/etc/nixos/{flake.nix,configuration.nix,disko.nix,vexel-managed.nix}
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::WritingNixConfig));
-    generated.write_to_dir(staging_dir, None)?;
+    generated.write_to_dir(staging_dir, flake_lock.as_deref())?;
 
-    let install_files: Vec<&str> = if use_disko {
-        vec![
-            "flake.nix",
-            "configuration.nix",
-            "disko.nix",
-            "vexel-managed.nix",
-        ]
-    } else {
-        vec!["flake.nix", "configuration.nix", "vexel-managed.nix"]
-    };
+    let mut install_files = vec!["flake.nix", "configuration.nix", "vexel-managed.nix"];
+    if use_disko {
+        install_files.push("disko.nix");
+    }
+    if flake_lock.is_some() {
+        install_files.push("flake.lock");
+    }
     for name in install_files {
         stream_command(
             tx,

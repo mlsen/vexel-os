@@ -13,6 +13,10 @@ let
     path = nixpkgs.outPath;
   };
   vexelTools = self.packages.${system}.vexel-os-tools;
+  installedFlakeLock = import ./installed-flake-lock.nix {
+    inherit self;
+    inputs = { inherit nixpkgs vexel-de disko nixos-hardware vexel-mail; };
+  };
   # "Install VEXEL OS" in the start menu: only on the live medium, see flake.nix.
   installerDesktopEntry = pkgs.runCommand "vexel-install-desktop-entry" { } ''
     install -Dm644 ${vexelTools}/share/vexel-os/vexel-install.desktop \
@@ -183,8 +187,10 @@ in
       "vexel-os/offline-inputs/disko".source = disko;
       "vexel-os/offline-inputs/nixos-hardware".source = nixos-hardware;
       "vexel-os/offline-inputs/vexel-mail".source = vexel-mail;
-      "vexel-os/offline-inputs/flake.lock".source = ../flake.lock;
       "vexel-os/offline-manifest.json".source = offlineManifest;
+    })
+    (lib.mkIf (offline && installedFlakeLock != null) {
+      "vexel-os/offline-inputs/flake.lock".text = installedFlakeLock;
     })
   ];
 

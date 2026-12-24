@@ -365,32 +365,21 @@ pub struct GeneratedConfig {
 }
 
 impl GeneratedConfig {
-    pub fn write_to_dir(&self, dir: &Path, offline_lock_src: Option<&Path>) -> Result<(), String> {
+    /// `flake_lock`: see [`installed_flake_lock`].
+    pub fn write_to_dir(&self, dir: &Path, flake_lock: Option<&str>) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
 
-        let files = [
-            ("flake.nix", &self.flake_nix),
+        let mut files = vec![
+            ("flake.nix", self.flake_nix.as_str()),
             ("configuration.nix", &self.configuration_nix),
             ("disko.nix", &self.disko_nix),
             ("vexel-managed.nix", &self.vexel_managed_nix),
         ];
+        files.extend(flake_lock.map(|lock| ("flake.lock", lock)));
         for (name, content) in files {
             let target = dir.join(name);
             fs::write(&target, content)
                 .map_err(|e| format!("failed to write {}: {e}", target.display()))?;
-        }
-
-        if let Some(lock_src) = offline_lock_src {
-            if lock_src.is_file() {
-                let lock_dst = dir.join("flake.lock");
-                fs::copy(lock_src, &lock_dst).map_err(|e| {
-                    format!(
-                        "failed to copy {} -> {}: {e}",
-                        lock_src.display(),
-                        lock_dst.display()
-                    )
-                })?;
-            }
         }
         Ok(())
     }
@@ -655,6 +644,40 @@ fn run_hasher(program: &str, args: &[&str], secret: &str) -> Result<String, Stri
         return Err(format!("{program} returned unexpected hash format"));
     }
     Ok(hash)
+}
+
+/// The lock file for the flake [`generate_config`] writes, from the one on the medium
+/// (iso/installed-flake-lock.nix): it pins the installed system to the released revisions
+/// the medium was built from. `None`: the medium has none, nix locks the newest ones.
+pub fn installed_flake_lock(
+    plan: &InstallPlan,
+    offline_inputs_dir: &Path,
+) -> Result<Option<String>, String> {
+    let path = offline_inputs_dir.join("flake.lock");
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
+    };
+    let mut lock: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    let uses_hardware_profile = plan
+        .nixos_hardware_profile
+        .as_deref()
+        .is_some_and(|p| !p.trim().is_empty());
+    if uses_hardware_profile {
+        let inputs = lock
+            .pointer_mut("/nodes/root/inputs")
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| format!("{}: no root inputs", path.display()))?;
+        inputs.insert(
+            "nixos-hardware".into(),
+            serde_json::json!(["vexel-os", "nixos-hardware"]),
+        );
+    }
+    serde_json::to_string_pretty(&lock)
+        .map(|text| Some(text + "\n"))
+        .map_err(|e| e.to_string())
 }
 
 pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
@@ -1433,5 +1456,44 @@ mod tests {
         plan.gpu_prime = None;
         let cfg = generate_config(&plan).unwrap().configuration_nix;
         assert!(!cfg.contains("prime"), "{cfg}");
+    }
+
+    #[test]
+    fn the_installed_system_is_pinned_to_what_the_medium_was_built_from() {
+        let dir = std::env::temp_dir().join(format!("vexel-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut plan = InstallPlan::default();
+        assert_eq!(installed_flake_lock(&plan, &dir), Ok(None), "no lock there");
+
+        let lock = r#"{"nodes":{"root":{"inputs":{"vexel-os":"vexel-os",
+            "nixpkgs":["vexel-os","nixpkgs"]}},"vexel-os":{}},"root":"root","version":7}"#;
+        fs::write(dir.join("flake.lock"), lock).unwrap();
+        let read = |plan: &InstallPlan| -> serde_json::Value {
+            serde_json::from_str(&installed_flake_lock(plan, &dir).unwrap().unwrap()).unwrap()
+        };
+        assert_eq!(
+            read(&plan),
+            serde_json::from_str::<serde_json::Value>(lock).unwrap()
+        );
+        // flake.nix has one input more with a hardware profile; the lock has to match it,
+        // or the first rebuild without root fails on writing it.
+        plan.nixos_hardware_profile = Some("lenovo-thinkpad-t14".into());
+        assert!(generate_config(&InstallPlan {
+            username: "alex".into(),
+            disk_device: "/dev/sda".into(),
+            ..plan.clone()
+        })
+        .unwrap()
+        .flake_nix
+        .contains("nixos-hardware.follows"));
+        assert_eq!(
+            read(&plan)["nodes"]["root"]["inputs"]["nixos-hardware"],
+            serde_json::json!(["vexel-os", "nixos-hardware"])
+        );
+
+        fs::write(dir.join("flake.lock"), "{").unwrap();
+        assert!(installed_flake_lock(&plan, &dir).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

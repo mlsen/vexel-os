@@ -45,7 +45,9 @@ use wayland_client::{
 };
 
 use crate::generator::OPTIONAL_APPS;
-use crate::generator::{generate_config, FilesystemChoice, InstallPlan, PartitionMode};
+use crate::generator::{
+    generate_config, installed_flake_lock, FilesystemChoice, InstallPlan, PartitionMode,
+};
 use crate::probe::{
     connect_wifi_network, detect_network, scan_wifi_networks, spawn_network_monitor, NetworkState,
     SystemProbe, WifiNetwork,
@@ -1474,9 +1476,8 @@ fn run_dry_run(cli: Cli, mut probe: SystemProbe, theme_id: String) {
     let dry_dir = cli.dry_run_dir.expect("checked by caller");
     match generate_config(&plan) {
         Ok(generated) => {
-            let lock_src = probe.offline_inputs_dir.join("flake.lock");
-            if let Err(err) =
-                generated.write_to_dir(&dry_dir, lock_src.is_file().then_some(lock_src.as_path()))
+            if let Err(err) = installed_flake_lock(&plan, &probe.offline_inputs_dir)
+                .and_then(|lock| generated.write_to_dir(&dry_dir, lock.as_deref()))
             {
                 error!(error = %err, "dry-run failed to write config");
                 std::process::exit(1);
