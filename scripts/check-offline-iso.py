@@ -7,6 +7,10 @@ Generates configurations the way the installer does, and walks the derivation gr
 one: an output is available if it is on the medium or can be built there from available
 inputs. Anything that would have to be downloaded is reported, together with what needs it.
 Only evaluates; nothing is installed. The medium's store content is built if necessary.
+
+--profiles does this for every hardware profile the installer can pick, too, and evaluates
+each of them with every graphics preset it can be combined with (the NVIDIA driver needs
+internet, so there it is only about contradictions between the profile and VEXEL OS).
 """
 import argparse
 import concurrent.futures
@@ -22,11 +26,22 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 STORE = "/nix/store/"
 
 
-def run(*cmd):
+class Failed(Exception):
+    pass
+
+
+def attempt(*cmd):
     done = subprocess.run(cmd, capture_output=True, text=True, cwd=REPO)
     if done.returncode:
-        sys.exit(f"{' '.join(cmd[:4])} …\n{done.stderr[-3000:]}")
+        raise Failed(f"{' '.join(cmd[:4])} …\n{done.stderr[-3000:]}")
     return done.stdout
+
+
+def run(*cmd):
+    try:
+        return attempt(*cmd)
+    except Failed as err:
+        sys.exit(str(err))
 
 
 def medium_paths(config):
@@ -68,15 +83,58 @@ DUAL_BOOT_FS = """
 
 
 def hardware_profiles():
-    """Every nixos-hardware profile the installer may pick, except those that load the
-    NVIDIA driver, which it refuses offline."""
+    """Every nixos-hardware profile the installer may pick."""
     source = (REPO / "crates/vexel-install/src/probe.rs").read_text().split("mod tests")[0]
     matcher = source[source.index("pub fn match_nixos_hardware_profile"):]
     names = set(re.findall(r'"((?:[a-z0-9]+-)+[a-z0-9]+|framework)"', matcher))
     known = set(json.loads(run("nix", "eval", "--json", ".#nixosConfigurations.vexel-os-test", "--apply",
                                f'_: builtins.attrNames (builtins.getFlake "git+file://{REPO}").inputs.nixos-hardware.nixosModules',
                                "--impure")))
-    return sorted(n for n in names & known if "nvidia" not in n)
+    return sorted(names & known)
+
+
+# Models with an AMD processor whose profile name does not say so.
+AMD_MODELS = re.compile(r"-amd\b|asus-ally|zephyrus-ga")
+
+
+def gpu_edit(preset, integrated=None):
+    prime = "" if not integrated else f"""
+      prime = {{
+        enable = true;
+        integratedGpu = "{integrated}";
+        integratedBusId = "PCI:4:0:0";
+        nvidiaBusId = "PCI:9:0:0";
+      }};"""
+    return ("configuration.nix", 'gpu = "auto";', f'gpu = "{preset}";{prime}')
+
+
+def profile_variants():
+    """name -> variant like VARIANTS, and the names of those that are only evaluated."""
+    variants, only_evaluated = {}, set()
+    for profile in hardware_profiles():
+        # The same lines as generator.rs writes for a detected machine.
+        module = [
+            ("configuration.nix", "laptop = false;", "laptop = true;"),
+            ("flake.nix", 'disko.follows = "vexel-os/disko";',
+             'disko.follows = "vexel-os/disko";\n    nixos-hardware.follows = "vexel-os/nixos-hardware";'),
+            ("flake.nix", "vexel-os, disko, ...", "vexel-os, disko, nixos-hardware, ..."),
+            ("flake.nix", "\n        ./configuration.nix",
+             f'\n        nixos-hardware.nixosModules."{profile}"\n        ./configuration.nix'),
+        ]
+        cpu = "amd" if AMD_MODELS.search(profile) else "intel"
+        for name, edit, offline in [
+            # The variants with NVIDIA are only picked together with the NVIDIA driver,
+            # and then the installer refuses to work offline.
+            (cpu, gpu_edit(cpu), "nvidia" not in profile),
+            ("auto", gpu_edit("auto"), False),
+            ("nvidia-open", gpu_edit("nvidia-open", cpu), False),
+            ("nvidia-legacy-580", gpu_edit("nvidia-legacy-580", cpu), False),
+        ]:
+            name = f"profile {profile}, {name}"
+            variants[name] = ([], [*module, edit])
+            if not offline:
+                only_evaluated.add(name)
+    return variants, only_evaluated
 
 
 # What nixos-generate-config finds on real machines, unlike in the base closure.
@@ -96,25 +154,31 @@ def generate(root, item):
     target = root / f"v{index}"
     run("target/debug/vexel-install", "--dry-run-dir", str(target),
         *([] if "--disk" in args else ["--disk", "/dev/nvme0n1"]), *args)
-    config = target / "configuration.nix"
-    text = config.read_text()
+    files = {f: (target / f).read_text() for f in ("configuration.nix", "flake.nix")}
+    text = files["configuration.nix"]
     text = re.sub(r"laptop = \w+;(\s*(fingerprint|nixosHardwareProfile) = [^;]+;)*", "laptop = false;", text)
     text = re.sub(r'gpu = "\w+";(\s*prime = \{.*?\};)?', 'gpu = "auto";', text, flags=re.S)
-    for old, new in edits:
-        if old not in text:
+    files["configuration.nix"] = text
+    for *file, old, new in edits:
+        file = file[0] if file else "configuration.nix"
+        if old not in files[file]:
             sys.exit(f"{name}: the installer no longer writes {old!r}")
-        text = text.replace(old, new)
-    config.write_text(text)
+        files[file] = files[file].replace(old, new)
+    for file, text in files.items():
+        (target / file).write_text(text)
     hardware = HARDWARE % (("amd",) * 2 if index % 2 else ("intel",) * 2)
     if name == "dual boot":
         hardware = hardware.rstrip().removesuffix("}") + DUAL_BOOT_FS
     (target / "hardware-configuration.nix").write_text(hardware)
-    host = re.search(r'nixosConfigurations\."?([\w-]+)', (target / "flake.nix").read_text())[1]
+    host = re.search(r'nixosConfigurations\."?([\w-]+)', files["flake.nix"])[1]
     base = f"path:{target}#nixosConfigurations.{host}.config.system.build"
     opts = ["--override-input", "vexel-os", f"git+file://{REPO}", "--no-write-lock-file"]
-    return name, [run("nix", "eval", "--raw", *opts, f"{base}.{attr}.drvPath")
-                  for attr in ("toplevel", "destroyFormatMount")
-                  if name != "dual boot" or attr == "toplevel"]
+    try:
+        return name, [attempt("nix", "eval", "--raw", *opts, f"{base}.{attr}.drvPath")
+                      for attr in ("toplevel", "destroyFormatMount")
+                      if name != "dual boot" or attr == "toplevel"]
+    except Failed as err:
+        return name, err
 
 
 def main():
@@ -127,10 +191,10 @@ def main():
     cli.add_argument("--jobs", type=int, default=4)
     opts = cli.parse_args()
 
+    only_evaluated = set()
     if opts.profiles:
-        VARIANTS.update({f"profile {p}": ([], [
-            ("laptop = false;", f'laptop = true;\n      nixosHardwareProfile = "{p}";')])
-            for p in hardware_profiles()})
+        profiles, only_evaluated = profile_variants()
+        VARIANTS.update(profiles)
     variants = {n: v for n, v in VARIANTS.items() if not opts.only or opts.only in n}
     run("cargo", "build", "-q", "-p", "vexel-install")
     with tempfile.TemporaryDirectory() as tmp, \
@@ -139,7 +203,21 @@ def main():
             lambda: set(open(opts.have).read().split()) if opts.have else medium_paths(opts.iso))
         tops = dict(pool.map(lambda i: generate(pathlib.Path(tmp), i), enumerate(variants.items())))
         have = medium.result()
-        shown = json.loads(run("nix", "derivation", "show", "-r", *sum(tops.values(), [])))
+
+    # Not evaluating at all is the worst case: it fails after the disk has been erased.
+    broken = {name: err for name, err in tops.items() if isinstance(err, Failed)}
+    for name, err in broken.items():
+        print(f"FAIL  {name}: does not evaluate")
+        text = str(err)
+        reason = text[text.rfind("error:"):].strip().splitlines()
+        print("\n".join(f"        {line.strip()}" for line in reason[:6]))
+    evaluated = [name for name in tops if name in only_evaluated and name not in broken]
+    for name in evaluated:
+        print(f"ok    {name} (evaluates)")
+    tops = {name: drvs for name, drvs in tops.items() if name not in broken and name not in evaluated}
+    if not tops:
+        sys.exit(bool(broken))
+    shown = json.loads(run("nix", "derivation", "show", "-r", *sum(tops.values(), [])))
 
     full = lambda path: path if path.startswith(STORE) else STORE + path
     graph = {full(k): v for k, v in shown.get("derivations", shown).items()}
@@ -182,7 +260,7 @@ def main():
             else:
                 missing(dep, seen, found)
 
-    failed = False
+    failed = bool(broken)
     for name, drvs in tops.items():
         found = {}
         for drv in drvs:
