@@ -12,8 +12,8 @@ use crate::generator::{
     OPTIONAL_APPS,
 };
 use crate::probe::{
-    esp_partition_blocker, format_bytes, root_partition_blocker, GpuVendor, PartitionBlocker,
-    PartitionInfo, SystemProbe, MIN_DUALBOOT_ROOT_BYTES,
+    esp_partition_blocker, format_bytes, root_partition_blocker, GpuVendor, NetworkState,
+    PartitionBlocker, PartitionInfo, SystemProbe, MIN_DUALBOOT_ROOT_BYTES,
 };
 use crate::runner::{CancelToken, InstallPhase};
 
@@ -385,6 +385,8 @@ pub struct WizardState {
     pub install_started_at: Option<Instant>,
     pub phase: Option<InstallPhase>,
     pub install_logs: Vec<String>,
+    /// The user chose online or offline; the connection no longer decides it.
+    pub offline_by_hand: bool,
     pub install_error: Option<String>,
     /// An installation attempt has written to the target disk.
     pub disk_written: bool,
@@ -420,7 +422,7 @@ impl WizardState {
             gpu_prime: probe.gpu_prime.clone(),
             nvidia_driver: probe.nvidia_driver,
             laptop: probe.is_laptop,
-            offline_mode: force_offline || (probe.offline_ready && !probe.network_online),
+            offline_mode: force_offline || probe.falls_back_to_offline(),
             // Never pre-fill an account name: the user has to choose their own.
             username: String::new(),
             ..Default::default()
@@ -510,6 +512,7 @@ impl WizardState {
             fullname_input,
             user_pass_input: user_pass,
             user_pass_confirm_input: user_pass_confirm,
+            offline_by_hand: force_offline,
             show_config_preview: false,
             preview_scroll: 0,
             app_list_scroll: 0,
@@ -530,6 +533,27 @@ impl WizardState {
             cancelling: false,
             cancel_outcome: None,
         }
+    }
+
+    /// The network monitor's latest answer.
+    pub fn set_network(&mut self, network: NetworkState) {
+        self.probe.network = network;
+        // A running installation works with its own copy of the plan; the summary keeps
+        // showing what was started.
+        if !self.offline_by_hand && !self.installing {
+            self.plan.offline_mode = self.probe.falls_back_to_offline();
+        }
+    }
+
+    pub fn toggle_offline_mode(&mut self) {
+        self.plan.offline_mode = !self.plan.offline_mode;
+        self.offline_by_hand = self.plan.offline_mode != self.probe.falls_back_to_offline();
+    }
+
+    /// Joining a network in the installer means it is to be used.
+    pub fn wifi_connected(&mut self) {
+        self.offline_by_hand = false;
+        self.set_network(NetworkState::Checking);
     }
 
     pub fn select_gpu(&mut self, gpu: GpuVendor) {
@@ -1093,6 +1117,13 @@ impl WizardState {
         }
         self.validate_disk_selection()?;
         self.validate_user_step()?;
+        if !self.plan.offline_mode && self.probe.network != NetworkState::Online {
+            return Err(vexel_i18n::t(match self.probe.network {
+                NetworkState::Checking => "install.net.still_checking",
+                _ if self.probe.offline_ready => "install.net.needed_or_offline",
+                _ => "install.net.needed",
+            }));
+        }
         if self.offline_needs_internet() {
             return Err(if self.german {
                 "Offline nicht möglich: Zusatzprofile, Einzelpakete und der NVIDIA-Treiber brauchen Internet. Bitte abwählen oder Netzwerk verbinden.".into()
@@ -1668,7 +1699,13 @@ pub fn render_installer(
             } else {
                 "● Offline Mode"
             }
-        } else if state.probe.network_online {
+        } else if state.probe.network == NetworkState::Checking {
+            if de {
+                "● Prüfe Netzwerk…"
+            } else {
+                "● Checking network…"
+            }
+        } else if state.probe.network == NetworkState::Online {
             if de {
                 "● Online bereit"
             } else {
@@ -1679,10 +1716,11 @@ pub fn render_installer(
         } else {
             "● No Network"
         };
-        let mode_col = if state.plan.offline_mode || state.probe.network_online {
-            c_ok
-        } else {
-            c_warn
+        let mode_col = match state.probe.network {
+            _ if state.plan.offline_mode => c_ok,
+            NetworkState::Online => c_ok,
+            NetworkState::Checking => c_text_sec,
+            _ => c_warn,
         };
         text_engine.draw_text(
             canvas,
@@ -2106,32 +2144,34 @@ pub fn render_installer(
                     },
                 ),
                 (
-                    state.probe.network_online || state.probe.offline_ready,
+                    state.probe.network == NetworkState::Online || state.probe.offline_ready,
                     if de {
                         "Netzwerk & Offline-Closure"
                     } else {
                         "Network & Offline Closure"
                     },
-                    match (state.probe.network_online, state.probe.offline_ready) {
-                        (true, true) => if de {
+                    match (state.probe.network, state.probe.offline_ready) {
+                        (NetworkState::Checking, _) => vexel_i18n::t("install.net.checking"),
+                        (NetworkState::NoInternet, _) => vexel_i18n::t("install.net.no_internet"),
+                        (NetworkState::Online, true) => if de {
                             "Online + Offline-Closure im ISO verfügbar"
                         } else {
                             "Online + Offline ISO closure available"
                         }
                         .into(),
-                        (true, false) => if de {
+                        (NetworkState::Online, false) => if de {
                             "Online (Pakete werden via Nix-Cache geladen)"
                         } else {
                             "Online (packages fetched via Nix cache)"
                         }
                         .into(),
-                        (false, true) => if de {
+                        (NetworkState::Offline, true) => if de {
                             "Offline — Base Desktop kann 100 % offline installiert werden!"
                         } else {
                             "Offline — Base Desktop can be installed 100% offline!"
                         }
                         .into(),
-                        (false, false) => if de {
+                        (NetworkState::Offline, false) => if de {
                             "Offline und kein Offline-ISO-Closure gefunden"
                         } else {
                             "Offline and no offline ISO closure detected"
@@ -5737,7 +5777,7 @@ mod tests {
             is_laptop: true,
             on_ac_power: true,
             battery_percent: Some(88),
-            network_online: true,
+            network: NetworkState::Online,
             offline_ready: true,
             offline_inputs_dir: PathBuf::from("/etc/vexel-os/offline-inputs"),
             is_live_medium: false,
@@ -5889,6 +5929,66 @@ mod tests {
         assert_eq!(state.selected_root_path, None);
         assert_eq!(state.dual_confirm_input.text(), "");
         assert!(state.validate_current_step().is_err());
+    }
+
+    #[test]
+    fn online_or_offline_follows_the_connection_until_chosen_by_hand() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        assert!(!state.plan.offline_mode);
+        state.set_network(NetworkState::Offline);
+        assert!(state.plan.offline_mode, "the medium has everything");
+        state.set_network(NetworkState::NoInternet);
+        assert!(state.plan.offline_mode);
+        state.set_network(NetworkState::Online);
+        assert!(!state.plan.offline_mode);
+
+        // Forced offline: a connection does not change that ...
+        state.toggle_offline_mode();
+        state.set_network(NetworkState::Offline);
+        state.set_network(NetworkState::Online);
+        assert!(state.plan.offline_mode);
+        // ... unless it was made for this installation.
+        state.wifi_connected();
+        state.set_network(NetworkState::Online);
+        assert!(!state.plan.offline_mode);
+
+        // Without the packages on the medium there is no offline installation.
+        state.probe.offline_ready = false;
+        state.set_network(NetworkState::Offline);
+        assert!(!state.plan.offline_mode);
+
+        // `--offline` stays.
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, true);
+        state.set_network(NetworkState::Online);
+        assert!(state.plan.offline_mode);
+    }
+
+    #[test]
+    fn an_online_installation_does_not_start_without_internet() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        state.probe.is_uefi = true;
+        state.username_input.set_text("alex");
+        state.user_pass_input.set_text("secret-123");
+        state.user_pass_confirm_input.set_text("secret-123");
+        assert_eq!(state.validate_all_before_install(), Ok(()));
+        // Switched to online by hand, for a package that is not on the medium.
+        state.set_network(NetworkState::Offline);
+        state.toggle_offline_mode();
+        for (network, offline_ready, key) in [
+            (NetworkState::Offline, true, "install.net.needed_or_offline"),
+            (NetworkState::NoInternet, false, "install.net.needed"),
+            (NetworkState::Checking, true, "install.net.still_checking"),
+        ] {
+            state.probe.offline_ready = offline_ready;
+            state.probe.network = network;
+            assert_eq!(
+                state.validate_all_before_install(),
+                Err(vexel_i18n::t(key)),
+                "{network:?}"
+            );
+        }
+        state.set_network(NetworkState::Online);
+        assert_eq!(state.validate_all_before_install(), Ok(()));
     }
 
     #[test]

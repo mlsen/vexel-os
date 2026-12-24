@@ -16,6 +16,7 @@ use crate::generator::{
     generate_config, hash_password_for_nixos, render_disko_nix_full, FilesystemChoice,
     GeneratedConfig, InstallPlan, PartitionMode,
 };
+use crate::probe::{detect_network, NetworkState};
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -443,6 +444,26 @@ fn nix_error_reason(stderr: &[String]) -> Option<String> {
         }
     }
     (!reason.is_empty()).then_some(reason)
+}
+
+/// An online installation downloads the system after the disk has been erased, so the
+/// package server has to answer before that. The state shown in the UI can be older.
+fn require_internet(tx: &Sender<RunnerEvent>, cancel: &CancelToken) -> Result<(), String> {
+    let _ = tx.send(RunnerEvent::Log(
+        "Checking the connection to cache.nixos.org…".into(),
+    ));
+    for attempt in 0..3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_secs(1));
+        }
+        if cancel.is_requested() {
+            return Err(CANCELLED.into());
+        }
+        if detect_network(Duration::from_secs(8)) == NetworkState::Online {
+            return Ok(());
+        }
+    }
+    Err(vexel_i18n::t("install.net.lost"))
 }
 
 /// Evaluates the configuration exactly as `nixos-install` will, on this machine's real
@@ -1100,6 +1121,9 @@ fn run_installation_blocking(
     let staging = PrivateStagingDir::create()?;
     let staging_dir = staging.path();
 
+    if !plan.offline_mode {
+        require_internet(tx, cancel)?;
+    }
     check_configuration(
         tx,
         cancel,

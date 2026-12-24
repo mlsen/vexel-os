@@ -156,7 +156,8 @@ pub struct SystemProbe {
     pub is_laptop: bool,
     pub on_ac_power: bool,
     pub battery_percent: Option<u8>,
-    pub network_online: bool,
+    /// Filled in by the caller ([`detect_network`]): the answer can take seconds.
+    pub network: NetworkState,
     pub offline_ready: bool,
     pub offline_inputs_dir: PathBuf,
     pub gpu_vendor: GpuVendor,
@@ -184,7 +185,6 @@ impl SystemProbe {
     pub fn detect() -> Self {
         let is_uefi = Path::new("/sys/firmware/efi").is_dir();
         let (is_laptop, on_ac_power, battery_percent) = detect_power_and_laptop();
-        let network_online = detect_network_online();
         let offline_inputs_dir = std::env::var_os("VEXEL_OFFLINE_INPUTS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_OFFLINE_INPUTS_DIR));
@@ -217,7 +217,7 @@ impl SystemProbe {
             is_laptop,
             on_ac_power,
             battery_percent,
-            network_online,
+            network: NetworkState::Checking,
             offline_ready,
             offline_inputs_dir,
             gpu_vendor,
@@ -236,6 +236,15 @@ impl SystemProbe {
             disks,
             is_live_medium,
         }
+    }
+
+    /// Without a connection the installation uses what is on the medium, if it is there.
+    pub fn falls_back_to_offline(&self) -> bool {
+        self.offline_ready
+            && matches!(
+                self.network,
+                NetworkState::Offline | NetworkState::NoInternet
+            )
     }
 
     pub fn first_installable_disk(&self) -> Option<&DiskInfo> {
@@ -998,11 +1007,76 @@ fn iface_is_up(iface: &str) -> bool {
     matches!(state.trim(), "up" | "unknown")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkState {
+    /// No answer yet.
+    Checking,
+    /// Not connected to any network.
+    Offline,
+    /// Connected, but the package server does not answer.
+    NoInternet,
+    Online,
+}
+
+const CACHE_INFO_URL: &str = "https://cache.nixos.org/nix-cache-info";
+
 /// Whether an online installation can work. A default route alone says little: behind a
 /// captive portal or a router without a line, the installer called itself online and then
 /// failed to download, after the disk had been erased.
-fn detect_network_online() -> bool {
-    has_default_route() && reaches("cache.nixos.org:443", Duration::from_secs(3))
+pub fn detect_network(timeout: Duration) -> NetworkState {
+    if !has_default_route() {
+        return NetworkState::Offline;
+    }
+    // Without curl at least a connection.
+    let online = fetches(CACHE_INFO_URL, timeout)
+        .unwrap_or_else(|| reaches("cache.nixos.org:443", timeout.min(Duration::from_secs(3))));
+    if online {
+        NetworkState::Online
+    } else {
+        NetworkState::NoInternet
+    }
+}
+
+/// Whether `url` can really be downloaded. Captive portals accept connections to any
+/// address, only the certificate gives them away. `None`: there is no curl.
+fn fetches(url: &str, timeout: Duration) -> Option<bool> {
+    Command::new("curl")
+        .args(["--silent", "--fail", "--output", "/dev/null", "--max-time"])
+        .arg(timeout.as_secs().max(1).to_string())
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .map(|status| status.success())
+}
+
+const NETWORK_POLL: Duration = Duration::from_secs(4);
+
+/// Follows the connection for as long as `tx` is listened to: a cable that is plugged in or
+/// a Wi-Fi network joined outside the installer counts without a click. While online only
+/// the local routes are looked at. A message on the returned channel checks right away.
+pub fn spawn_network_monitor(tx: mpsc::Sender<NetworkState>) -> mpsc::Sender<()> {
+    let (wake_tx, wake_rx) = mpsc::channel();
+    std::thread::spawn(move || loop {
+        let state = detect_network(Duration::from_secs(5));
+        if tx.send(state).is_err() {
+            return;
+        }
+        loop {
+            match wake_rx.recv_timeout(NETWORK_POLL) {
+                Ok(()) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if state != NetworkState::Online || !has_default_route() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    wake_tx
 }
 
 /// A TCP connection to `host_port` within `timeout`. On threads, because the name lookup has
@@ -1579,6 +1653,28 @@ mod tests {
         assert!(!reaches("127.0.0.1:1", Duration::from_secs(2)));
         assert!(!reaches("no-such-host.invalid:443", Duration::from_secs(1)));
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_portal_that_accepts_every_connection_is_not_the_internet() {
+        use std::io::Write as _;
+        let portal = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr: &'static str =
+            Box::leak(portal.local_addr().unwrap().to_string().into_boxed_str());
+        std::thread::spawn(move || {
+            for mut client in portal.incoming().flatten() {
+                let _ = client.write_all(b"HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n");
+            }
+        });
+        assert!(reaches(addr, Duration::from_secs(2)));
+        // (`None`: no curl where the tests run.)
+        assert_ne!(
+            fetches(
+                &format!("https://{addr}/nix-cache-info"),
+                Duration::from_secs(2)
+            ),
+            Some(true)
+        );
     }
 
     #[test]

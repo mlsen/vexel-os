@@ -46,7 +46,10 @@ use wayland_client::{
 
 use crate::generator::OPTIONAL_APPS;
 use crate::generator::{generate_config, FilesystemChoice, InstallPlan, PartitionMode};
-use crate::probe::{connect_wifi_network, scan_wifi_networks, SystemProbe, WifiNetwork};
+use crate::probe::{
+    connect_wifi_network, detect_network, scan_wifi_networks, spawn_network_monitor, NetworkState,
+    SystemProbe, WifiNetwork,
+};
 use crate::runner::{spawn_installation, CancelToken, InstallPhase, RunnerEvent};
 use crate::ui::{
     render_installer, ActiveField, CancelOutcome, Dialog, DropdownKind, HitAction, KbSessionState,
@@ -174,6 +177,9 @@ struct InstallerApp {
     wifi_rx: Receiver<WifiEvent>,
     /// A scan or connect is running on a worker thread (nmcli blocks for seconds).
     wifi_busy: bool,
+    network_rx: Receiver<NetworkState>,
+    /// Makes the network monitor check right away.
+    network_wake: Sender<()>,
 
     text_engine: TextEngine,
     canvas: Option<Canvas>,
@@ -250,8 +256,9 @@ impl InstallerApp {
             WifiEvent::Connected { result, networks } => match result {
                 Ok(msg) => {
                     self.wizard.wifi_status = Some(msg);
-                    self.wizard.probe.network_online = true;
-                    self.wizard.plan.offline_mode = false;
+                    // Connected is not online yet (login page, no line): the monitor tells.
+                    self.wizard.wifi_connected();
+                    let _ = self.network_wake.send(());
                     if let Some(nets) = networks {
                         self.wizard.probe.wifi_networks = nets;
                     }
@@ -424,13 +431,11 @@ impl InstallerApp {
             HitAction::RescanHardware => {
                 let prev_disk = self.wizard.plan.disk_device.clone();
                 let prev_wifi = std::mem::take(&mut self.wizard.probe.wifi_networks);
-                let was_online = self.wizard.probe.network_online;
+                let network = self.wizard.probe.network;
                 self.wizard.probe = SystemProbe::detect();
                 self.wizard.probe.wifi_networks = prev_wifi;
-                // Follow a connection that came or went; a choice made by hand stays.
-                if self.wizard.probe.network_online != was_online {
-                    self.wizard.plan.offline_mode = was_online && self.wizard.probe.offline_ready;
-                }
+                self.wizard.probe.network = network;
+                let _ = self.network_wake.send(());
                 self.wizard.plan.gpu_prime = self.wizard.probe.gpu_prime.clone();
                 self.wizard.plan.nvidia_driver = self.wizard.probe.nvidia_driver;
                 self.start_wifi_scan();
@@ -503,7 +508,7 @@ impl InstallerApp {
                 }
             }
             HitAction::ToggleOfflineMode => {
-                self.wizard.plan.offline_mode = !self.wizard.plan.offline_mode;
+                self.wizard.toggle_offline_mode();
                 self.dirty = true;
             }
             HitAction::RescanWifi => {
@@ -1413,7 +1418,8 @@ fn switch_wm_keyboard_layout() -> Option<String> {
     Some(info.active_short)
 }
 
-fn run_dry_run(cli: Cli, probe: SystemProbe, theme_id: String) {
+fn run_dry_run(cli: Cli, mut probe: SystemProbe, theme_id: String) {
+    probe.network = detect_network(Duration::from_secs(5));
     let mut plan = InstallPlan {
         host_name: cli.hostname,
         username: cli.username,
@@ -1423,7 +1429,7 @@ fn run_dry_run(cli: Cli, probe: SystemProbe, theme_id: String) {
         nvidia_driver: probe.nvidia_driver,
         laptop: probe.is_laptop,
         encrypt_luks: cli.encrypt,
-        offline_mode: cli.offline || (probe.offline_ready && !probe.network_online),
+        offline_mode: cli.offline || probe.falls_back_to_offline(),
         filesystem: if cli.fs.eq_ignore_ascii_case("ext4") {
             FilesystemChoice::Ext4
         } else {
@@ -1485,7 +1491,6 @@ fn main() {
     info!(
         uefi = probe.is_uefi,
         laptop = probe.is_laptop,
-        online = probe.network_online,
         offline_ready = probe.offline_ready,
         gpu = ?probe.gpu_vendor,
         disks = probe.disks.len(),
@@ -1532,6 +1537,8 @@ fn main() {
     }
 
     let (wifi_tx, wifi_rx) = mpsc::channel();
+    let (network_tx, network_rx) = mpsc::channel();
+    let network_wake = spawn_network_monitor(network_tx);
 
     let mut app = InstallerApp {
         registry_state: RegistryState::new(&globals),
@@ -1558,6 +1565,8 @@ fn main() {
         wifi_tx,
         wifi_rx,
         wifi_busy: false,
+        network_rx,
+        network_wake,
 
         text_engine: TextEngine::new(),
         canvas: None,
@@ -1647,6 +1656,12 @@ fn main() {
 
         while let Ok(ev) = app.wifi_rx.try_recv() {
             app.handle_wifi_event(ev);
+        }
+        while let Ok(network) = app.network_rx.try_recv() {
+            if network != app.wizard.probe.network {
+                app.wizard.set_network(network);
+                app.dirty = true;
+            }
         }
 
         if let Some((_, sym, utf8)) = app.key_repeater.poll() {
