@@ -22,11 +22,28 @@ let
         *) dev="$arg" ;;
       esac
     done
+    # The LUKS partition underneath a block device (also through LVM), nothing if none.
+    luks_below() {
+      ${pkgs.util-linux}/bin/lsblk -nrspo PATH,FSTYPE "$1" 2>/dev/null \
+        | while read -r path fstype; do
+            if [ "$fstype" = crypto_LUKS ]; then echo "$path"; break; fi
+          done || true
+    }
+    # Without DEVICE only the disk the system starts from is right. Other LUKS devices (a
+    # second disk, a USB drive) must not get a key by accident.
     if [ -z "$dev" ]; then
-      dev="$(${pkgs.util-linux}/bin/blkid -t TYPE=crypto_LUKS -o device | head -n 1 || true)"
+      mapping=${lib.escapeShellArg (if sec.tpm2.luksDevice != null then sec.tpm2.luksDevice else "")}
+      if [ -n "$mapping" ] && [ -e "/dev/mapper/$mapping" ]; then
+        dev="$(luks_below "/dev/mapper/$mapping")"
+      fi
     fi
     if [ -z "$dev" ]; then
-      echo "No LUKS2 device found to enroll with TPM2." >&2
+      dev="$(luks_below "$(${pkgs.util-linux}/bin/findmnt -nvo SOURCE /)")"
+    fi
+    if [ -z "$dev" ]; then
+      echo "The system disk is not encrypted with LUKS2, nothing was changed." >&2
+      echo "To set up another encrypted device, name it: vexel-tpm2-enroll DEVICE" >&2
+      ${pkgs.util-linux}/bin/lsblk -nrpo PATH,FSTYPE,SIZE,MODEL | grep crypto_LUKS >&2 || true
       exit 1
     fi
     if [ "$recovery" = 1 ]; then
