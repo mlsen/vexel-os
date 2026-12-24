@@ -597,15 +597,19 @@ impl WizardState {
         self.selected_disk_idx = if before.first_installable_disk().is_none() {
             disks.iter().position(|d| !d.is_boot_medium)
         } else {
-            // A chosen disk that is gone is not silently replaced by another one. (Disks
-            // without a serial number can look the same: then the name decides.)
+            // A chosen disk that is gone is not silently replaced by another one. Without a
+            // serial number another disk of the same model looks the same: then only the one
+            // with the same name counts.
             let selected = self.selected_disk_idx.and_then(|i| before.disks.get(i));
             selected.and_then(|want| {
                 let same = |d: &DiskInfo| !d.is_boot_medium && d.identity() == want.identity();
                 disks
                     .iter()
                     .position(|d| same(d) && d.path == want.path)
-                    .or_else(|| disks.iter().position(same))
+                    .or_else(|| {
+                        let known = !want.serial.trim().is_empty();
+                        disks.iter().position(same).filter(|_| known)
+                    })
             })
         };
         self.sync_inputs_to_plan();
@@ -6559,6 +6563,28 @@ mod tests {
         state.apply_rescan(probe);
         assert_eq!(state.selected_disk_idx, None);
         assert!(state.validate_disk_selection().is_err());
+
+        // Neither is a disk of the same model, when no serial number tells them apart.
+        let twins = |paths: &[&str]| {
+            let mut probe = probe_with_disks(paths.len());
+            for (disk, path) in probe.disks.iter_mut().zip(paths) {
+                disk.path = (*path).into();
+                disk.serial = String::new();
+                disk.is_boot_medium = false;
+            }
+            probe
+        };
+        let mut two = WizardState::new(
+            twins(&["/dev/sda", "/dev/sdb"]),
+            "catppuccin-frappe".into(),
+            false,
+            false,
+        );
+        two.selected_disk_idx = Some(1);
+        two.apply_rescan(twins(&["/dev/sda", "/dev/sdb"]));
+        assert_eq!(two.selected_disk_idx, Some(1));
+        two.apply_rescan(twins(&["/dev/sda"]));
+        assert_eq!(two.selected_disk_idx, None);
 
         // While it installs an old answer changes nothing.
         state.selected_disk_idx = Some(1);
