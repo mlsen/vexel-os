@@ -11,25 +11,23 @@ in
 
     # Flatpak alone knows no source for apps. Flathub is added once: whoever removes it
     # later keeps it removed. Started by a timer, so that neither the boot nor a rebuild
-    # waits for the network or fails without it.
+    # waits for it. Without a network it tries again by itself instead of failing: a failed
+    # unit (also NetworkManager-wait-online, hence no network-online.target) would make
+    # every rebuild without internet end as failed.
     systemd.services.flathub-remote =
       lib.mkIf (cfg.profiles.desktop.flatpak && config.services.flatpak.enable) {
         description = "Add Flathub as a source for Flatpak apps";
-        wants = [ "network-online.target" ];
-        after = [ "network-online.target" ];
-        unitConfig = {
-          ConditionPathExists = "!${flathubAdded}";
-          StartLimitIntervalSec = 0;
-        };
+        unitConfig.ConditionPathExists = "!${flathubAdded}";
         serviceConfig = {
-          Type = "oneshot";
+          Type = "exec";
           StateDirectory = "vexel-os";
-          Restart = "on-failure";
-          RestartSec = "2min";
         };
         script = ''
-          ${lib.getExe config.services.flatpak.package} remote-add --system --if-not-exists \
+          until ${lib.getExe config.services.flatpak.package} remote-add --system --if-not-exists \
             flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          do
+            sleep 120
+          done
           touch ${flathubAdded}
         '';
       };
