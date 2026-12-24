@@ -2790,7 +2790,11 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 if !is_dual { c_accent } else { c_surface },
-                c_surface_alt,
+                if !is_dual {
+                    c_accent.with_alpha(220)
+                } else {
+                    c_surface_alt
+                },
                 if !is_dual { c_accent } else { c_border },
                 if !is_dual { c_accent_txt } else { c_text },
             );
@@ -2807,7 +2811,11 @@ pub fn render_installer(
                 scale,
                 ui_font,
                 if is_dual { c_accent } else { c_surface },
-                c_surface_alt,
+                if is_dual {
+                    c_accent.with_alpha(220)
+                } else {
+                    c_surface_alt
+                },
                 if is_dual { c_accent } else { c_border },
                 if is_dual { c_accent_txt } else { c_text },
             );
