@@ -5,6 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{compiler_fence, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -163,6 +164,8 @@ pub enum AuthOutcome {
         /// The password was right; the account itself may not log in.
         authenticated: bool,
     },
+    /// [`LoginCancel::request`] came first.
+    Cancelled,
     /// Anything else: greetd unreachable, session could not be started, …
     Failed(String),
 }
@@ -171,6 +174,63 @@ pub enum AuthOutcome {
 pub enum AuthProgress {
     Info(String),
     Done(AuthOutcome),
+}
+
+/// Lets the UI give up a login attempt while the attempt waits for greetd, which itself
+/// may be waiting half a minute for a finger.
+#[derive(Debug, Clone, Default)]
+pub struct LoginCancel(Arc<Mutex<LoginCancelState>>);
+
+#[derive(Debug, Default)]
+struct LoginCancelState {
+    requested: bool,
+    /// The session is being started: greetd ends the greeter for it, no way back.
+    starting: bool,
+    stream: Option<UnixStream>,
+}
+
+impl LoginCancel {
+    fn lock(&self) -> MutexGuard<'_, LoginCancelState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `false`: too late, the login went through.
+    pub fn request(&self) -> bool {
+        let mut state = self.lock();
+        if state.starting {
+            return false;
+        }
+        state.requested = true;
+        // Wakes the attempt up. greetd notices when it next has something to say, and
+        // then drops the attempt itself.
+        if let Some(stream) = state.stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        true
+    }
+
+    fn is_requested(&self) -> bool {
+        self.lock().requested
+    }
+
+    /// `false` when the cancel came first.
+    fn enter_start(&self) -> bool {
+        let mut state = self.lock();
+        state.starting = !state.requested;
+        state.starting
+    }
+}
+
+/// pam_fprintd's request for a finger, e.g. "Place your finger on the fingerprint reader".
+/// PAM only sends texts, and greetd's PAM stack does not translate them.
+fn asks_for_finger(pam_message: &str) -> bool {
+    pam_message.to_ascii_lowercase().contains("finger")
+}
+
+/// What greetd says as long as an attempt that was given up is still pending.
+fn attempt_still_pending(resp: &GreetdResponse) -> bool {
+    matches!(resp, GreetdResponse::Error { error_type: ErrorType::Error, description }
+        if description.contains("already being configured"))
 }
 
 /// Checks whether the given user has enrolled fingerprints in `fprintd`.
@@ -208,6 +268,7 @@ pub fn authenticate_and_start(
         password,
         session_cmd,
         session_env,
+        &LoginCancel::default(),
         |_| {},
     )
 }
@@ -220,6 +281,35 @@ pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
     password: &str,
     session_cmd: &[String],
     session_env: &[String],
+    cancel: &LoginCancel,
+    on_info: F,
+) -> AuthOutcome {
+    let outcome = run_login(
+        sock_path,
+        username,
+        password,
+        session_cmd,
+        session_env,
+        cancel,
+        on_info,
+    );
+    // The second handle would keep the connection open.
+    cancel.lock().stream = None;
+    // Whatever the attempt stumbled over once the cancel had closed its connection.
+    if outcome != AuthOutcome::Started && cancel.is_requested() {
+        AuthOutcome::Cancelled
+    } else {
+        outcome
+    }
+}
+
+fn run_login<F: FnMut(&str)>(
+    sock_path: &Path,
+    username: &str,
+    password: &str,
+    session_cmd: &[String],
+    session_env: &[String],
+    cancel: &LoginCancel,
     mut on_info: F,
 ) -> AuthOutcome {
     let mut stream = match UnixStream::connect(sock_path) {
@@ -235,12 +325,26 @@ pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(65)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-    let mut resp = match roundtrip(
-        &mut stream,
-        &GreetdRequest::CreateSession {
-            username: username.to_string(),
-        },
-    ) {
+    {
+        let mut state = cancel.lock();
+        if state.requested {
+            return AuthOutcome::Cancelled;
+        }
+        state.stream = stream.try_clone().ok();
+    }
+
+    let create = GreetdRequest::CreateSession {
+        username: username.to_string(),
+    };
+    let first = roundtrip(&mut stream, &create).and_then(|resp| {
+        if !attempt_still_pending(&resp) {
+            return Ok(resp);
+        }
+        // An attempt that was given up earlier: clear it away, then this one.
+        roundtrip(&mut stream, &GreetdRequest::CancelSession)?;
+        roundtrip(&mut stream, &create)
+    });
+    let mut resp = match first {
         Ok(r) => r,
         Err(e) => return AuthOutcome::Failed(e),
     };
@@ -251,6 +355,9 @@ pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
     for _ in 0..16 {
         match resp {
             GreetdResponse::Success => {
+                if !cancel.enter_start() {
+                    return AuthOutcome::Cancelled;
+                }
                 let start_req = GreetdRequest::StartSession {
                     cmd: session_cmd.to_vec(),
                     env: session_env.to_vec(),
@@ -300,6 +407,18 @@ pub fn authenticate_and_start_with_info<F: FnMut(&str)>(
                     }
                     AuthMessageType::Info | AuthMessageType::Error => {
                         let trimmed = auth_message.trim();
+                        // The PAM stack asks for a finger once the password was wrong. Who
+                        // typed one wants to hear that now, not after the reader has given
+                        // up; the fingerprint login is the one with an empty password. As
+                        // long as the request is not answered greetd can still cancel.
+                        if sent_secret && !password.is_empty() && asks_for_finger(trimmed) {
+                            let _ = roundtrip(&mut stream, &GreetdRequest::CancelSession);
+                            return AuthOutcome::Denied {
+                                reason: Denial::WrongPassword,
+                                pam_message: last_pam_msg.take(),
+                                authenticated: false,
+                            };
+                        }
                         if !trimmed.is_empty() {
                             last_pam_msg = Some(trimmed.to_string());
                             if auth_message_type == AuthMessageType::Info {
@@ -886,6 +1005,175 @@ mod tests {
                 authenticated: true,
             }
         );
+    }
+
+    /// Starts a fake greetd that runs `script` on every connection it accepts, in turn.
+    fn fake_greetd(
+        tag: &str,
+        scripts: Vec<Box<dyn FnOnce(UnixStream) + Send>>,
+    ) -> (PathBuf, thread::JoinHandle<()>) {
+        let sock_path =
+            std::env::temp_dir().join(format!("vexel-greetd-{tag}-{}.sock", std::process::id()));
+        let _ = fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let server = thread::spawn(move || {
+            for script in scripts {
+                script(listener.accept().unwrap().0);
+            }
+        });
+        (sock_path, server)
+    }
+
+    fn message(auth_message_type: AuthMessageType, text: &str) -> GreetdResponse {
+        GreetdResponse::AuthMessage {
+            auth_message_type,
+            auth_message: text.into(),
+        }
+    }
+
+    const FINGER: &str = "Place your finger on the fingerprint reader";
+
+    #[test]
+    fn a_wrong_password_is_reported_without_waiting_for_a_finger() {
+        let (sock_path, server) = fake_greetd(
+            "finger-pw",
+            vec![Box::new(|mut conn| {
+                let _: GreetdRequest = read_frame(&mut conn).unwrap();
+                write_frame(&mut conn, &message(AuthMessageType::Secret, "Password: ")).unwrap();
+                let _: GreetdRequest = read_frame(&mut conn).unwrap();
+                write_frame(&mut conn, &message(AuthMessageType::Info, FINGER)).unwrap();
+                // Not an answer: that would start the reader and block greetd.
+                let req: GreetdRequest = read_frame(&mut conn).unwrap();
+                assert_eq!(req, GreetdRequest::CancelSession);
+                write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+            })],
+        );
+        let outcome = authenticate_and_start(&sock_path, "alice", "wrong", &["wm".into()], &[]);
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+        assert_eq!(
+            outcome,
+            AuthOutcome::Denied {
+                reason: Denial::WrongPassword,
+                pam_message: None,
+                authenticated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn other_notices_and_the_fingerprint_login_go_on() {
+        // An empty password means the finger; a notice after an accepted password (it
+        // expires soon) must not end the login either.
+        for (tag, password, notice) in [
+            ("finger-empty", "", FINGER),
+            (
+                "expiry",
+                "right",
+                "Warning: your password will expire in 5 days.",
+            ),
+        ] {
+            let (sock_path, server) = fake_greetd(
+                tag,
+                vec![Box::new(move |mut conn| {
+                    let _: GreetdRequest = read_frame(&mut conn).unwrap();
+                    write_frame(&mut conn, &message(AuthMessageType::Secret, "Password: "))
+                        .unwrap();
+                    let _: GreetdRequest = read_frame(&mut conn).unwrap();
+                    write_frame(&mut conn, &message(AuthMessageType::Info, notice)).unwrap();
+                    let req: GreetdRequest = read_frame(&mut conn).unwrap();
+                    assert_eq!(
+                        req,
+                        GreetdRequest::PostAuthMessageResponse { response: None }
+                    );
+                    write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+                    let req: GreetdRequest = read_frame(&mut conn).unwrap();
+                    assert!(matches!(req, GreetdRequest::StartSession { .. }));
+                    write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+                })],
+            );
+            let outcome =
+                authenticate_and_start(&sock_path, "alice", password, &["wm".into()], &[]);
+            server.join().unwrap();
+            let _ = fs::remove_file(&sock_path);
+            assert_eq!(outcome, AuthOutcome::Started, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_login_waiting_for_a_finger_can_be_given_up() {
+        let (sock_path, server) = fake_greetd(
+            "finger-cancel",
+            vec![
+                Box::new(|mut conn| {
+                    let _: GreetdRequest = read_frame(&mut conn).unwrap();
+                    write_frame(&mut conn, &message(AuthMessageType::Info, FINGER)).unwrap();
+                    // (The cancel can come before the answer has gone out.)
+                    let _ = read_frame::<_, GreetdRequest>(&mut conn);
+                    // greetd waits for the reader now and reads nothing; only the end of
+                    // the connection arrives.
+                    assert!(read_frame::<_, GreetdRequest>(&mut conn).is_err());
+                }),
+                Box::new(|mut conn| {
+                    // The next login finds the old attempt still there.
+                    let create: GreetdRequest = read_frame(&mut conn).unwrap();
+                    write_frame(
+                        &mut conn,
+                        &GreetdResponse::Error {
+                            error_type: ErrorType::Error,
+                            description: "a session is already being configured".into(),
+                        },
+                    )
+                    .unwrap();
+                    let req: GreetdRequest = read_frame(&mut conn).unwrap();
+                    assert_eq!(req, GreetdRequest::CancelSession);
+                    write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+                    let again: GreetdRequest = read_frame(&mut conn).unwrap();
+                    assert_eq!(again, create);
+                    write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+                    let _: GreetdRequest = read_frame(&mut conn).unwrap();
+                    write_frame(&mut conn, &GreetdResponse::Success).unwrap();
+                }),
+            ],
+        );
+
+        let cancel = LoginCancel::default();
+        let (asked_tx, asked_rx) = std::sync::mpsc::channel();
+        let attempt = {
+            let (cancel, sock_path) = (cancel.clone(), sock_path.clone());
+            thread::spawn(move || {
+                authenticate_and_start_with_info(
+                    &sock_path,
+                    "alice",
+                    "",
+                    &["wm".into()],
+                    &[],
+                    &cancel,
+                    move |_| asked_tx.send(()).unwrap(),
+                )
+            })
+        };
+        asked_rx.recv().unwrap();
+        let start = std::time::Instant::now();
+        assert!(cancel.request());
+        assert_eq!(attempt.join().unwrap(), AuthOutcome::Cancelled);
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        let outcome = authenticate_and_start(&sock_path, "alice", "pw", &["wm".into()], &[]);
+        assert_eq!(outcome, AuthOutcome::Started);
+        server.join().unwrap();
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    #[test]
+    fn a_login_that_went_through_cannot_be_given_up() {
+        let cancel = LoginCancel::default();
+        assert!(cancel.enter_start());
+        assert!(!cancel.request());
+        assert!(!cancel.is_requested());
+        let cancel = LoginCancel::default();
+        assert!(cancel.request());
+        assert!(!cancel.enter_start());
     }
 
     #[test]

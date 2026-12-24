@@ -47,10 +47,13 @@ use wayland_client::{
 use crate::greetd::{
     authenticate_and_start_with_info, current_hostname, discover_users, discover_wayland_sessions,
     save_last_username, typed_user_name, user_has_enrolled_fingerprints, AuthOutcome, AuthProgress,
-    Denial, PowerAction, UserAccount, WaylandSession,
+    Denial, LoginCancel, PowerAction, UserAccount, WaylandSession,
 };
 
 const BTN_LEFT: u32 = 0x110;
+
+/// How long pam_fprintd waits for a finger; greetd takes no other login meanwhile.
+const READER_WAIT: Duration = Duration::from_secs(30);
 
 const FALLBACK_THEME_TOML: &str = r##"
 [meta]
@@ -194,6 +197,10 @@ struct GreeterApp {
 
     checking: bool,
     checking_since: Option<Instant>,
+    /// Gives up the running login attempt.
+    auth_cancel: LoginCancel,
+    /// When an attempt was last given up: greetd may wait for the reader until then.
+    gave_up_at: Option<Instant>,
     auth_rx: Option<Receiver<AuthProgress>>,
     info_msg: String,
     user_has_fprint: bool,
@@ -459,7 +466,12 @@ impl GreeterApp {
         self.info_msg.clear();
         self.error_until = None;
         self.confirm_power = None;
+        if self.gave_up_at.is_some_and(|t| t.elapsed() < READER_WAIT) {
+            self.info_msg = vexel_i18n::t("greeter.reader_busy");
+        }
         self.mark_primary_dirty();
+        self.auth_cancel = LoginCancel::default();
+        let cancel = self.auth_cancel.clone();
 
         let sock = self.greetd_sock.clone();
         let demo = self.demo_password.clone();
@@ -481,6 +493,7 @@ impl GreeterApp {
                         &password,
                         &session_cmd,
                         &env,
+                        &cancel,
                         move |msg| {
                             let _ = tx_info.send(AuthProgress::Info(msg.to_string()));
                         },
@@ -524,6 +537,18 @@ impl GreeterApp {
             self.error_msg = format!("Authentication worker error: {e}");
             self.error_until = Some(Instant::now() + Duration::from_secs(5));
             self.error_shake_start = Some(Instant::now());
+            self.mark_primary_dirty();
+        }
+    }
+
+    /// Esc while a login runs: back to the password.
+    fn give_up_login(&mut self) {
+        if self.auth_rx.is_some() && self.auth_cancel.request() {
+            self.auth_rx = None;
+            self.checking = false;
+            self.checking_since = None;
+            self.gave_up_at = Some(Instant::now());
+            self.info_msg.clear();
             self.mark_primary_dirty();
         }
     }
@@ -1182,10 +1207,21 @@ impl GreeterApp {
                         ..Default::default()
                     },
                 );
-            } else if !self.info_msg.is_empty() {
+            } else if self.checking || !self.info_msg.is_empty() {
+                let mut status = self.info_msg.clone();
+                // Most logins are through before there is anything to give up.
+                if self
+                    .checking_since
+                    .is_some_and(|t| t.elapsed() > Duration::from_secs(1))
+                {
+                    if !status.is_empty() {
+                        status.push_str(" · ");
+                    }
+                    status.push_str(&vexel_i18n::t("greeter.esc_cancels"));
+                }
                 self.text_engine.draw_text_ellipsized(
                     &mut canvas,
-                    &self.info_msg,
+                    &status,
                     (card_x + 16.0 * scale) as i32,
                     (sess_y + sess_h + 8.0 * scale) as i32,
                     (card_w - 32.0 * scale) as i32,
@@ -1623,6 +1659,9 @@ impl KeyboardHandler for GreeterApp {
         event: KeyEvent,
     ) {
         if self.checking {
+            if event.keysym == Keysym::Escape {
+                self.give_up_login();
+            }
             return;
         }
         if matches!(event.keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
@@ -2104,6 +2143,8 @@ fn main() {
 
         checking: false,
         checking_since: None,
+        auth_cancel: LoginCancel::default(),
+        gave_up_at: None,
         auth_rx: None,
         info_msg: String::new(),
         user_has_fprint: false,
@@ -2247,6 +2288,7 @@ fn main() {
                         app.error_shake_start = Some(Instant::now());
                         app.mark_primary_dirty();
                     }
+                    AuthOutcome::Cancelled => app.mark_primary_dirty(),
                     AuthOutcome::Failed(msg) => {
                         app.error_msg = msg;
                         app.error_until = Some(Instant::now() + Duration::from_secs(5));
