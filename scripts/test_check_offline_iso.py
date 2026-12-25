@@ -14,6 +14,21 @@ spec.loader.exec_module(check)
 
 
 class OfflineCheckTests(unittest.TestCase):
+    def test_hibernation_uses_the_generated_swap_layout(self):
+        args, edits = check.VARIANTS["hibernation"]
+        self.assertIn("--hibernation", args)
+        self.assertFalse(edits)
+        self.assertIn("subvol=@swap", check.dual_boot_filesystems(False, True))
+        self.assertNotIn("/swap", check.dual_boot_filesystems(False, False))
+        self.assertNotIn("/swap", check.dual_boot_filesystems(True, True))
+
+    def test_profiles_are_passed_to_the_installer(self):
+        with patch.object(check, "hardware_profiles", return_value=["example-laptop"]):
+            variants, _ = check.profile_variants()
+            self.assertTrue(variants)
+            for args, _ in variants.values():
+                self.assertEqual(args, ["--hardware-profile", "example-laptop"])
+
     def test_installer_is_the_binary_cargo_just_built(self):
         executable = "/custom/target/debug/vexel-install"
         messages = [

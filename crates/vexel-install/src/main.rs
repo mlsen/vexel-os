@@ -148,6 +148,18 @@ struct Cli {
     #[arg(long, default_value_t = false)]
     encrypt: bool,
 
+    /// Include TPM2 setup in an encrypted CLI dry-run
+    #[arg(long, requires_all = ["dry_run_dir", "encrypt"])]
+    tpm2: bool,
+
+    /// Include the hibernation swap layout in a CLI dry-run
+    #[arg(long, requires = "dry_run_dir")]
+    hibernation: bool,
+
+    /// Include a nixos-hardware module in a CLI dry-run
+    #[arg(long, requires = "dry_run_dir")]
+    hardware_profile: Option<String>,
+
     /// Filesystem choice: btrfs or ext4 (for CLI dry-run)
     #[arg(long, default_value = "btrfs")]
     fs: String,
@@ -1431,7 +1443,11 @@ fn switch_wm_keyboard_layout() -> Option<String> {
 }
 
 fn run_dry_run(cli: Cli, mut probe: SystemProbe, theme_id: String) {
-    probe.network = detect_network(Duration::from_secs(5));
+    // The offline ISO check generates hundreds of variants. A network probe
+    // can only affect the planned command when automatic fallback is possible.
+    if !cli.offline && probe.offline_ready {
+        probe.network = detect_network(Duration::from_secs(5));
+    }
     let mut plan = InstallPlan {
         host_name: cli.hostname,
         username: cli.username,
@@ -1441,6 +1457,9 @@ fn run_dry_run(cli: Cli, mut probe: SystemProbe, theme_id: String) {
         nvidia_driver: probe.nvidia_driver,
         laptop: probe.is_laptop,
         encrypt_luks: cli.encrypt,
+        enable_tpm2: cli.tpm2,
+        enable_hibernation: cli.hibernation,
+        nixos_hardware_profile: cli.hardware_profile,
         offline_mode: cli.offline || probe.falls_back_to_offline(),
         filesystem: if cli.fs.eq_ignore_ascii_case("ext4") {
             FilesystemChoice::Ext4

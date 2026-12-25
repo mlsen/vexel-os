@@ -65,22 +65,23 @@ def medium_paths(config):
 # name -> (CLI arguments of the dry run, [(text in configuration.nix, replacement)])
 LUKS = ["--encrypt"]
 DUAL_BOOT = ["--esp", "/dev/nvme0n1p1", "--root", "/dev/nvme0n1p4"]
-TPM2 = ('snapshots.enable = true;', 'snapshots.enable = true;\n    security.tpm2.enable = true;')
 VARIANTS = {
     "btrfs": ([], []),
     "sata disk": (["--disk", "/dev/sda"], []),
     "luks": (LUKS, []),
-    "luks + tpm2": (LUKS, [TPM2]),
+    "luks + tpm2": ([*LUKS, "--tpm2"], []),
     "ext4": (["--fs", "ext4"], []),
     "ext4 + luks": (["--fs", "ext4", *LUKS], []),
     "laptop + fingerprint": ([], [("laptop = false;", "laptop = true;\n      fingerprint = true;")]),
     "laptop, no reader": ([], [("laptop = false;", "laptop = true;")]),
     "no snapshots": ([], [("snapshots.enable = true;", "")]),
     "auto-login": ([], [("autoLoginUser = null;", 'autoLoginUser = "user";')]),
-    "hibernation": ([], [("snapshots.enable = true;",
-                          "hibernation = { enable = true; swapSizeMb = 8192; };")]),
+    "hibernation": (["--hibernation"], []),
+    "hibernation + luks": (["--hibernation", *LUKS], []),
+    "hibernation, ext4": (["--hibernation", "--fs", "ext4"], []),
     "dual boot": (DUAL_BOOT, []),
     "dual boot, ext4": (["--fs", "ext4", *DUAL_BOOT], []),
+    "dual boot, hibernation": (["--hibernation", *DUAL_BOOT], []),
     "amd": ([], [('gpu = "auto";', 'gpu = "amd";')]),
     "intel": ([], [('gpu = "auto";', 'gpu = "intel";')]),
     "english": (["--theme", "catppuccin-latte"], [
@@ -90,9 +91,11 @@ VARIANTS = {
 }
 
 
-def dual_boot_filesystems(ext4):
+def dual_boot_filesystems(ext4, hibernation):
     """What nixos-generate-config writes about the mounted partitions."""
     mounts = {"/": "@"} if ext4 else {"/": "@", "/home": "@home", "/nix": "@nix", "/var/log": "@log"}
+    if hibernation and not ext4:
+        mounts["/swap"] = "@swap"
     lines = [f'fileSystems."{at}" = {{ device = "/dev/disk/by-uuid/1b2c"; '
              + ('fsType = "ext4"; };' if ext4 else f'fsType = "btrfs"; options = [ "subvol={sub}" ]; }};')
              for at, sub in mounts.items()]
@@ -134,15 +137,6 @@ def profile_variants():
     """name -> variant like VARIANTS, and the names of those that are only evaluated."""
     variants, only_evaluated = {}, set()
     for profile in hardware_profiles():
-        # The same lines as generator.rs writes for a detected machine.
-        module = [
-            ("configuration.nix", "laptop = false;", "laptop = true;"),
-            ("flake.nix", 'disko.follows = "vexel-os/disko";',
-             'disko.follows = "vexel-os/disko";\n    nixos-hardware.follows = "vexel-os/nixos-hardware";'),
-            ("flake.nix", "vexel-os, disko, ...", "vexel-os, disko, nixos-hardware, ..."),
-            ("flake.nix", "\n        ./configuration.nix",
-             f'\n        nixos-hardware.nixosModules."{profile}"\n        ./configuration.nix'),
-        ]
         cpu = "amd" if AMD_MODELS.search(profile) else "intel"
         for name, edit, offline in [
             # The variants with NVIDIA are only picked together with the NVIDIA driver,
@@ -153,7 +147,7 @@ def profile_variants():
             ("nvidia-legacy-580", gpu_edit("nvidia-legacy-580", cpu), False),
         ]:
             name = f"profile {profile}, {name}"
-            variants[name] = ([], [*module, edit])
+            variants[name] = (["--hardware-profile", profile], [("laptop = false;", "laptop = true;"), edit])
             if not offline:
                 only_evaluated.add(name)
     return variants, only_evaluated
@@ -174,11 +168,15 @@ HARDWARE = """{ lib, modulesPath, ... }: {
 def generate(root, installer, item):
     index, (name, (args, edits)) = item
     target = root / f"v{index}"
-    run(installer, "--dry-run-dir", str(target),
+    run(installer, "--offline", "--dry-run-dir", str(target),
         *([] if "--disk" in args else ["--disk", "/dev/nvme0n1"]), *args)
     files = {f: (target / f).read_text() for f in ("configuration.nix", "flake.nix")}
+    if "--hardware-profile" in args:
+        profile = args[args.index("--hardware-profile") + 1]
+        if f'nixos-hardware.nixosModules."{profile}"' not in files["flake.nix"]:
+            sys.exit(f"{name}: the installer did not import the selected hardware profile")
     text = files["configuration.nix"]
-    text = re.sub(r"laptop = \w+;(\s*(fingerprint|nixosHardwareProfile) = [^;]+;)*", "laptop = false;", text)
+    text = re.sub(r"laptop = \w+;(\s*fingerprint = [^;]+;)?", "laptop = false;", text)
     text = re.sub(r'gpu = "[\w-]+";(\s*prime = \{.*?\};)?', 'gpu = "auto";', text, flags=re.S)
     files["configuration.nix"] = text
     for *file, old, new in edits:
@@ -191,7 +189,8 @@ def generate(root, installer, item):
     hardware = HARDWARE % (("amd",) * 2 if index % 2 else ("intel",) * 2)
     dual_boot = "--root" in args
     if dual_boot:
-        hardware = hardware.rstrip().removesuffix("}") + dual_boot_filesystems("ext4" in args)
+        hardware = hardware.rstrip().removesuffix("}") + dual_boot_filesystems(
+            "ext4" in args, "--hibernation" in args)
     (target / "hardware-configuration.nix").write_text(hardware)
     host = re.search(r'nixosConfigurations\."?([\w-]+)', files["flake.nix"])[1]
     base = f"path:{target}#nixosConfigurations.{host}.config.system.build"
