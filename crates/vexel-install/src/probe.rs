@@ -1,5 +1,4 @@
 use std::fs;
-use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
@@ -1080,36 +1079,53 @@ pub fn detect_network(timeout: Duration) -> NetworkState {
     if !has_default_route() {
         return NetworkState::Offline;
     }
-    // Without curl at least a connection.
-    let online = fetches(CACHE_INFO_URL, timeout)
-        .unwrap_or_else(|| reaches("cache.nixos.org:443", timeout.min(Duration::from_secs(3))));
-    if online {
+    // The image includes curl. If it cannot run, a TCP connection alone
+    // must not be enough to authorize an online installation.
+    if fetches_cache_info(CACHE_INFO_URL, timeout) {
         NetworkState::Online
     } else {
         NetworkState::NoInternet
     }
 }
 
-/// Whether `url` can really be downloaded. Captive portals accept connections to any
-/// address, only the certificate gives them away. `None`: there is no curl.
-fn fetches(url: &str, timeout: Duration) -> Option<bool> {
+/// A successful curl exit also covers redirects and HTML login pages. Require
+/// the cache's HTTP status and metadata, and bound the downloaded response.
+fn fetches_cache_info(url: &str, timeout: Duration) -> bool {
     Command::new("curl")
-        .args(["--silent", "--fail", "--output", "/dev/null", "--max-time"])
+        .args([
+            "--disable",
+            "--silent",
+            "--fail",
+            "--max-filesize",
+            "16384",
+            "--write-out",
+            "\n%{http_code}",
+            "--max-time",
+        ])
         .arg(timeout.as_secs().max(1).to_string())
         .arg(url)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
+        .output()
+        .is_ok_and(|out| out.status.success() && valid_cache_info(&out.stdout))
+}
+
+fn valid_cache_info(reply: &[u8]) -> bool {
+    std::str::from_utf8(reply)
         .ok()
-        .map(|status| status.success())
+        .and_then(|text| text.strip_suffix("\n200"))
+        .is_some_and(|body| {
+            body.lines()
+                .any(|line| line.trim() == "StoreDir: /nix/store")
+        })
 }
 
 const NETWORK_POLL: Duration = Duration::from_secs(4);
+const CACHE_RECHECK: Duration = Duration::from_secs(60);
 
 /// Follows the connection for as long as `tx` is listened to: a cable that is plugged in or
-/// a Wi-Fi network joined outside the installer counts without a click. While online only
-/// the local routes are looked at. A message on the returned channel checks right away.
+/// a Wi-Fi network joined outside the installer counts without a click. Check local
+/// routes often and refresh the online status even if only the router lost its uplink.
 pub fn spawn_network_monitor(tx: mpsc::Sender<NetworkState>) -> mpsc::Sender<()> {
     let (wake_tx, wake_rx) = mpsc::channel();
     std::thread::spawn(move || loop {
@@ -1117,12 +1133,20 @@ pub fn spawn_network_monitor(tx: mpsc::Sender<NetworkState>) -> mpsc::Sender<()>
         if tx.send(state).is_err() {
             return;
         }
+        let checked_at = std::time::Instant::now();
         loop {
             match wake_rx.recv_timeout(NETWORK_POLL) {
-                Ok(()) => break,
+                Ok(()) => {
+                    // Coalesce requests queued while the previous probe was running.
+                    wake_rx.try_iter().for_each(drop);
+                    break;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if state != NetworkState::Online || !has_default_route() {
+                    if state != NetworkState::Online
+                        || checked_at.elapsed() >= CACHE_RECHECK
+                        || !has_default_route()
+                    {
                         break;
                     }
                 }
@@ -1130,25 +1154,6 @@ pub fn spawn_network_monitor(tx: mpsc::Sender<NetworkState>) -> mpsc::Sender<()>
         }
     });
     wake_tx
-}
-
-/// A TCP connection to `host_port` within `timeout`. On threads, because the name lookup has
-/// no timeout and can block for much longer without a name server; one per address, so that
-/// a broken IPv6 route does not use up the time for IPv4.
-fn reaches(host_port: &'static str, timeout: Duration) -> bool {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        for addr in host_port.to_socket_addrs().into_iter().flatten() {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                if TcpStream::connect_timeout(&addr, timeout).is_ok() {
-                    let _ = tx.send(());
-                }
-            });
-        }
-    });
-    // Fails early once every attempt has given up.
-    rx.recv_timeout(timeout).is_ok()
 }
 
 fn has_default_route() -> bool {
@@ -1710,31 +1715,44 @@ mod tests {
     #[test]
     fn a_closed_or_unresolvable_target_is_not_reached_in_time() {
         let start = std::time::Instant::now();
-        assert!(!reaches("127.0.0.1:1", Duration::from_secs(2)));
-        assert!(!reaches("no-such-host.invalid:443", Duration::from_secs(1)));
+        assert!(!fetches_cache_info(
+            "https://127.0.0.1:1",
+            Duration::from_secs(2)
+        ));
+        assert!(!fetches_cache_info(
+            "https://no-such-host.invalid",
+            Duration::from_secs(1)
+        ));
         assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn only_a_successful_nix_cache_reply_proves_connectivity() {
+        assert!(valid_cache_info(
+            b"StoreDir: /nix/store\nWantMassQuery: 1\nPriority: 40\n\n200"
+        ));
+        assert!(!valid_cache_info(b"StoreDir: /nix/store\n\n302"));
+        assert!(!valid_cache_info(b"<html>Sign in</html>\n200"));
+        assert!(!valid_cache_info(b"StoreDir: /some/other/store\n\n200"));
+        assert!(!valid_cache_info(b"\n200"));
     }
 
     #[test]
     fn a_portal_that_accepts_every_connection_is_not_the_internet() {
         use std::io::Write as _;
         let portal = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr: &'static str =
-            Box::leak(portal.local_addr().unwrap().to_string().into_boxed_str());
+        let addr = portal.local_addr().unwrap();
         std::thread::spawn(move || {
-            for mut client in portal.incoming().flatten() {
+            for mut client in portal.incoming().take(2).flatten() {
                 let _ = client.write_all(b"HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n");
             }
         });
-        assert!(reaches(addr, Duration::from_secs(2)));
-        // (`None`: no curl where the tests run.)
-        assert_ne!(
-            fetches(
-                &format!("https://{addr}/nix-cache-info"),
-                Duration::from_secs(2)
-            ),
-            Some(true)
-        );
+        for protocol in ["http", "https"] {
+            assert!(!fetches_cache_info(
+                &format!("{protocol}://{addr}/nix-cache-info"),
+                Duration::from_secs(2),
+            ));
+        }
     }
 
     #[test]
