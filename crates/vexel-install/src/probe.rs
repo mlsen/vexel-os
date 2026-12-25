@@ -587,6 +587,7 @@ const GPT_WIN_RECOVERY: &str = "de94bba4-06d1-4d40-a16a-bfd50179d6ac";
 /// systemd-boot keeps every kernel + initrd generation on the ESP: the default
 /// 100 MB Windows ESP fills up after the first rebuild.
 pub const MIN_DUALBOOT_ESP_BYTES: u64 = 500 * 1024 * 1024;
+pub const DUALBOOT_GENERATIONS: u64 = 5;
 pub const MIN_DUALBOOT_ROOT_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
 /// Why a partition must not be used in dual-boot mode.

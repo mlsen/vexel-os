@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,8 @@ use crate::generator::{
 };
 use crate::probe::{
     detect_disks, detect_network, esp_partition_blocker, missing_offline_input,
-    root_partition_blocker, NetworkState, PartitionIdentity, OFFLINE_INPUTS,
+    root_partition_blocker, NetworkState, PartitionIdentity, DUALBOOT_GENERATIONS,
+    MIN_DUALBOOT_ESP_BYTES, OFFLINE_INPUTS,
 };
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -514,26 +516,96 @@ fn require_free_install_root() -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the EFI partition mounted at `esp` holds what NixOS puts there for
-/// systemd-boot. Its installer keeps the files of its own system and deletes all others
-/// with these names, so two NixOS on one EFI partition take each other's boot entries.
-fn esp_has_nixos(esp: &Path) -> std::io::Result<bool> {
-    let any = |dir: PathBuf, hit: &dyn Fn(&str) -> bool| match fs::read_dir(dir) {
-        Ok(entries) => {
-            for entry in entries {
-                if hit(&entry?.file_name().to_string_lossy()) {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+struct EspContents {
+    has_nixos: bool,
+    free_bytes: u64,
+    nixos_bytes: u64,
+}
+
+/// Estimate for one generation: one fifth of the installer's 500 MiB ESP
+/// budget. Actual kernel and initrd sizes depend on hardware and build options.
+const BOOT_FILES_BUDGET: u64 = MIN_DUALBOOT_ESP_BYTES / DUALBOOT_GENERATIONS;
+
+impl EspContents {
+    fn validate(&self, partition: &str, replace_nixos: bool) -> Result<(), String> {
+        if self.has_nixos && !replace_nixos {
+            return Err(ESP_HAS_NIXOS.into());
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e),
+        let reusable = if replace_nixos { self.nixos_bytes } else { 0 };
+        let available = self.free_bytes.saturating_add(reusable);
+        if available < BOOT_FILES_BUDGET {
+            let need = crate::probe::format_bytes(BOOT_FILES_BUDGET);
+            let have = available / (1024 * 1024);
+            return Err(if vexel_i18n::current_locale().starts_with("de") {
+                format!("Auf der EFI-Partition {partition} sind {have} MiB verfügbar. Für die Bootdateien sind schätzungsweise {need} nötig.")
+            } else {
+                format!("The EFI partition {partition} has {have} MiB available. The estimated space needed for boot files is {need}.")
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Match only the kernel and initrd names emitted by systemd-boot-builder.py
+/// (boot_path and InitrdWithSecretsWriter). Unknown files do not buy us space.
+fn nixos_boot_image(name: &str) -> bool {
+    let Some((hash, file)) = name.split_once('-') else {
+        return false;
     };
-    Ok(any(esp.join("EFI/nixos"), &|_| true)?
-        || any(esp.join("loader/entries"), &|name| {
-            name.starts_with("nixos-") && name.ends_with(".conf")
-        })?)
+    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return file == "initrd.efi";
+    }
+    hash.len() == 32
+        && hash
+            .bytes()
+            .all(|b| b"0123456789abcdfghijklmnpqrsvwxyz".contains(&b))
+        && ((file.starts_with("linux-")
+            && (file.ends_with("-bzImage.efi") || file.ends_with("-Image.efi")))
+            || (file.starts_with("initrd-linux-") && file.ends_with("-initrd.efi")))
+}
+
+fn inspect_esp(esp: &Path) -> std::io::Result<EspContents> {
+    let dir = fs::File::open(esp)?;
+    let mut stat = std::mem::MaybeUninit::uninit();
+    // SAFETY: dir stays open and fstatvfs initializes stat on success.
+    if unsafe { libc::fstatvfs(dir.as_raw_fd(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stat = unsafe { stat.assume_init() };
+    let mut contents = EspContents {
+        has_nixos: false,
+        free_bytes: stat.f_bavail.saturating_mul(stat.f_frsize),
+        nixos_bytes: 0,
+    };
+    // NixOS's systemd-boot builder removes obsolete files in EFI/nixos and
+    // nixos-*.conf entries before copying the new generation. Other loaders
+    // and nested directories are never counted as reusable space.
+    for subdir in ["EFI/nixos", "loader/entries"] {
+        let entries = match fs::read_dir(esp.join(subdir)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if subdir == "loader/entries"
+                && !(name.starts_with("nixos-") && name.ends_with(".conf"))
+            {
+                continue;
+            }
+            contents.has_nixos = true;
+            if subdir != "EFI/nixos" || !nixos_boot_image(&name) {
+                continue;
+            }
+            let metadata = entry.metadata()?;
+            if metadata.is_file() {
+                contents.nixos_bytes = contents.nixos_bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(contents)
 }
 
 /// Looks for another NixOS on the EFI partition of a dual boot, through a read-only mount.
@@ -541,6 +613,7 @@ fn check_esp(
     tx: &Sender<RunnerEvent>,
     cancel: &CancelToken,
     esp_partition: &str,
+    replace_nixos: bool,
 ) -> Result<(), String> {
     require_free_install_root()?;
     if cancel.is_requested() {
@@ -555,18 +628,14 @@ fn check_esp(
     // Let this short read-only mount finish even when cancelled. Killing
     // mount after its syscall could otherwise leave /mnt busy on retry.
     run_streamed(tx, None, "mount", &args, &[], true)?;
-    let found = esp_has_nixos(Path::new("/mnt"));
+    let contents = inspect_esp(Path::new("/mnt"));
     run_streamed(tx, None, "umount", &["/mnt".into()], &[], true)?;
     if cancel.is_requested() {
         return Err(CANCELLED.into());
     }
-    match found {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(ESP_HAS_NIXOS.into()),
-        Err(e) => Err(format!(
-            "failed to read the EFI partition {esp_partition}: {e}"
-        )),
-    }
+    contents
+        .map_err(|e| format!("failed to read the EFI partition {esp_partition}: {e}"))?
+        .validate(esp_partition, replace_nixos)
 }
 
 /// An online installation downloads the system after the disk has been erased, so the
@@ -1290,9 +1359,12 @@ fn run_installation_blocking(
             plan.esp_identity.as_ref(),
             esp_partition_blocker,
         )?;
-        if plan.replace_nixos_on_esp != plan.esp_identity {
-            check_esp(tx, cancel, esp_partition)?;
-        }
+        check_esp(
+            tx,
+            cancel,
+            esp_partition,
+            plan.replace_nixos_on_esp == plan.esp_identity,
+        )?;
     }
     if !plan.offline_mode {
         require_internet(tx, cancel)?;
@@ -1735,25 +1807,65 @@ mod tests {
 
     #[test]
     fn another_nixos_on_the_efi_partition_is_found() {
-        let esp = std::env::temp_dir().join(format!("vexel-esp-test-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&esp);
-        fs::create_dir_all(&esp).unwrap();
-        assert!(!esp_has_nixos(&esp).unwrap(), "empty");
+        let staging = PrivateStagingDir::create().unwrap();
+        let esp = staging.path();
+        assert!(!inspect_esp(esp).unwrap().has_nixos, "empty");
 
         // Windows, and another Linux with systemd-boot.
         fs::create_dir_all(esp.join("EFI/Microsoft/Boot")).unwrap();
+        fs::write(esp.join("EFI/Microsoft/Boot/bootmgfw.efi"), "Windows").unwrap();
         fs::create_dir_all(esp.join("loader/entries")).unwrap();
-        fs::write(esp.join("loader/entries/arch.conf"), "").unwrap();
+        fs::write(esp.join("loader/entries/arch.conf"), "other loader").unwrap();
         fs::create_dir_all(esp.join("EFI/nixos")).unwrap();
-        assert!(!esp_has_nixos(&esp).unwrap());
+        let contents = inspect_esp(esp).unwrap();
+        assert!(!contents.has_nixos);
+        assert_eq!(contents.nixos_bytes, 0);
 
         let entry = esp.join("loader/entries/nixos-generation-12.conf");
-        fs::write(&entry, "").unwrap();
-        assert!(esp_has_nixos(&esp).unwrap());
+        fs::write(&entry, "entry").unwrap();
+        let contents = inspect_esp(esp).unwrap();
+        assert!(contents.has_nixos);
+        assert_eq!(contents.nixos_bytes, 0);
         fs::remove_file(&entry).unwrap();
-        fs::write(esp.join("EFI/nixos/abc-linux-6.18-bzImage.efi"), "").unwrap();
-        assert!(esp_has_nixos(&esp).unwrap());
-        let _ = fs::remove_dir_all(&esp);
+        let dir = esp.join("EFI/nixos");
+        fs::write(dir.join("other-loader.efi"), "foreign").unwrap();
+        fs::write(dir.join("abc-linux-6.18-bzImage.efi"), "unknown").unwrap();
+        fs::write(
+            dir.join("11lfb72yd5l6kwdsab5v761yh2rvlf8f-linux-6.18.67-bzImage.efi"),
+            "kernel",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("58ar8gfvy8kxpm333brx9zrcrk9r48kf-initrd-linux-6.18.67-initrd.efi"),
+            "initrd",
+        )
+        .unwrap();
+        let contents = inspect_esp(esp).unwrap();
+        assert!(contents.has_nixos);
+        assert_eq!(contents.nixos_bytes, 12);
+    }
+
+    #[test]
+    fn a_full_esp_only_counts_boot_files_the_user_agreed_to_replace() {
+        let mut esp = EspContents {
+            has_nixos: false,
+            free_bytes: 0,
+            nixos_bytes: 0,
+        };
+        assert!(esp
+            .validate("/dev/sda1", false)
+            .unwrap_err()
+            .contains("100 MiB"));
+        esp.free_bytes = BOOT_FILES_BUDGET;
+        assert_eq!(esp.validate("/dev/sda1", false), Ok(()));
+        esp.free_bytes -= 1;
+        assert!(esp.validate("/dev/sda1", false).is_err());
+        esp.has_nixos = true;
+        esp.nixos_bytes = 1;
+        assert_eq!(esp.validate("/dev/sda1", false), Err(ESP_HAS_NIXOS.into()));
+        assert_eq!(esp.validate("/dev/sda1", true), Ok(()));
+        esp.free_bytes = 0;
+        assert!(esp.validate("/dev/sda1", true).is_err());
     }
 
     #[test]

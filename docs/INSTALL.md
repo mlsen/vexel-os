@@ -63,6 +63,7 @@ The Live-ISO automatically boots into VEXEL DE and presents the **Welcome Dialog
 2. **System Check:** Verifies UEFI boot, AC power, network/offline-closure status, and detected CPU/RAM/GPU.
 3. **Storage & Encryption:**
    - Choose your target NVMe/SATA drive (the active Live-USB boot medium is automatically locked to prevent accidental erasure).
+   - For dual boot, choose a separate root partition to format and an existing EFI System Partition of at least 500 MiB. Before formatting, the installer requires 100 MiB of available space for the first kernel and initrd. This estimate reserves one fifth of the partition budget for each of five generations. The actual size depends on your hardware. The installer counts recognized NixOS kernels and initrds toward that space only if you confirm their replacement.
    - Pick **Btrfs** (recommended: `@`, `@home`, `@nix`, `@log` with `compress=zstd`) or **ext4**.
    - Optionally enable **LUKS2 full-disk encryption** and enter your disk passphrase. It is asked for at boot with the first layout of the chosen preset; the installer says so at the field and does not accept a passphrase typed with another one.
 4. **User & Host:** Set hostname, username, full name, password (hashed locally via `yescrypt`/SHA-512 — never stored in plaintext), and optional auto-login.

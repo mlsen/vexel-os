@@ -3,7 +3,9 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::probe::{DiskIdentity, GpuVendor, NvidiaDriver, PartitionIdentity, PrimeOffload};
+use crate::probe::{
+    DiskIdentity, GpuVendor, NvidiaDriver, PartitionIdentity, PrimeOffload, DUALBOOT_GENERATIONS,
+};
 
 pub const DEFAULT_STATE_VERSION: &str = "26.11";
 pub const DEFAULT_LUKS_KEYFILE: &str = "/tmp/vexel-luks.key";
@@ -915,7 +917,7 @@ pub fn generate_config(plan: &InstallPlan) -> Result<GeneratedConfig, String> {
             .map(|(mp, opts)| format!("  fileSystems.\"{mp}\".options = [ {opts} ];\n"))
             .collect::<String>();
         format!(
-            "\n  boot.loader.timeout = 5;\n  boot.loader.systemd-boot.configurationLimit = 5;\n\n  \
+            "\n  boot.loader.timeout = 5;\n  boot.loader.systemd-boot.configurationLimit = {DUALBOOT_GENERATIONS};\n\n  \
              # Mount options (hardware-configuration.nix only knows device and subvolume).\n{fs_opts}"
         )
     };
