@@ -1569,7 +1569,7 @@ fn main() {
     let window = xdg_shell.create_window(surface, WindowDecorations::RequestServer, &qh);
     window.set_title(window_title(vexel_i18n::current_locale().starts_with("de")));
     window.set_app_id("vexel-install");
-    window.set_min_size(Some((820, 580)));
+    window.set_min_size(Some(ui::MIN_WINDOW));
     window.commit();
 
     let pool = SlotPool::new(1024 * 720 * 4, &shm).expect("failed to create wl_shm pool");

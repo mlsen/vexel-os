@@ -265,6 +265,10 @@ pub const KB_PRESETS: &[(&str, &str, &str)] = &[
 /// Wi-Fi networks next to each other on the system page.
 const WIFI_CHIPS: usize = 4;
 
+/// Minimum space needed by the wizard, before applying the desktop's
+/// additional density multiplier. Wayland reports sizes in logical pixels.
+pub const MIN_WINDOW: (u32, u32) = (820, 580);
+
 /// Logical height of what follows the disks on the storage page: filesystem, options and the
 /// passphrase with its note.
 const DISK_PAGE_REST: f32 = 264.0;
@@ -1578,6 +1582,11 @@ pub fn render_installer(
 ) -> RenderedFrame {
     let w = canvas.width() as f32;
     let h = canvas.height() as f32;
+    // At the minimum window size, applying the full 115% density would put
+    // Wi-Fi and disk passphrase inputs underneath the footer.
+    let scale = scale
+        .min(w / MIN_WINDOW.0 as f32)
+        .min(h / MIN_WINDOW.1 as f32);
     let de = state.german;
 
     let c_bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(20, 23, 31, 255));
@@ -2370,9 +2379,6 @@ pub fn render_installer(
             hits.push((rescan_r, HitAction::RescanHardware));
 
             let mut y = (cy_top + 72.0 * scale).max(header_bottom + 16.0 * scale);
-            let row_h = 54.0 * scale;
-            let gap = 10.0 * scale;
-
             let checks = [
                 (
                     state.probe.is_uefi,
@@ -2490,6 +2496,12 @@ pub fn render_installer(
                 ),
             ];
 
+            // Reserve room for the network picker, password and status even
+            // before a network has been chosen, so the controls do not jump.
+            let wifi_h = (128.0 + if state.probe.offline_ready { 44.0 } else { 0.0 }) * scale;
+            let stride = ((content_bottom - y - wifi_h) / checks.len() as f32)
+                .clamp(56.0 * scale, 64.0 * scale);
+            let row_h = (stride - 6.0 * scale).min(54.0 * scale);
             for (ok, title, detail) in checks {
                 canvas.fill_rounded_rect(cx, y, cw, row_h, 10.0 * scale, c_surface);
                 canvas.stroke_rounded_rect(cx, y, cw, row_h, 10.0 * scale, 1.0 * scale, c_border);
@@ -2533,7 +2545,7 @@ pub fn render_installer(
                         ..Default::default()
                     },
                 );
-                y += row_h + gap;
+                y += stride;
             }
 
             if state.probe.offline_ready {
@@ -2581,9 +2593,9 @@ pub fn render_installer(
                 ui_font,
                 c_muted,
                 if de {
-                    "WLAN-Schnellverbindung (optional)"
+                    "WLAN verbinden"
                 } else {
-                    "Quick Wi-Fi Connect (optional)"
+                    "Connect to Wi-Fi"
                 },
             );
             let scan_r = UiRect::new(
@@ -4092,17 +4104,20 @@ pub fn render_installer(
             } else {
                 4.0 * scale
             };
-            let list_h = (content_bottom - y - bottom_reserve).max(160.0 * scale);
+            let list_h = (content_bottom - y - bottom_reserve).max(56.0 * scale);
             canvas.fill_rect(cx, y, cw, 1.0, c_border.with_alpha(145));
             canvas.fill_rect(cx, y + list_h - 1.0, cw, 1.0, c_border.with_alpha(145));
 
             let pad_in = 6.0 * scale;
             let sb_w = 6.0 * scale;
-            let row_h = 44.0 * scale;
             let row_gap = 4.0 * scale;
+            // With Gaming enabled the first two entries are already included.
+            // Keep at least one selectable row for keyboard navigation.
+            let row_h =
+                ((list_h - pad_in * 2.0 - row_gap * 2.0) / 3.0).clamp(38.0 * scale, 44.0 * scale);
             let stride = row_h + row_gap;
             let inner_h = (list_h - pad_in * 2.0).max(row_h);
-            let visible_rows = ((inner_h + row_gap) / stride).floor().max(1.0) as usize;
+            let visible_rows = ((inner_h + row_gap + 0.5) / stride).floor().max(1.0) as usize;
             let total_apps = OPTIONAL_APPS.len();
             state.app_list_visible_rows = visible_rows;
             let max_scroll = total_apps.saturating_sub(visible_rows);
@@ -4231,11 +4246,12 @@ pub fn render_installer(
                 let tx = bx + box_sz + 10.0 * scale;
                 let title_w = (r.w - (tx - r.x) - badge_reserve).max(80.0 * scale);
                 let desc_w = (r.w - (tx - r.x) - 12.0 * scale).max(120.0 * scale);
+                let title_y = r.y + (row_h - 34.0 * scale) * 0.5;
                 text_engine.draw_text_ellipsized(
                     canvas,
                     app.label,
                     tx as i32,
-                    (r.y + 5.0 * scale) as i32,
+                    title_y as i32,
                     title_w as i32,
                     (17.0 * scale) as i32,
                     TextStyle {
@@ -4251,7 +4267,7 @@ pub fn render_installer(
                     canvas,
                     app.desc(de),
                     tx as i32,
-                    (r.y + 23.0 * scale) as i32,
+                    (title_y + 18.0 * scale) as i32,
                     desc_w as i32,
                     (16.0 * scale) as i32,
                     TextStyle {
@@ -4303,9 +4319,9 @@ pub fn render_installer(
                 text_engine.draw_text(
                     canvas,
                     if de {
-                        "Hinweis: Extra-Profile, Einzelpakete & NVIDIA-Treiber benötigen Internet; Base Desktop geht 100 % offline."
+                        "Zusatzprofile, einzelne Pakete und NVIDIA-Treiber benötigen Internet."
                     } else {
-                        "Note: Extra profiles, individual packages & NVIDIA drivers require internet; Base Desktop installs 100% offline."
+                        "Extra profiles, individual packages and NVIDIA drivers require internet."
                     },
                     cx as i32,
                     (y + list_h + 4.0 * scale) as i32,
@@ -6528,6 +6544,46 @@ mod tests {
             })
             .collect();
         probe
+    }
+
+    #[test]
+    fn the_minimum_window_keeps_controls_above_the_footer_at_desktop_density() {
+        let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
+        let mut text = TextEngine::new();
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, true);
+        state.german = true;
+        state.probe.wifi_networks = vec![crate::probe::WifiNetwork {
+            ssid: "Office".into(),
+            signal: 80,
+            secured: true,
+            active: false,
+            security: "WPA2".into(),
+        }];
+        state.selected_wifi_ssid = Some("Office".into());
+        state.plan.encrypt_luks = true;
+        state.plan.profile_gaming = true;
+        for density in [1, 2] {
+            let (w, h) = (MIN_WINDOW.0 * density, MIN_WINDOW.1 * density);
+            let mut canvas = Canvas::new(w, h).unwrap();
+            for (step, action) in [
+                (WizardStep::SystemCheck, HitAction::ConnectWifi),
+                (
+                    WizardStep::Disk,
+                    HitAction::FocusField(ActiveField::LuksConfirm),
+                ),
+                (WizardStep::HardwareProfiles, HitAction::ToggleExtraApp(2)),
+            ] {
+                state.step = step;
+                let scale = vexel_ui::ui_layout_scale(density as f32);
+                let frame =
+                    render_installer(&mut canvas, &mut text, &theme, &mut state, None, scale);
+                let rect = frame.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+                assert!(
+                    rect.y + rect.h <= (h - 60 * density) as f32,
+                    "{action:?} {rect:?}"
+                );
+            }
+        }
     }
 
     #[test]
