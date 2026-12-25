@@ -603,8 +603,8 @@ impl WizardState {
             return;
         }
         let mut before = std::mem::replace(&mut self.probe, probe);
-        self.probe.network = before.network;
         self.probe.wifi_networks = std::mem::take(&mut before.wifi_networks);
+        self.set_network(before.network);
         self.plan.gpu_prime = self.probe.gpu_prime.clone();
         self.plan.nvidia_driver = self.probe.nvidia_driver;
         self.disk_scroll = None;
@@ -1457,6 +1457,13 @@ impl WizardState {
         }
         self.validate_disk_selection()?;
         self.validate_user_step()?;
+        if self.plan.offline_mode && !self.probe.offline_ready {
+            return Err(if self.german {
+                "Offline-Daten fehlen. Im Systemcheck den Offline-Modus ausschalten oder das vollständige Offline-ISO verwenden.".into()
+            } else {
+                "Offline files are missing. Turn off offline mode in System Check or use the full offline ISO.".into()
+            });
+        }
         if !self.plan.offline_mode && self.probe.network != NetworkState::Online {
             return Err(vexel_i18n::t(match self.probe.network {
                 NetworkState::Checking => "install.net.still_checking",
@@ -2068,6 +2075,7 @@ pub fn render_installer(
             "● No Network"
         };
         let mode_col = match state.probe.network {
+            _ if state.plan.offline_mode && !state.probe.offline_ready => c_warn,
             _ if state.plan.offline_mode => c_ok,
             NetworkState::Online => c_ok,
             NetworkState::Checking => c_text_sec,
@@ -2499,7 +2507,11 @@ pub fn render_installer(
                     },
                 ),
                 (
-                    state.probe.network == NetworkState::Online || state.plan.offline_mode,
+                    if state.plan.offline_mode {
+                        state.probe.offline_ready
+                    } else {
+                        state.probe.network == NetworkState::Online
+                    },
                     if de {
                         "Netzwerk & Offline-Closure"
                     } else {
@@ -2562,7 +2574,8 @@ pub fn render_installer(
 
             // Reserve room for the network picker, password and status even
             // before a network has been chosen, so the controls do not jump.
-            let wifi_h = (128.0 + if state.probe.offline_ready { 44.0 } else { 0.0 }) * scale;
+            let show_offline = state.probe.offline_ready || state.plan.offline_mode;
+            let wifi_h = (128.0 + if show_offline { 44.0 } else { 0.0 }) * scale;
             let stride = ((content_bottom - y - wifi_h) / checks.len() as f32)
                 .clamp(56.0 * scale, 64.0 * scale);
             let row_h = (stride - 6.0 * scale).min(54.0 * scale);
@@ -2612,14 +2625,20 @@ pub fn render_installer(
                 y += stride;
             }
 
-            if state.probe.offline_ready {
+            if show_offline {
                 let off_r = UiRect::new(cx, y + 4.0 * scale, cw, 34.0 * scale);
                 draw_checkbox_row(
                     canvas,
                     text_engine,
                     off_r,
                     state.plan.offline_mode,
-                    if de {
+                    if !state.probe.offline_ready {
+                        if de {
+                            "Offline-Daten fehlen – für die Online-Installation abwählen"
+                        } else {
+                            "Missing offline files – uncheck to install online"
+                        }
+                    } else if de {
                         "Offline-Installation erzwingen (vorgebautes ISO-Closure ohne Downloads)"
                     } else {
                         "Force offline installation (bundled ISO closure without downloads)"
@@ -6681,6 +6700,21 @@ mod tests {
         let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, true);
         state.set_network(NetworkState::Online);
         assert!(state.plan.offline_mode);
+    }
+
+    #[test]
+    fn forced_offline_on_an_online_only_medium_can_be_reversed_before_installing() {
+        let mut probe = sample_probe();
+        probe.offline_ready = false;
+        probe.is_uefi = true;
+        let mut state = WizardState::new(probe, "catppuccin-frappe".into(), false, true);
+        state.username_input.set_text("alex");
+        state.user_pass_input.set_text("secret-123");
+        state.user_pass_confirm_input.set_text("secret-123");
+        state.set_network(NetworkState::Online);
+        assert!(state.validate_all_before_install().is_err());
+        state.toggle_offline_mode();
+        assert_eq!(state.validate_all_before_install(), Ok(()));
     }
 
     #[test]

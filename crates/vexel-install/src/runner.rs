@@ -17,8 +17,8 @@ use crate::generator::{
     FilesystemChoice, GeneratedConfig, InstallPlan, PartitionMode,
 };
 use crate::probe::{
-    detect_disks, detect_network, esp_partition_blocker, root_partition_blocker, NetworkState,
-    PartitionIdentity,
+    detect_disks, detect_network, esp_partition_blocker, missing_offline_input,
+    root_partition_blocker, NetworkState, PartitionIdentity, OFFLINE_INPUTS,
 };
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -347,17 +347,8 @@ fn flake_input_args(offline_inputs_dir: &Path) -> Vec<String> {
     // Always override flake inputs from /etc/vexel-os/offline-inputs when present on the Live-ISO
     // so both offline and online installs reuse the bundled store closure without needing GitHub
     // access for vexel-os / private vexel-de during installation.
-    let input_overrides = [
-        ("vexel-os", "vexel-os"),
-        ("vexel-os/nixpkgs", "nixpkgs"),
-        ("vexel-os/vexel-de", "vexel-de"),
-        ("vexel-os/vexel-de/crane", "crane"),
-        ("vexel-os/disko", "disko"),
-        ("vexel-os/nixos-hardware", "nixos-hardware"),
-        ("vexel-os/vexel-mail", "vexel-mail"),
-    ];
     let mut used_local_overrides = false;
-    for (input_ref, dir_name) in input_overrides {
+    for (input_ref, dir_name) in OFFLINE_INPUTS {
         let p = offline_inputs_dir.join(dir_name);
         if p.exists() {
             let resolved = fs::canonicalize(&p).unwrap_or(p);
@@ -1284,6 +1275,13 @@ fn run_installation_blocking(
     let staging_dir = staging.path();
 
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::CheckingConfig));
+    if plan.offline_mode {
+        if let Some(name) = missing_offline_input(offline_inputs_dir) {
+            return Err(format!(
+                "Offline installation requires {name} on the installation medium."
+            ));
+        }
+    }
     if let PartitionMode::ExistingPartitions { esp_partition, .. } = &plan.partition_mode {
         let disks = detect_disks()?;
         PartitionIdentity::verify(
@@ -1628,6 +1626,20 @@ mod tests {
         assert!(!args.contains(&"vexel-os/nixos-hardware".to_string()));
 
         let _ = fs::remove_dir_all(&fake_inputs);
+    }
+
+    #[test]
+    fn offline_readiness_requires_each_bundled_flake() {
+        let base = PrivateStagingDir::create().unwrap();
+        for (_, name) in OFFLINE_INPUTS {
+            let dir = base.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            assert_eq!(missing_offline_input(base.path()), Some(name));
+            fs::write(dir.join("flake.nix"), "{}").unwrap();
+        }
+        assert_eq!(missing_offline_input(base.path()), None);
+        fs::remove_dir_all(base.path().join("vexel-mail")).unwrap();
+        assert_eq!(missing_offline_input(base.path()), Some("vexel-mail"));
     }
 
     #[test]

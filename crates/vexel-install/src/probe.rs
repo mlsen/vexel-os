@@ -9,6 +9,23 @@ use serde::Deserialize;
 
 pub const DEFAULT_OFFLINE_INPUTS_DIR: &str = "/etc/vexel-os/offline-inputs";
 
+/// Flake overrides shipped together by the offline image in iso/default.nix.
+pub const OFFLINE_INPUTS: [(&str, &str); 7] = [
+    ("vexel-os", "vexel-os"),
+    ("vexel-os/nixpkgs", "nixpkgs"),
+    ("vexel-os/vexel-de", "vexel-de"),
+    ("vexel-os/vexel-de/crane", "crane"),
+    ("vexel-os/disko", "disko"),
+    ("vexel-os/nixos-hardware", "nixos-hardware"),
+    ("vexel-os/vexel-mail", "vexel-mail"),
+];
+
+pub fn missing_offline_input(base: &Path) -> Option<&'static str> {
+    OFFLINE_INPUTS
+        .into_iter()
+        .find_map(|(_, name)| (!base.join(name).join("flake.nix").is_file()).then_some(name))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuVendor {
     Auto,
@@ -236,8 +253,7 @@ impl SystemProbe {
         let offline_inputs_dir = std::env::var_os("VEXEL_OFFLINE_INPUTS_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(DEFAULT_OFFLINE_INPUTS_DIR));
-        let offline_ready = offline_inputs_dir.join("nixpkgs").exists()
-            && offline_inputs_dir.join("vexel-os").exists();
+        let offline_ready = missing_offline_input(&offline_inputs_dir).is_none();
         let GpuDetection {
             vendor: gpu_vendor,
             prime: gpu_prime,
