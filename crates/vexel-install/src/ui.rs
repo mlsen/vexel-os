@@ -13,7 +13,8 @@ use crate::generator::{
 };
 use crate::probe::{
     esp_partition_blocker, format_bytes, root_partition_blocker, DiskInfo, GpuVendor, NetworkState,
-    PartitionBlocker, PartitionIdentity, PartitionInfo, SystemProbe, MIN_DUALBOOT_ROOT_BYTES,
+    PartitionBlocker, PartitionIdentity, PartitionInfo, SystemProbe, WifiNetwork,
+    MIN_DUALBOOT_ROOT_BYTES,
 };
 use crate::runner::{CancelToken, InstallPhase};
 
@@ -322,6 +323,12 @@ pub enum KbSessionState {
     Failed(String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WifiJob {
+    Scanning,
+    Connecting,
+}
+
 pub struct ThemeSwatch {
     pub id: &'static str,
     pub label: &'static str,
@@ -396,6 +403,7 @@ pub struct WizardState {
     pub active_field: Option<ActiveField>,
     pub kb_test_input: TextInput,
     pub selected_wifi_ssid: Option<String>,
+    pub wifi_job: Option<WifiJob>,
     pub wifi_pass_input: TextInput,
     pub wifi_status: Option<String>,
     /// Dual-boot selections are kept as device paths, never as list indices, so a
@@ -551,6 +559,7 @@ impl WizardState {
             active_field: None,
             kb_test_input: kb_test,
             selected_wifi_ssid: None,
+            wifi_job: None,
             wifi_pass_input: wifi_pass,
             wifi_status: None,
             selected_esp_path,
@@ -660,8 +669,75 @@ impl WizardState {
         self.offline_by_hand = self.plan.offline_mode != self.probe.falls_back_to_offline();
     }
 
+    fn clear_wifi_password(&mut self) {
+        self.wifi_pass_input.clear();
+        self.wifi_pass_input.revealed = false;
+        if self.active_field == Some(ActiveField::WifiPass) {
+            self.focus_field(None);
+        }
+    }
+
+    /// An open network can be joined right away. Selecting the same secured
+    /// network again should just put the cursor back in its password field.
+    pub fn select_wifi(&mut self, index: usize) -> Option<WifiNetwork> {
+        if self.wifi_job.is_some() {
+            return None;
+        }
+        let net = self.probe.wifi_networks.get(index)?.clone();
+        self.wifi_status = None;
+        if !net.secured || self.selected_wifi_ssid.as_deref() != Some(&net.ssid) {
+            self.clear_wifi_password();
+        }
+        if net.secured {
+            self.selected_wifi_ssid = Some(net.ssid);
+            self.focus_field(Some(ActiveField::WifiPass));
+            None
+        } else {
+            self.selected_wifi_ssid = None;
+            Some(net)
+        }
+    }
+
+    /// Enter in the password field can still arrive while a scan is running.
+    /// Only take the password once a worker can actually use it.
+    pub fn take_wifi_credentials(&mut self) -> Option<(WifiNetwork, String)> {
+        if self.wifi_job.is_some() {
+            return None;
+        }
+        let ssid = self.selected_wifi_ssid.as_ref()?;
+        let net = self
+            .probe
+            .wifi_networks
+            .iter()
+            .find(|n| n.secured && n.ssid == *ssid)?
+            .clone();
+        let password = self.wifi_pass_input.text().to_string();
+        self.clear_wifi_password();
+        Some((net, password))
+    }
+
+    pub fn apply_wifi_scan(&mut self, networks: Vec<WifiNetwork>) {
+        self.wifi_status = None;
+        if self
+            .selected_wifi_ssid
+            .as_ref()
+            .is_some_and(|ssid| !networks.iter().any(|net| net.secured && net.ssid == *ssid))
+        {
+            self.clear_wifi_password();
+            self.selected_wifi_ssid = None;
+            self.wifi_status = Some(if self.german {
+                "Das gewählte WLAN ist nicht mehr verfügbar.".into()
+            } else {
+                "The selected Wi-Fi network is no longer available.".into()
+            });
+        }
+        self.probe.wifi_networks = networks;
+    }
+
     /// Joining a network in the installer means it is to be used.
     pub fn wifi_connected(&mut self) {
+        self.selected_wifi_ssid = None;
+        self.clear_wifi_password();
         self.offline_by_hand = false;
         self.set_network(NetworkState::Checking);
     }
@@ -2726,20 +2802,23 @@ pub fn render_installer(
                 scan_w,
                 28.0 * scale,
             );
+            let wifi_idle = state.wifi_job.is_none();
             draw_secondary_btn(
                 canvas,
                 text_engine,
                 scan_r,
                 scan_label,
-                hovered == Some(HitAction::RescanWifi),
+                wifi_idle && hovered == Some(HitAction::RescanWifi),
                 scale,
                 ui_font,
                 c_surface,
                 c_surface_alt,
                 c_border,
-                c_text,
+                if wifi_idle { c_text } else { c_muted },
             );
-            hits.push((scan_r, HitAction::RescanWifi));
+            if wifi_idle {
+                hits.push((scan_r, HitAction::RescanWifi));
+            }
             let wifi_total = state.probe.wifi_networks.len();
             state.wifi_scroll = state.wifi_scroll.min(wifi_total.saturating_sub(WIFI_CHIPS));
             if wifi_total > WIFI_CHIPS {
@@ -2799,7 +2878,7 @@ pub fn render_installer(
                         c_ok.with_alpha(36)
                     } else if selected {
                         c_accent.with_alpha(36)
-                    } else if hovered == Some(HitAction::SelectWifi(i)) {
+                    } else if wifi_idle && hovered == Some(HitAction::SelectWifi(i)) {
                         c_surface_alt
                     } else {
                         c_surface
@@ -2826,16 +2905,22 @@ pub fn render_installer(
                             font_family: ui_font,
                             size: 11.0 * scale,
                             bold: net.active || selected,
-                            color: c_text,
+                            color: if wifi_idle { c_text } else { c_muted },
                             align: TextAlign::Left,
                             ..Default::default()
                         },
                     );
-                    hits.push((r, HitAction::SelectWifi(i)));
+                    if wifi_idle {
+                        hits.push((r, HitAction::SelectWifi(i)));
+                    }
                 }
                 y += chip_h + 8.0 * scale;
 
-                if let Some(ref ssid) = state.selected_wifi_ssid {
+                if let Some(ssid) = state
+                    .selected_wifi_ssid
+                    .as_ref()
+                    .filter(|_| state.wifi_job != Some(WifiJob::Connecting))
+                {
                     let btn_w = 104.0 * scale;
                     let pass_r = UiRect::new(cx, y, cw - btn_w - 8.0 * scale, 32.0 * scale);
                     let conn_r = UiRect::new(cx + cw - btn_w, y, btn_w, 32.0 * scale);
@@ -2866,15 +2951,17 @@ pub fn render_installer(
                         text_engine,
                         conn_r,
                         if de { "Verbinden" } else { "Connect" },
-                        hovered == Some(HitAction::ConnectWifi),
+                        wifi_idle && hovered == Some(HitAction::ConnectWifi),
                         scale,
                         ui_font,
-                        c_accent,
+                        if wifi_idle { c_accent } else { c_surface },
                         c_accent.with_alpha(220),
-                        c_accent,
-                        c_accent_txt,
+                        if wifi_idle { c_accent } else { c_border },
+                        if wifi_idle { c_accent_txt } else { c_muted },
                     );
-                    hits.push((conn_r, HitAction::ConnectWifi));
+                    if wifi_idle {
+                        hits.push((conn_r, HitAction::ConnectWifi));
+                    }
                     y += 38.0 * scale;
                 }
                 if let Some(ref st) = state.wifi_status {
@@ -6838,6 +6925,49 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wifi_jobs_preserve_input_and_never_steal_focus_from_another_page() {
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, false);
+        state.step = WizardStep::SystemCheck;
+        let nets = crate::probe::parse_nmcli_wifi_list("Office:90:WPA2:no\nCafe:40::no");
+        state.apply_wifi_scan(nets.clone());
+        assert!(state.select_wifi(0).is_none());
+        state.wifi_pass_input.set_text("secret");
+        state.select_wifi(0);
+        state.wifi_job = Some(WifiJob::Scanning);
+        assert!(state.select_wifi(1).is_none());
+        assert!(state.take_wifi_credentials().is_none());
+        assert_eq!(state.wifi_pass_input.text(), "secret");
+        let (hits, _) = tab_order(&mut state);
+        assert!(!hits.iter().any(|(_, a)| matches!(
+            a,
+            HitAction::ConnectWifi | HitAction::SelectWifi(_) | HitAction::RescanWifi
+        )));
+        state.wifi_job = None;
+        state.apply_wifi_scan(nets.clone());
+        let (net, pw) = state.take_wifi_credentials().unwrap();
+        assert_eq!((net.ssid.as_str(), pw.as_str()), ("Office", "secret"));
+        assert!(state.wifi_pass_input.is_empty());
+        state.step = WizardStep::User;
+        state.focus_field(Some(ActiveField::UserPass));
+        state.wifi_connected();
+        assert_eq!(state.active_field, Some(ActiveField::UserPass));
+
+        state.step = WizardStep::SystemCheck;
+        state.select_wifi(0);
+        state.wifi_pass_input.set_text("secret");
+        assert_eq!(state.select_wifi(1).unwrap().ssid, "Cafe");
+        assert!(state.wifi_pass_input.is_empty());
+        assert_eq!(state.active_field, None);
+        state.select_wifi(0);
+        state.wifi_pass_input.set_text("secret");
+        state.apply_wifi_scan(vec![nets[1].clone()]);
+        assert_eq!(state.selected_wifi_ssid, None);
+        assert_eq!(state.active_field, None);
+        assert!(state.wifi_pass_input.is_empty());
+        assert!(state.wifi_status.is_some());
     }
 
     #[test]

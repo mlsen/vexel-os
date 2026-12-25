@@ -57,7 +57,7 @@ use crate::probe::{
 use crate::runner::{spawn_installation, CancelToken, InstallPhase, RunnerEvent};
 use crate::ui::{
     render_installer, ActiveField, CancelOutcome, Dialog, DropdownKind, HitAction, KbSessionState,
-    WizardState, WizardStep, KB_PRESETS, LOCALE_OPTIONS, THEME_PRESETS,
+    WifiJob, WizardState, WizardStep, KB_PRESETS, LOCALE_OPTIONS, THEME_PRESETS,
 };
 
 const BTN_LEFT: u32 = 0x110;
@@ -187,8 +187,6 @@ struct InstallerApp {
     runner_rx: Option<Receiver<RunnerEvent>>,
     wifi_tx: Sender<WifiEvent>,
     wifi_rx: Receiver<WifiEvent>,
-    /// A scan or connect is running on a worker thread (nmcli blocks for seconds).
-    wifi_busy: bool,
     /// The running "Re-scan".
     rescan_rx: Option<Receiver<SystemProbe>>,
     network_rx: Receiver<NetworkState>,
@@ -216,10 +214,10 @@ enum WifiEvent {
 
 impl InstallerApp {
     fn start_wifi_scan(&mut self) {
-        if self.wifi_busy {
+        if self.wizard.wifi_job.is_some() {
             return;
         }
-        self.wifi_busy = true;
+        self.wizard.wifi_job = Some(WifiJob::Scanning);
         self.wizard.wifi_status = Some(if self.wizard.german {
             "Suche WLAN-Netzwerke …".into()
         } else {
@@ -232,10 +230,7 @@ impl InstallerApp {
     }
 
     fn start_wifi_connect(&mut self, net: WifiNetwork, password: Option<String>) {
-        if self.wifi_busy {
-            return;
-        }
-        self.wifi_busy = true;
+        self.wizard.wifi_job = Some(WifiJob::Connecting);
         self.wizard.wifi_status = Some(if self.wizard.german {
             format!("Verbinde mit {} …", net.ssid)
         } else {
@@ -263,12 +258,9 @@ impl InstallerApp {
     }
 
     fn handle_wifi_event(&mut self, ev: WifiEvent) {
-        self.wifi_busy = false;
+        self.wizard.wifi_job = None;
         match ev {
-            WifiEvent::Scanned(nets) => {
-                self.wizard.probe.wifi_networks = nets;
-                self.wizard.wifi_status = None;
-            }
+            WifiEvent::Scanned(nets) => self.wizard.apply_wifi_scan(nets),
             WifiEvent::Connected { result, networks } => match result {
                 Ok(msg) => {
                     self.wizard.wifi_status = Some(msg);
@@ -278,8 +270,6 @@ impl InstallerApp {
                     if let Some(nets) = networks {
                         self.wizard.probe.wifi_networks = nets;
                     }
-                    self.wizard.selected_wifi_ssid = None;
-                    self.wizard.focus_field(None);
                 }
                 Err(err) => self.wizard.wifi_status = Some(err),
             },
@@ -538,30 +528,13 @@ impl InstallerApp {
                 self.dirty = true;
             }
             HitAction::SelectWifi(idx) => {
-                if let Some(net) = self.wizard.probe.wifi_networks.get(idx).cloned() {
-                    if !net.secured {
-                        self.start_wifi_connect(net, None);
-                        self.wizard.selected_wifi_ssid = None;
-                    } else {
-                        self.wizard.selected_wifi_ssid = Some(net.ssid);
-                        self.wizard.wifi_pass_input.set_text("");
-                        self.wizard.focus_field(Some(ActiveField::WifiPass));
-                    }
-                    self.dirty = true;
+                if let Some(net) = self.wizard.select_wifi(idx) {
+                    self.start_wifi_connect(net, None);
                 }
+                self.dirty = true;
             }
             HitAction::ConnectWifi => {
-                let net = self.wizard.selected_wifi_ssid.as_deref().and_then(|ssid| {
-                    self.wizard
-                        .probe
-                        .wifi_networks
-                        .iter()
-                        .find(|n| n.ssid == ssid)
-                        .cloned()
-                });
-                if let Some(net) = net {
-                    let pw = self.wizard.wifi_pass_input.text().to_string();
-                    self.wizard.wifi_pass_input.clear();
+                if let Some((net, pw)) = self.wizard.take_wifi_credentials() {
                     self.start_wifi_connect(net, Some(pw));
                     self.dirty = true;
                 }
@@ -1608,7 +1581,6 @@ fn main() {
         runner_rx: None,
         wifi_tx,
         wifi_rx,
-        wifi_busy: false,
         rescan_rx: None,
         network_rx,
         network_wake,
@@ -1760,7 +1732,7 @@ fn main() {
             };
             let idle_ms = if app.wizard.installing {
                 32
-            } else if app.wifi_busy || app.rescan_rx.is_some() {
+            } else if app.wizard.wifi_job.is_some() || app.rescan_rx.is_some() {
                 100
             } else {
                 250

@@ -1572,6 +1572,8 @@ pub fn parse_nmcli_wifi_list(raw: &str) -> Vec<WifiNetwork> {
 /// Blocking (seconds): call from a worker thread.
 pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
     let Ok(out) = Command::new("nmcli")
+        // ACTIVE is translated, but the terse parser expects "yes".
+        .env("LC_ALL", "C.UTF-8")
         .args([
             "-t",
             "-f",
