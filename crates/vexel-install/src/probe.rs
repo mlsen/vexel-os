@@ -1646,15 +1646,38 @@ pub fn connect_wifi_network(
         return Err("The Wi-Fi password must not contain line breaks".into());
     }
     let key_mgmt = wifi_key_mgmt(security)?;
-    const CON: &str = "vexel-install-wifi";
-    let _ = nmcli(&["connection", "delete", "id", CON]);
-    nmcli(&[
+    join_secured_wifi(ssid, key_mgmt, pw, nmcli)?;
+    Ok(format!("Connected to {ssid}"))
+}
+
+fn join_secured_wifi(
+    ssid: &str,
+    key_mgmt: &str,
+    pw: &str,
+    mut run: impl FnMut(&[&str]) -> Result<(), String>,
+) -> Result<(), String> {
+    let staging = crate::runner::PrivateStagingDir::create()?;
+    let secret_path = staging.path().join("wifi.passwd");
+    let _secret = crate::runner::SecretKeyFile::write_secure(
+        &secret_path,
+        &format!("802-11-wireless-security.psk:{pw}\n"),
+    )?;
+    // Create a session-only profile. Names are not unique, so address only
+    // this attempt by UUID, even if an earlier profile has the same name.
+    let uuid = fs::read_to_string("/proc/sys/kernel/random/uuid")
+        .map_err(|e| format!("Failed to allocate Wi-Fi connection ID: {e}"))?;
+    let uuid = uuid.trim();
+    run(&[
         "connection",
         "add",
+        "save",
+        "no",
         "type",
         "wifi",
         "con-name",
-        CON,
+        &format!("VEXEL – {ssid}"),
+        "connection.uuid",
+        uuid,
         "ifname",
         "*",
         "ssid",
@@ -1663,31 +1686,21 @@ pub fn connect_wifi_network(
         key_mgmt,
     ])?;
 
-    let staging = crate::runner::PrivateStagingDir::create()?;
-    let secret_path = staging.path().join("wifi.passwd");
-    let secret = crate::runner::SecretKeyFile::write_secure(
-        &secret_path,
-        &format!("802-11-wireless-security.psk:{pw}\n"),
-    )?;
     let path_str = secret_path.display().to_string();
-    let result = nmcli(&[
+    let result = run(&[
         "--wait",
         "60",
         "connection",
         "up",
-        "id",
-        CON,
+        "uuid",
+        uuid,
         "passwd-file",
         &path_str,
     ]);
-    drop(secret);
-    match result {
-        Ok(()) => Ok(format!("Connected to {ssid}")),
-        Err(e) => {
-            let _ = nmcli(&["connection", "delete", "id", CON]);
-            Err(e)
-        }
+    if result.is_err() {
+        let _ = run(&["connection", "delete", "uuid", uuid]);
     }
+    result
 }
 
 #[cfg(test)]
@@ -1807,6 +1820,44 @@ mod tests {
             m("LENOVO", "ThinkPad T14 Gen 7", "21XX", GpuVendor::Intel).map(|x| x.exact),
             Some(false)
         );
+    }
+
+    #[test]
+    fn failed_wifi_activation_only_removes_its_own_temporary_profile() {
+        let mut previous_uuid = String::new();
+        for fail in [false, true] {
+            let mut calls = Vec::new();
+            let result = join_secured_wifi("Cafe", "wpa-psk", "wifi-test-secret", |args| {
+                assert!(!args.iter().any(|arg| arg.contains("wifi-test-secret")));
+                calls.push(args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
+                if args.contains(&"up") {
+                    let path = args.last().unwrap();
+                    assert_eq!(
+                        fs::read_to_string(path).unwrap(),
+                        "802-11-wireless-security.psk:wifi-test-secret\n"
+                    );
+                    if fail {
+                        return Err("connection failed".into());
+                    }
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(calls.len(), if fail { 3 } else { 2 });
+            assert_eq!(&calls[0][..4], &["connection", "add", "save", "no"]);
+            let i = calls[0]
+                .iter()
+                .position(|arg| arg == "connection.uuid")
+                .unwrap();
+            let uuid = &calls[0][i + 1];
+            assert_ne!(uuid, &previous_uuid);
+            assert_eq!(&calls[1][2..6], &["connection", "up", "uuid", uuid]);
+            assert!(!Path::new(calls[1].last().unwrap()).exists());
+            if fail {
+                assert_eq!(calls[2], &["connection", "delete", "uuid", uuid]);
+            }
+            previous_uuid.clone_from(uuid);
+        }
     }
 
     #[test]
