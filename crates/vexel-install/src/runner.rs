@@ -476,16 +476,51 @@ fn nix_error_reason(stderr: &[String]) -> Option<String> {
     (!reason.is_empty()).then_some(reason)
 }
 
-/// A previous attempt that failed half-way leaves the target mounted below /mnt; the
-/// safety checks would then refuse every retry.
-fn unmount_leftovers(tx: &Sender<RunnerEvent>, cancel: &CancelToken) {
-    if mounted_at_or_below("/mnt") {
-        let _ = tx.send(RunnerEvent::Log(
-            "Unmounting what an earlier attempt left below /mnt…".into(),
-        ));
-        let args = ["-R".into(), "/mnt".into()];
-        let _ = stream_command(tx, cancel, "umount", &args, &[], true);
+/// All instances write to /mnt. Hold the underlying directory locked until
+/// cleanup finishes. Once something is mounted over it, a new instance would
+/// open a different inode, so it must also check the mount table.
+fn reserve_install_root(
+    tx: &Sender<RunnerEvent>,
+    cancel: &CancelToken,
+) -> Result<fs::File, String> {
+    let root = Path::new("/mnt");
+    // Avoid holding somebody else's mount busy while checking it.
+    require_free_install_root()?;
+    if !root.exists() {
+        stream_command(
+            tx,
+            cancel,
+            "mkdir",
+            &["-p".into(), "/mnt".into()],
+            &[],
+            true,
+        )?;
     }
+    let guard = lock_install_root(root)?;
+    require_free_install_root()?;
+    Ok(guard)
+}
+
+fn lock_install_root(root: &Path) -> Result<fs::File, String> {
+    let guard = fs::File::open(root).map_err(|e| format!("Cannot open {}: {e}", root.display()))?;
+    guard.try_lock().map_err(|e| {
+        format!(
+            "Cannot reserve {} for installation. Is another installation running? ({e})",
+            root.display()
+        )
+    })?;
+    Ok(guard)
+}
+
+/// Do not unmount somebody else's filesystems, even if they look like
+/// leftovers. A failed attempt releases its own mounts in release_target.
+fn require_free_install_root() -> Result<(), String> {
+    let mounts = fs::read_to_string("/proc/self/mounts")
+        .map_err(|e| format!("Cannot check the mounts below /mnt: {e}"))?;
+    if mounts_at_or_below(&mounts, "/mnt") {
+        return Err("A filesystem is already mounted at or below /mnt. Check what is using it before trying again.".into());
+    }
+    Ok(())
 }
 
 /// Whether the EFI partition mounted at `esp` holds what NixOS puts there for
@@ -516,16 +551,24 @@ fn check_esp(
     cancel: &CancelToken,
     esp_partition: &str,
 ) -> Result<(), String> {
-    unmount_leftovers(tx, cancel);
+    require_free_install_root()?;
+    if cancel.is_requested() {
+        return Err(CANCELLED.into());
+    }
     let args = [
         "-o".into(),
         "ro,umask=0022".into(),
         esp_partition.to_string(),
         "/mnt".into(),
     ];
-    stream_command(tx, cancel, "mount", &args, &[], true)?;
+    // Let this short read-only mount finish even when cancelled. Killing
+    // mount after its syscall could otherwise leave /mnt busy on retry.
+    run_streamed(tx, None, "mount", &args, &[], true)?;
     let found = esp_has_nixos(Path::new("/mnt"));
     run_streamed(tx, None, "umount", &["/mnt".into()], &[], true)?;
+    if cancel.is_requested() {
+        return Err(CANCELLED.into());
+    }
     match found {
         Ok(false) => Ok(()),
         Ok(true) => Err(ESP_HAS_NIXOS.into()),
@@ -1132,15 +1175,21 @@ pub fn spawn_installation(
     if let Err(e) = thread::Builder::new()
         .name("vexel-install-runner".into())
         .spawn(move || {
-            let res = run_installation_blocking(
-                &mut plan,
-                user_password,
-                luks_passphrase,
-                &offline_inputs_dir,
-                dry_run_dir.as_deref(),
-                &cancel,
-                &tx,
-            );
+            let reservation = dry_run_dir
+                .is_none()
+                .then(|| reserve_install_root(&tx, &cancel))
+                .transpose();
+            let res = reservation.as_ref().map_err(Clone::clone).and_then(|_| {
+                run_installation_blocking(
+                    &mut plan,
+                    user_password,
+                    luks_passphrase,
+                    &offline_inputs_dir,
+                    dry_run_dir.as_deref(),
+                    &cancel,
+                    &tx,
+                )
+            });
             if let Some(err) = res
                 .as_ref()
                 .err()
@@ -1152,6 +1201,7 @@ pub fn spawn_installation(
             // dry run): whatever else sits below /mnt then is the user's and stays.
             let release = res.is_err() && dry_run_dir.is_none() && cancel.disk_touched();
             let released = !release || release_target(&tx, &plan);
+            drop(reservation);
             match res {
                 Ok(()) => {
                     let _ = tx.send(RunnerEvent::Phase(InstallPhase::Completed));
@@ -1285,6 +1335,7 @@ fn run_installation_blocking(
             // Last-moment safety net: /dev names are handed out in detection order, so
             // make sure the path still is the disk the user confirmed and not the
             // medium the live system runs from.
+            require_free_install_root()?;
             let disks_now = detect_disks()?;
             crate::probe::verify_target_disk(
                 &disks_now,
@@ -1320,7 +1371,7 @@ fn run_installation_blocking(
         } => {
             drop(luks_passphrase);
             let _ = tx.send(RunnerEvent::Phase(InstallPhase::Partitioning));
-            unmount_leftovers(tx, cancel);
+            require_free_install_root()?;
             // Last-moment safety net: re-read both partitions from the kernel and refuse
             // anything that looks like Windows, BitLocker, LUKS or a mounted filesystem,
             // even if the UI state was stale.
@@ -1778,6 +1829,15 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_installers_cannot_use_the_same_mount_root() {
+        let dir = PrivateStagingDir::create().unwrap();
+        let lock = lock_install_root(dir.path()).unwrap();
+        assert!(lock_install_root(dir.path()).is_err());
+        drop(lock);
+        assert!(lock_install_root(dir.path()).is_ok());
     }
 
     #[test]
