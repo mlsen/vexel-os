@@ -223,6 +223,13 @@ struct GreeterApp {
     key_repeater: KeyRepeater<(u32, Keysym, Option<String>)>,
 }
 
+/// A reveal applies to a single password entry. The next account or login
+/// attempt must start masked even when the previous user clicked the eye.
+fn clear_password(input: &mut TextInput) {
+    input.clear();
+    input.revealed = false;
+}
+
 impl GreeterApp {
     fn is_german(&self) -> bool {
         vexel_i18n::current_locale()
@@ -247,7 +254,8 @@ impl GreeterApp {
     fn select_user_slot(&mut self, slot: usize, focus_name: bool) {
         let slot = slot.min(self.users.len());
         if slot != self.selected_user {
-            self.password_input.clear();
+            self.key_repeater.clear();
+            clear_password(&mut self.password_input);
             self.username_input.clear();
             self.error_msg.clear();
             self.info_msg.clear();
@@ -458,7 +466,8 @@ impl GreeterApp {
         self.name_field_focused = false;
         let session_cmd = self.current_session().cmd.clone();
         let mut password = self.password_input.text().to_string();
-        self.password_input.clear();
+        self.key_repeater.clear();
+        clear_password(&mut self.password_input);
 
         self.checking = true;
         self.checking_since = Some(Instant::now());
@@ -1707,12 +1716,15 @@ impl KeyboardHandler for GreeterApp {
             TextInputEvent::Cancelled => {
                 self.key_repeater.clear();
                 self.username_input.clear();
-                self.password_input.clear();
+                clear_password(&mut self.password_input);
                 self.error_msg.clear();
                 self.confirm_power = None;
                 self.mark_primary_dirty();
             }
             TextInputEvent::Changed => {
+                if in_name_field {
+                    clear_password(&mut self.password_input);
+                }
                 self.error_msg.clear();
                 self.confirm_power = None;
                 self.mark_primary_dirty();
@@ -2395,6 +2407,18 @@ fn render_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revealed_password_is_not_inherited_by_the_next_login() {
+        let mut input = TextInput::new_password();
+        input.set_text("previous");
+        input.toggle_reveal();
+        assert!(input.revealed);
+        clear_password(&mut input);
+        assert!(input.is_empty());
+        input.set_text("next");
+        assert!(input.masked && !input.revealed);
+    }
 
     #[test]
     fn tab_walks_known_users_then_both_fields_of_other_user() {
