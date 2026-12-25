@@ -44,6 +44,17 @@ def run(*cmd):
         sys.exit(str(err))
 
 
+def installer_binary():
+    """Use Cargo's actual output path, including CARGO_TARGET_DIR and build.target."""
+    messages = run("cargo", "build", "-q", "--message-format=json-render-diagnostics", "-p", "vexel-install")
+    for line in messages.splitlines():
+        event = json.loads(line)
+        if (event["reason"] == "compiler-artifact" and event.get("executable")
+                and event["target"]["name"] == "vexel-install"):
+            return event["executable"]
+    sys.exit("Cargo did not report a vexel-install executable")
+
+
 def medium_paths(config):
     iso = f'(builtins.getFlake "git+file://{REPO}").nixosConfigurations.{config}'
     info = run("nix", "build", "--impure", "--no-link", "--print-out-paths", "--expr",
@@ -91,13 +102,17 @@ def dual_boot_filesystems(ext4):
 
 def hardware_profiles():
     """Every nixos-hardware profile the installer may pick."""
-    source = (REPO / "crates/vexel-install/src/probe.rs").read_text().split("mod tests")[0]
-    matcher = source[source.index("pub fn match_nixos_hardware_profile"):]
+    source = (REPO / "crates/vexel-install/src/probe.rs").read_text()
+    matcher = source[source.index("pub fn match_nixos_hardware_profile"):].split("\n}", 1)[0]
     names = set(re.findall(r'"((?:[a-z0-9]+-)+[a-z0-9]+)"', matcher))
     known = set(json.loads(run("nix", "eval", "--json", ".#nixosConfigurations.vexel-os-test", "--apply",
                                f'_: builtins.attrNames (builtins.getFlake "git+file://{REPO}").inputs.nixos-hardware.nixosModules',
                                "--impure")))
-    return sorted(names & known)
+    if not names:
+        sys.exit("No hardware profiles found in the installer's matcher")
+    if missing := names - known:
+        sys.exit("Installer profiles missing from nixos-hardware: " + ", ".join(sorted(missing)))
+    return sorted(names)
 
 
 # Models with an AMD processor whose profile name does not say so.
@@ -156,10 +171,10 @@ HARDWARE = """{ lib, modulesPath, ... }: {
 """
 
 
-def generate(root, item):
+def generate(root, installer, item):
     index, (name, (args, edits)) = item
     target = root / f"v{index}"
-    run("target/debug/vexel-install", "--dry-run-dir", str(target),
+    run(installer, "--dry-run-dir", str(target),
         *([] if "--disk" in args else ["--disk", "/dev/nvme0n1"]), *args)
     files = {f: (target / f).read_text() for f in ("configuration.nix", "flake.nix")}
     text = files["configuration.nix"]
@@ -204,12 +219,14 @@ def main():
         profiles, only_evaluated = profile_variants()
         VARIANTS.update(profiles)
     variants = {n: v for n, v in VARIANTS.items() if not opts.only or opts.only in n}
-    run("cargo", "build", "-q", "-p", "vexel-install")
+    if not variants:
+        cli.error(f"No variants match --only {opts.only!r}")
+    installer = installer_binary()
     with tempfile.TemporaryDirectory() as tmp, \
             concurrent.futures.ThreadPoolExecutor(opts.jobs) as pool:
         medium = pool.submit(
             lambda: set(open(opts.have).read().split()) if opts.have else medium_paths(opts.iso))
-        tops = dict(pool.map(lambda i: generate(pathlib.Path(tmp), i), enumerate(variants.items())))
+        tops = dict(pool.map(lambda i: generate(pathlib.Path(tmp), installer, i), enumerate(variants.items())))
         have = medium.result()
 
     # Not evaluating at all is the worst case: it fails after the disk has been erased.
@@ -274,10 +291,11 @@ def main():
         for drv in drvs:
             if not buildable(drv):
                 missing(drv, set(), found)
-        print(f"{'FAIL' if found else 'ok  '}  {name}")
+        unavailable = bool(found) or not all(map(buildable, drvs))
+        print(f"{'FAIL' if unavailable else 'ok  '}  {name}")
         for path, user in sorted(found.items(), key=lambda i: i[0][44:]):
             print(f"        {path[44:]}  (for {user[44:-4]})")
-        failed |= bool(found) or not all(map(buildable, drvs))
+        failed |= unavailable
     sys.exit(failed)
 
 
