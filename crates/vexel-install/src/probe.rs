@@ -77,6 +77,7 @@ pub struct PartitionInfo {
     pub path: String,
     pub start_sector: u64,
     pub size_bytes: u64,
+    pub read_only: bool,
     pub part_uuid: Option<String>,
     pub fs_uuid: Option<String>,
     pub fstype: Option<String>,
@@ -418,6 +419,7 @@ fn flatten_partitions(children: &[LsblkDevice], out: &mut Vec<PartitionInfo>) {
                 path,
                 start_sector: parse_u64_val(child.start.as_ref()),
                 size_bytes: parse_u64_val(child.size.as_ref()),
+                read_only: parse_bool_val(child.ro.as_ref()),
                 part_uuid: child.partuuid.clone(),
                 fs_uuid: child.uuid.clone(),
                 fstype: child.fstype.clone().filter(|s| !s.trim().is_empty()),
@@ -456,7 +458,7 @@ pub fn parse_lsblk_json(json: &str) -> Result<Vec<DiskInfo>, String> {
         }
         let size_bytes = parse_u64_val(dev.size.as_ref());
         let read_only = parse_bool_val(dev.ro.as_ref());
-        if size_bytes == 0 || (read_only && size_bytes < 1024 * 1024 * 1024) {
+        if size_bytes == 0 || read_only {
             continue;
         }
 
@@ -575,6 +577,7 @@ pub const MIN_DUALBOOT_ROOT_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 /// Why a partition must not be used in dual-boot mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PartitionBlocker {
+    ReadOnly,
     Mounted,
     Mapper,
     Windows,
@@ -590,6 +593,8 @@ pub enum PartitionBlocker {
 impl PartitionBlocker {
     pub fn label(self, de: bool) -> &'static str {
         match (self, de) {
+            (Self::ReadOnly, true) => "schreibgeschützt",
+            (Self::ReadOnly, false) => "read-only",
             (Self::Mounted, true) => "eingehängt",
             (Self::Mounted, false) => "mounted",
             (Self::Mapper, true) => "geöffnetes Gerät",
@@ -625,6 +630,9 @@ fn fstype_lower(p: &PartitionInfo) -> String {
 /// A partition may only be formatted as the new root if it carries nothing that
 /// looks like Windows, encrypted or otherwise in-use data.
 pub fn root_partition_blocker(p: &PartitionInfo) -> Option<PartitionBlocker> {
+    if p.read_only {
+        return Some(PartitionBlocker::ReadOnly);
+    }
     if p.is_mapper {
         return Some(PartitionBlocker::Mapper);
     }
@@ -662,6 +670,9 @@ pub fn root_partition_blocker(p: &PartitionInfo) -> Option<PartitionBlocker> {
 /// The ESP is kept (not formatted) but must really be an ESP and large enough
 /// for systemd-boot's kernels.
 pub fn esp_partition_blocker(p: &PartitionInfo) -> Option<PartitionBlocker> {
+    if p.read_only {
+        return Some(PartitionBlocker::ReadOnly);
+    }
     if p.is_mapper {
         return Some(PartitionBlocker::Mapper);
     }
@@ -1802,6 +1813,33 @@ mod tests {
         assert!(nets[0].active);
         assert_eq!(nets[1].ssid, "CafeWifi");
         assert_eq!(nets[1].signal, 75);
+    }
+
+    #[test]
+    fn read_only_disks_and_partitions_are_not_install_targets() {
+        let disks = parse_lsblk_json(
+            r#"{
+          "blockdevices": [
+            {"name":"sda", "type":"disk", "size":64000000000, "ro":true},
+            {"name":"sdb", "type":"disk", "size":64000000000, "ro":false, "children":[
+              {"name":"sdb1", "type":"part", "size":1073741824, "ro":1, "fstype":"vfat"},
+              {"name":"sdb2", "type":"part", "size":32000000000, "ro":true, "fstype":"ext4"}
+            ]}
+          ]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(disks.len(), 1);
+        assert!(verify_target_disk(&disks, "/dev/sda", None).is_err());
+        let parts = &disks[0].partitions;
+        assert_eq!(
+            esp_partition_blocker(&parts[0]),
+            Some(PartitionBlocker::ReadOnly)
+        );
+        assert_eq!(
+            root_partition_blocker(&parts[1]),
+            Some(PartitionBlocker::ReadOnly)
+        );
     }
 
     #[test]

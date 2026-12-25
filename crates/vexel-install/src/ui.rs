@@ -6342,6 +6342,7 @@ mod tests {
             path: format!("/dev/{name}"),
             start_sector: 2048,
             size_bytes: gib * 1024 * 1024 * 1024,
+            read_only: false,
             part_uuid: Some(format!("id-{name}")),
             fs_uuid: None,
             fstype: fstype.map(Into::into),
