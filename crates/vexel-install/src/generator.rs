@@ -557,7 +557,7 @@ pub fn validate_full_name(raw: &str, de: bool) -> Result<(), String> {
 }
 
 pub fn validate_password_pair(password: &str, confirm: &str, de: bool) -> Result<(), String> {
-    if password.len() < 4 {
+    if password.chars().count() < 4 {
         return Err(msg(
             de,
             "Das Passwort muss mindestens 4 Zeichen lang sein.",
@@ -1188,6 +1188,8 @@ mod tests {
         assert!(validate_password_pair("abc", "abc", true)
             .unwrap_err()
             .contains("mindestens"));
+        assert!(validate_password_pair("äöü", "äöü", true).is_err());
+        assert_eq!(validate_password_pair("äöüß", "äöüß", true), Ok(()));
 
         assert!(validate_device_path("/dev/nvme0n1").is_ok());
         assert!(validate_device_path("/dev/sda; rm -rf /").is_err());
