@@ -230,6 +230,25 @@ fn clear_password(input: &mut TextInput) {
     input.revealed = false;
 }
 
+/// Keep the login card on the same physical output when an earlier output
+/// disappears. A replacement screen must never inherit a revealed password.
+fn active_after_removal(
+    active: usize,
+    removed: usize,
+    remaining: usize,
+    password: &mut TextInput,
+) -> usize {
+    if remaining == 0 {
+        clear_password(password);
+        return 0;
+    }
+    if active == removed {
+        password.revealed = false;
+        return active.min(remaining - 1);
+    }
+    active - usize::from(removed < active)
+}
+
 impl GreeterApp {
     fn is_german(&self) -> bool {
         vexel_i18n::current_locale()
@@ -309,6 +328,19 @@ impl GreeterApp {
             .min(self.surfaces.len().saturating_sub(1));
         if let Some(s) = self.surfaces.get_mut(idx) {
             s.dirty = true;
+        }
+    }
+
+    fn remove_surface(&mut self, index: usize) {
+        self.surfaces.remove(index);
+        let active = self.active_surface_idx;
+        self.active_surface_idx =
+            active_after_removal(active, index, self.surfaces.len(), &mut self.password_input);
+        if active == index {
+            self.key_repeater.clear();
+            self.hovered = None;
+            self.confirm_power = None;
+            self.mark_primary_dirty();
         }
     }
 
@@ -1527,24 +1559,20 @@ impl OutputHandler for GreeterApp {
         _: &QueueHandle<Self>,
         output: wl_output::WlOutput,
     ) {
-        self.surfaces.retain(|s| s.wl_output != output);
-        if self.active_surface_idx >= self.surfaces.len() {
-            self.active_surface_idx = self.surfaces.len().saturating_sub(1);
+        if let Some(index) = self.surfaces.iter().position(|s| s.wl_output == output) {
+            self.remove_surface(index);
         }
-        self.mark_all_dirty();
     }
 }
 
 impl LayerShellHandler for GreeterApp {
     fn closed(&mut self, _: &Connection, _: &QueueHandle<Self>, layer: &LayerSurface) {
-        self.surfaces.retain(|s| &s.layer != layer);
-        if self.active_surface_idx >= self.surfaces.len() {
-            self.active_surface_idx = self.surfaces.len().saturating_sub(1);
+        if let Some(index) = self.surfaces.iter().position(|s| &s.layer == layer) {
+            self.remove_surface(index);
         }
         // Also without any surface left the greeter stays: with the last monitor unplugged
         // or switched off, greetd would have to start everything anew. The next monitor
         // gets its surface in `new_output`.
-        self.mark_all_dirty();
     }
 
     fn configure(
@@ -1802,6 +1830,8 @@ impl PointerHandler for GreeterApp {
             {
                 let old_idx = self.active_surface_idx;
                 self.active_surface_idx = surf_idx;
+                self.password_input.revealed = false;
+                self.confirm_power = None;
                 if let Some(s) = self.surfaces.get_mut(old_idx) {
                     s.dirty = true;
                 }
@@ -2416,8 +2446,27 @@ mod tests {
         assert!(input.revealed);
         clear_password(&mut input);
         assert!(input.is_empty());
+        assert!(!input.revealed);
         input.set_text("next");
         assert!(input.masked && !input.revealed);
+    }
+
+    #[test]
+    fn unplugging_monitors_keeps_the_active_card_or_masks_its_replacement() {
+        let mut password = TextInput::new_password();
+        password.set_text("example");
+        password.toggle_reveal();
+        // A B C D, login on B. Removing D or A must not move the card to C.
+        assert_eq!(active_after_removal(1, 3, 3, &mut password), 1);
+        assert_eq!(active_after_removal(1, 0, 2, &mut password), 0);
+        assert!(password.revealed);
+        // B is unplugged, so C now shows the login.
+        assert_eq!(active_after_removal(0, 0, 1, &mut password), 0);
+        assert!(!password.revealed);
+        assert_eq!(password.text(), "example");
+        // No screen left. A later connection starts with an empty password.
+        assert_eq!(active_after_removal(0, 0, 0, &mut password), 0);
+        assert!(password.is_empty());
     }
 
     #[test]
