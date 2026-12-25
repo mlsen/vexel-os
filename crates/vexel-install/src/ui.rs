@@ -744,12 +744,51 @@ impl WizardState {
         self.dialog_focus_confirm = false;
     }
 
+    pub fn can_edit_plan(&self) -> bool {
+        !self.installing && self.phase != Some(InstallPhase::Completed)
+    }
+
+    /// Window-manager close and the visible buttons must offer the same
+    /// warning, especially when an earlier attempt left the disk incomplete.
+    pub fn window_close_action(&self) -> Option<HitAction> {
+        if self.dialog.is_some() {
+            None
+        } else if self.installing {
+            self.can_cancel_install()
+                .then_some(HitAction::CancelInstall)
+        } else if self.step == WizardStep::Welcome || self.phase == Some(InstallPhase::Completed) {
+            Some(HitAction::CloseApp)
+        } else {
+            Some(HitAction::QuitInstaller)
+        }
+    }
+
+    pub fn begin_installation(&mut self, cancel: CancelToken) {
+        self.cancel = Some(cancel);
+        self.cancelling = false;
+        self.cancel_outcome = None;
+        self.installing = true;
+        self.phase = Some(InstallPhase::Preparing);
+        self.install_started_at = Some(Instant::now());
+        self.install_logs.clear();
+        self.install_error = None;
+        self.log_scroll = 0;
+        // The live log now receives the page keys and the mouse wheel.
+        self.show_config_preview = false;
+        self.preview_scroll = 0;
+        self.kbd_focus = None;
+    }
+
     /// The runner is done, however it ended: nothing is left to cancel.
     pub fn end_installation(&mut self) {
         self.disk_written |= self.cancel.as_ref().is_some_and(CancelToken::disk_touched);
         self.installing = false;
         self.cancelling = false;
         self.cancel = None;
+        if self.phase != Some(InstallPhase::Completed) {
+            // A network change during the previous attempt affects the retry.
+            self.set_network(self.probe.network);
+        }
         if self.dialog == Some(Dialog::CancelInstall) {
             self.dialog = None;
         }
@@ -1952,7 +1991,7 @@ pub fn render_installer(
                 1.5 * scale,
                 c_accent,
             );
-        } else if is_hover && !state.installing {
+        } else if is_hover && state.can_edit_plan() {
             canvas.fill_rounded_rect(
                 rect.x,
                 rect.y,
@@ -2037,7 +2076,7 @@ pub fn render_installer(
             },
         );
 
-        if !state.installing && i <= current_step_idx {
+        if state.can_edit_plan() && i <= current_step_idx {
             hits.push((rect, HitAction::SelectStep(step)));
         }
     }
@@ -2101,7 +2140,7 @@ pub fn render_installer(
 
     // Leaving the installer is always one click away, except while it installs
     // (the footer offers the cancel then) and once it is done (Close).
-    if !state.installing && state.phase != Some(InstallPhase::Completed) {
+    if state.can_edit_plan() {
         let quit_r = UiRect::new(
             12.0 * scale,
             h - 86.0 * scale,
@@ -7165,12 +7204,14 @@ mod tests {
         for &step in &WizardStep::ORDERED {
             state.step = step;
             let hits = actions(&mut state);
+            assert_eq!(state.window_close_action(), Some(HitAction::QuitInstaller));
             assert!(hits.contains(&HitAction::QuitInstaller), "{step:?}");
             assert!(!hits.contains(&HitAction::CancelInstall), "{step:?}");
         }
 
         // The dialog lies on top: its buttons are hit first, then the scrim.
         state.open_dialog(Dialog::Quit);
+        assert_eq!(state.window_close_action(), None);
         assert!(
             !state.dialog_focus_confirm,
             "focus starts on the harmless button"
@@ -7189,9 +7230,13 @@ mod tests {
         // While it installs: cancel instead of quit, back, next or the step list.
         let cancel = CancelToken::new();
         state.step = WizardStep::Summary;
-        state.installing = true;
+        state.show_config_preview = true;
+        state.kbd_focus = Some(HitAction::StartInstall);
+        state.begin_installation(cancel.clone());
+        assert_eq!(state.window_close_action(), Some(HitAction::CancelInstall));
+        assert!(!state.show_config_preview);
+        assert_eq!(state.kbd_focus, None);
         state.phase = Some(InstallPhase::InstallingSystem);
-        state.cancel = Some(cancel.clone());
         let hits = actions(&mut state);
         assert!(hits.contains(&HitAction::CancelInstall));
         for gone in [
@@ -7213,12 +7258,16 @@ mod tests {
         assert!(cancel.enter_no_return());
         state.phase = Some(InstallPhase::InstallingBootloader);
         assert!(!state.can_cancel_install());
+        assert_eq!(state.window_close_action(), None);
         assert!(!actions(&mut state).contains(&HitAction::CancelInstall));
 
         // Cancelled: the dialog goes away with the installation, quit is back.
         state.open_dialog(Dialog::CancelInstall);
         cancel.mark_disk_touched();
+        state.set_network(NetworkState::Offline);
+        assert!(!state.plan.offline_mode);
         state.end_installation();
+        assert!(state.plan.offline_mode);
         state.phase = Some(InstallPhase::Cancelled);
         state.cancel_outcome = Some(CancelOutcome {
             disk_touched: true,
@@ -7226,6 +7275,7 @@ mod tests {
         });
         assert_eq!(state.dialog, None);
         assert!(state.target_left_incomplete());
+        assert_eq!(state.window_close_action(), Some(HitAction::QuitInstaller));
         let hits = actions(&mut state);
         assert!(hits.contains(&HitAction::QuitInstaller));
         assert!(
@@ -7240,6 +7290,10 @@ mod tests {
         assert!(state.target_left_incomplete());
         state.phase = Some(InstallPhase::Completed);
         assert!(!state.target_left_incomplete());
+        assert_eq!(state.window_close_action(), Some(HitAction::CloseApp));
+        let hits = actions(&mut state);
+        assert!(hits.contains(&HitAction::Reboot));
+        assert!(!hits.iter().any(|a| matches!(a, HitAction::SelectStep(_))));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use clap::Parser;
 use smithay_client_toolkit::{
@@ -378,7 +378,7 @@ impl InstallerApp {
                 self.dirty = true;
             }
             HitAction::SelectStep(step) => {
-                if !self.wizard.installing {
+                if self.wizard.can_edit_plan() {
                     self.wizard.close_dropdown();
                     self.wizard.sync_inputs_to_plan();
                     self.wizard.step = step;
@@ -424,7 +424,7 @@ impl InstallerApp {
                 }
             }
             HitAction::StartInstall => {
-                if self.wizard.installing {
+                if !self.wizard.can_edit_plan() {
                     return;
                 }
                 if let Err(err) = self.wizard.validate_all_before_install() {
@@ -435,14 +435,7 @@ impl InstallerApp {
                 let (tx, rx) = mpsc::channel();
                 self.runner_rx = Some(rx);
                 let cancel = CancelToken::new();
-                self.wizard.cancel = Some(cancel.clone());
-                self.wizard.cancelling = false;
-                self.wizard.cancel_outcome = None;
-                self.wizard.installing = true;
-                self.wizard.install_started_at = Some(Instant::now());
-                self.wizard.install_logs.clear();
-                self.wizard.install_error = None;
-                self.wizard.log_scroll = 0;
+                self.wizard.begin_installation(cancel.clone());
 
                 let plan = self.wizard.plan.clone();
                 // The password fields are wiped once the installation has succeeded (see
@@ -834,11 +827,8 @@ impl OutputHandler for InstallerApp {
 
 impl WindowHandler for InstallerApp {
     fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
-        if !self.wizard.installing {
-            self.exit = true;
-        } else if self.wizard.dialog.is_none() {
-            // Closing the window while it installs is a cancel, and asks first.
-            self.handle_action(HitAction::CancelInstall);
+        if let Some(action) = self.wizard.window_close_action() {
+            self.handle_action(action);
         }
     }
 
@@ -1030,8 +1020,7 @@ impl KeyboardHandler for InstallerApp {
         if event.keysym == Keysym::Escape {
             if self.wizard.step == WizardStep::Summary && self.wizard.show_config_preview {
                 self.handle_action(HitAction::ToggleConfigPreview);
-            } else if !self.wizard.installing && self.wizard.phase != Some(InstallPhase::Completed)
-            {
+            } else if self.wizard.can_edit_plan() {
                 self.handle_action(HitAction::Back);
             }
             return;
