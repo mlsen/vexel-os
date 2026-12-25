@@ -1,3 +1,5 @@
+#[path = "../../animation.rs"]
+mod animation;
 mod generator;
 mod probe;
 mod runner;
@@ -9,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use smithay_client_toolkit::{
@@ -1615,6 +1617,7 @@ fn main() {
     };
 
     app.start_wifi_scan();
+    let mut animation = animation::AnimationTimer::default();
 
     while !app.exit {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
@@ -1633,11 +1636,12 @@ fn main() {
                             app.dirty = true;
                         }
                         RunnerEvent::Log(line) => {
+                            // Batch log updates with the spinner. A phase change
+                            // or the final result still renders immediately.
                             app.wizard.install_logs.push(line);
                             if app.wizard.install_logs.len() > 2000 {
                                 app.wizard.install_logs.drain(..400);
                             }
-                            app.dirty = true;
                         }
                         RunnerEvent::Cancelled {
                             disk_touched,
@@ -1692,10 +1696,6 @@ fn main() {
             app.runner_rx = None;
         }
 
-        if app.wizard.installing {
-            app.dirty = true;
-        }
-
         while let Ok(ev) = app.wifi_rx.try_recv() {
             app.handle_wifi_event(ev);
         }
@@ -1738,6 +1738,8 @@ fn main() {
             }
         }
 
+        let period = app.wizard.installing.then_some(Duration::from_millis(32));
+        app.dirty |= animation.tick(Instant::now(), period);
         if app.dirty && app.configured {
             app.render();
         }
@@ -1749,13 +1751,12 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle_ms = if app.wizard.installing {
-                32
-            } else if app.wizard.wifi_job.is_some() || app.rescan_rx.is_some() {
+            let idle_ms = if app.wizard.wifi_job.is_some() || app.rescan_rx.is_some() {
                 100
             } else {
                 250
             };
+            let idle_ms = animation.poll_timeout_ms(Instant::now(), idle_ms);
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 {

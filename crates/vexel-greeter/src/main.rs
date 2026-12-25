@@ -1,3 +1,5 @@
+#[path = "../../animation.rs"]
+mod animation;
 mod greetd;
 
 use std::io::{BufRead, BufReader, Write};
@@ -2241,6 +2243,7 @@ fn main() {
     );
 
     app.refresh_fprint_hint();
+    let mut animation = animation::AnimationTimer::default();
 
     while !app.logged_in {
         if let Err(e) = event_queue.dispatch_pending(&mut app) {
@@ -2264,14 +2267,10 @@ fn main() {
                     app.mark_primary_dirty();
                 }
             }
-        } else {
-            app.mark_primary_dirty();
         }
 
         if let Some(st) = app.error_shake_start {
-            if st.elapsed() < Duration::from_millis(360) {
-                app.mark_primary_dirty();
-            } else {
+            if st.elapsed() >= Duration::from_millis(360) {
                 app.error_shake_start = None;
                 app.mark_primary_dirty();
             }
@@ -2392,6 +2391,17 @@ fn main() {
             }
         }
 
+        let period = if app.error_shake_start.is_some() {
+            Some(Duration::from_millis(16))
+        } else if app.checking {
+            Some(Duration::from_millis(32))
+        } else {
+            None
+        };
+        if animation.tick(Instant::now(), period) {
+            app.mark_primary_dirty();
+        }
+
         for idx in 0..app.surfaces.len() {
             if app.surfaces[idx].dirty && app.surfaces[idx].configured {
                 app.render_surface(idx);
@@ -2406,13 +2416,8 @@ fn main() {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let idle_ms = if app.checking || app.error_shake_start.is_some() {
-                16
-            } else if app.fprint_rx.is_some() {
-                100
-            } else {
-                1000
-            };
+            let idle_ms = if app.fprint_rx.is_some() { 100 } else { 1000 };
+            let idle_ms = animation.poll_timeout_ms(Instant::now(), idle_ms);
             let poll_ms = app.key_repeater.poll_timeout_ms(idle_ms);
             let ret = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
             if ret > 0 {
