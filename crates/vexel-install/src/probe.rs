@@ -75,7 +75,10 @@ impl NvidiaDriver {
 pub struct PartitionInfo {
     pub name: String,
     pub path: String,
+    pub start_sector: u64,
     pub size_bytes: u64,
+    pub part_uuid: Option<String>,
+    pub fs_uuid: Option<String>,
     pub fstype: Option<String>,
     pub label: Option<String>,
     pub mountpoints: Vec<String>,
@@ -93,6 +96,9 @@ pub struct DiskIdentity {
     pub size_bytes: u64,
     pub model: String,
     pub serial: String,
+    /// Kernel disk sequence number. Even identical USB drives without serials
+    /// get a new number when a device name is reused.
+    pub disk_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +107,7 @@ pub struct DiskInfo {
     pub path: String,
     pub model: String,
     pub serial: String,
+    pub disk_seq: u64,
     pub size_bytes: u64,
     pub transport: String,
     pub removable: bool,
@@ -114,6 +121,7 @@ impl DiskInfo {
             size_bytes: self.size_bytes,
             model: self.model.clone(),
             serial: self.serial.clone(),
+            disk_seq: self.disk_seq,
         }
     }
 
@@ -137,6 +145,45 @@ impl DiskInfo {
         } else {
             self.transport.to_ascii_uppercase()
         }
+    }
+}
+
+/// What was present when a partition was selected. A dual boot may use
+/// partitions on two different drives, independent of the whole-disk picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartitionIdentity {
+    disk: DiskIdentity,
+    partition: PartitionInfo,
+}
+
+impl PartitionIdentity {
+    pub fn find(disks: &[DiskInfo], path: &str) -> Option<Self> {
+        disks.iter().filter(|d| !d.is_boot_medium).find_map(|disk| {
+            let partition = disk.partitions.iter().find(|p| p.path == path)?;
+            Some(Self {
+                disk: disk.identity(),
+                partition: partition.clone(),
+            })
+        })
+    }
+
+    pub fn verify(
+        disks: &[DiskInfo],
+        path: &str,
+        expected: Option<&Self>,
+        blocker: fn(&PartitionInfo) -> Option<PartitionBlocker>,
+    ) -> Result<(), String> {
+        let current = Self::find(disks, path)
+            .ok_or_else(|| format!("{path} is missing or on the boot medium."))?;
+        if let Some(reason) = blocker(&current.partition) {
+            return Err(format!("Refusing to use {path}: {}", reason.label(false)));
+        }
+        if Some(&current) != expected {
+            return Err(format!(
+                "{path} has changed since it was selected. Re-scan and select the target again."
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -267,6 +314,11 @@ struct LsblkDevice {
     model: Option<String>,
     #[serde(default)]
     serial: Option<String>,
+    #[serde(rename = "disk-seq")]
+    disk_seq: Option<serde_json::Value>,
+    start: Option<serde_json::Value>,
+    partuuid: Option<String>,
+    uuid: Option<String>,
     tran: Option<String>,
     #[serde(default)]
     rm: Option<serde_json::Value>,
@@ -364,7 +416,10 @@ fn flatten_partitions(children: &[LsblkDevice], out: &mut Vec<PartitionInfo>) {
             out.push(PartitionInfo {
                 name: child.name.clone(),
                 path,
+                start_sector: parse_u64_val(child.start.as_ref()),
                 size_bytes: parse_u64_val(child.size.as_ref()),
+                part_uuid: child.partuuid.clone(),
+                fs_uuid: child.uuid.clone(),
                 fstype: child.fstype.clone().filter(|s| !s.trim().is_empty()),
                 label: child.label.clone().filter(|s| !s.trim().is_empty()),
                 mountpoints: collect_mountpoints(child),
@@ -422,6 +477,7 @@ pub fn parse_lsblk_json(json: &str) -> Result<Vec<DiskInfo>, String> {
             path,
             model,
             serial,
+            disk_seq: parse_u64_val(dev.disk_seq.as_ref()),
             size_bytes,
             transport,
             removable,
@@ -446,7 +502,7 @@ pub fn detect_disks() -> Result<Vec<DiskInfo>, String> {
             "--json",
             "--bytes",
             "--output",
-            "NAME,PATH,SIZE,MODEL,SERIAL,TRAN,RM,RO,TYPE,MOUNTPOINTS,FSTYPE,LABEL,PARTTYPE",
+            "NAME,PATH,SIZE,MODEL,SERIAL,DISK-SEQ,TRAN,RM,RO,TYPE,MOUNTPOINTS,FSTYPE,LABEL,PARTTYPE,START,PARTUUID,UUID",
         ])
         .output()
         .map_err(|e| format!("failed to run lsblk: {e}"))?;
@@ -626,36 +682,6 @@ pub fn esp_partition_blocker(p: &PartitionInfo) -> Option<PartitionBlocker> {
         return Some(PartitionBlocker::TooSmall);
     }
     None
-}
-
-/// Fresh `lsblk` view of a single partition, used for the last-moment safety
-/// check right before anything is formatted.
-pub fn probe_partition(path: &str) -> Result<PartitionInfo, String> {
-    let out = Command::new("lsblk")
-        .args([
-            "--json",
-            "--bytes",
-            "--output",
-            "NAME,PATH,SIZE,TYPE,MOUNTPOINTS,FSTYPE,LABEL,PARTTYPE",
-            path,
-        ])
-        .output()
-        .map_err(|e| format!("failed to run lsblk: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "lsblk {path} exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    let parsed: LsblkRoot =
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("lsblk JSON parse error: {e}"))?;
-    let mut parts = Vec::new();
-    flatten_partitions(&parsed.blockdevices, &mut parts);
-    parts
-        .into_iter()
-        .find(|p| p.path == path)
-        .ok_or_else(|| format!("{path} is not a partition"))
 }
 
 /// One graphics adapter as the PCI bus lists it.
@@ -1801,12 +1827,13 @@ mod tests {
             },
             {
               "name": "nvme0n1", "path": "/dev/nvme0n1", "size": 512110190592,
-              "model": "Samsung 980 PRO", "tran": "nvme", "rm": false, "type": "disk",
+              "model": "Samsung 980 PRO", "tran": "nvme", "rm": false, "type": "disk", "disk-seq": 17,
               "mountpoints": [null],
               "children": [
                 {
                   "name": "nvme0n1p1", "path": "/dev/nvme0n1p1", "size": 1073741824,
-                  "type": "part", "fstype": "vfat", "label": "ESP",
+                  "type": "part", "fstype": "vfat", "label": "ESP", "start": 2048,
+                  "partuuid": "partition-id", "uuid": "filesystem-id",
                   "mountpoints": [null]
                 }
               ]
@@ -1821,6 +1848,11 @@ mod tests {
         assert!(!disks[0].is_boot_medium);
         assert_eq!(disks[0].transport_badge(), "NVME");
         assert_eq!(disks[0].partitions.len(), 1);
+        let esp = &disks[0].partitions[0];
+        assert_eq!(disks[0].disk_seq, 17);
+        assert_eq!(esp.start_sector, 2048);
+        assert_eq!(esp.part_uuid.as_deref(), Some("partition-id"));
+        assert_eq!(esp.fs_uuid.as_deref(), Some("filesystem-id"));
         // Boot USB protected & sorted last
         assert_eq!(disks[1].path, "/dev/sda");
         assert!(disks[1].is_boot_medium);

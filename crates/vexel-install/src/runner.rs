@@ -16,7 +16,10 @@ use crate::generator::{
     generate_config, hash_password_for_nixos, installed_flake_lock, render_disko_nix_full,
     FilesystemChoice, GeneratedConfig, InstallPlan, PartitionMode,
 };
-use crate::probe::{detect_network, NetworkState};
+use crate::probe::{
+    detect_disks, detect_network, esp_partition_blocker, root_partition_blocker, NetworkState,
+    PartitionIdentity,
+};
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -1232,7 +1235,14 @@ fn run_installation_blocking(
 
     let _ = tx.send(RunnerEvent::Phase(InstallPhase::CheckingConfig));
     if let PartitionMode::ExistingPartitions { esp_partition, .. } = &plan.partition_mode {
-        if plan.replace_nixos_on_esp.as_ref() != Some(esp_partition) {
+        let disks = detect_disks()?;
+        PartitionIdentity::verify(
+            &disks,
+            esp_partition,
+            plan.esp_identity.as_ref(),
+            esp_partition_blocker,
+        )?;
+        if plan.replace_nixos_on_esp != plan.esp_identity {
             check_esp(tx, cancel, esp_partition)?;
         }
     }
@@ -1275,7 +1285,7 @@ fn run_installation_blocking(
             // Last-moment safety net: /dev names are handed out in detection order, so
             // make sure the path still is the disk the user confirmed and not the
             // medium the live system runs from.
-            let disks_now = crate::probe::detect_disks()?;
+            let disks_now = detect_disks()?;
             crate::probe::verify_target_disk(
                 &disks_now,
                 plan.disk_device.trim(),
@@ -1314,20 +1324,19 @@ fn run_installation_blocking(
             // Last-moment safety net: re-read both partitions from the kernel and refuse
             // anything that looks like Windows, BitLocker, LUKS or a mounted filesystem,
             // even if the UI state was stale.
-            let root_now = crate::probe::probe_partition(root_partition)?;
-            if let Some(b) = crate::probe::root_partition_blocker(&root_now) {
-                return Err(format!(
-                    "Refusing to format {root_partition}: {}",
-                    b.label(false)
-                ));
-            }
-            let esp_now = crate::probe::probe_partition(esp_partition)?;
-            if let Some(b) = crate::probe::esp_partition_blocker(&esp_now) {
-                return Err(format!(
-                    "Refusing to use {esp_partition} as EFI partition: {}",
-                    b.label(false)
-                ));
-            }
+            let disks = detect_disks()?;
+            PartitionIdentity::verify(
+                &disks,
+                root_partition,
+                plan.root_identity.as_ref(),
+                root_partition_blocker,
+            )?;
+            PartitionIdentity::verify(
+                &disks,
+                esp_partition,
+                plan.esp_identity.as_ref(),
+                esp_partition_blocker,
+            )?;
             if cancel.is_requested() {
                 return Err(CANCELLED.into());
             }

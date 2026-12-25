@@ -13,7 +13,7 @@ use crate::generator::{
 };
 use crate::probe::{
     esp_partition_blocker, format_bytes, root_partition_blocker, DiskInfo, GpuVendor, NetworkState,
-    PartitionBlocker, PartitionInfo, SystemProbe, MIN_DUALBOOT_ROOT_BYTES,
+    PartitionBlocker, PartitionIdentity, PartitionInfo, SystemProbe, MIN_DUALBOOT_ROOT_BYTES,
 };
 use crate::runner::{CancelToken, InstallPhase};
 
@@ -612,6 +612,18 @@ impl WizardState {
                     })
             })
         };
+        // The confirmation is for one specific target. The same /dev path can
+        // now name an unrelated, equally installable partition.
+        let changed = |path: &String| {
+            PartitionIdentity::find(&before.disks, path) != PartitionIdentity::find(disks, path)
+        };
+        if self.selected_root_path.as_ref().is_some_and(changed)
+            || self.selected_esp_path.as_ref().is_some_and(changed)
+        {
+            self.selected_root_path = None;
+            self.dual_confirm_input.clear();
+            self.plan.replace_nixos_on_esp = None;
+        }
         self.sync_inputs_to_plan();
         self.revalidate_dual_boot_selection();
     }
@@ -1244,6 +1256,13 @@ impl WizardState {
     }
 
     pub fn sync_dual_boot_partitions(&mut self) {
+        let identity =
+            |path: &Option<String>| PartitionIdentity::find(&self.probe.disks, path.as_deref()?);
+        self.plan.esp_identity = identity(&self.selected_esp_path);
+        self.plan.root_identity = identity(&self.selected_root_path);
+        if self.plan.esp_identity != self.plan.replace_nixos_on_esp {
+            self.plan.replace_nixos_on_esp = None;
+        }
         self.plan.partition_mode = PartitionMode::ExistingPartitions {
             esp_partition: self.selected_esp_path.clone().unwrap_or_default(),
             root_partition: self.selected_root_path.clone().unwrap_or_default(),
@@ -6168,6 +6187,7 @@ mod tests {
                     path: "/dev/nvme0n1".into(),
                     model: "Samsung 980 PRO".into(),
                     serial: "S5GXNX0T123456".into(),
+                    disk_seq: 1,
                     size_bytes: 512 * 1024 * 1024 * 1024,
                     transport: "nvme".into(),
                     removable: false,
@@ -6179,6 +6199,7 @@ mod tests {
                     path: "/dev/sda".into(),
                     model: "Live USB".into(),
                     serial: String::new(),
+                    disk_seq: 2,
                     size_bytes: 16 * 1024 * 1024 * 1024,
                     transport: "usb".into(),
                     removable: true,
@@ -6193,7 +6214,10 @@ mod tests {
         PartitionInfo {
             name: name.into(),
             path: format!("/dev/{name}"),
+            start_sector: 2048,
             size_bytes: gib * 1024 * 1024 * 1024,
+            part_uuid: Some(format!("id-{name}")),
+            fs_uuid: None,
             fstype: fstype.map(Into::into),
             label: None,
             mountpoints: vec![],
@@ -6297,6 +6321,54 @@ mod tests {
         assert_eq!(state.selected_root_path, None);
         assert_eq!(state.dual_confirm_input.text(), "");
         assert!(state.validate_current_step().is_err());
+    }
+
+    #[test]
+    fn a_partition_name_is_not_enough_to_keep_a_dual_boot_confirmation() {
+        let mut state = WizardState::new(windows_probe(), "catppuccin-frappe".into(), false, false);
+        state.step = WizardStep::Disk;
+        state.sync_dual_boot_partitions();
+        let confirm = |s: &mut WizardState| {
+            s.select_root_choice(0);
+            s.dual_confirm_input.set_text("nvme0n1p5");
+            s.plan.replace_nixos_on_esp = s.plan.esp_identity.clone();
+            assert_eq!(s.validate_current_step(), Ok(()));
+        };
+        confirm(&mut state);
+        state.apply_rescan(windows_probe());
+        assert_eq!(state.validate_current_step(), Ok(()));
+        assert!(state.plan.replace_nixos_on_esp.is_some());
+
+        for change in 0..4 {
+            let mut probe = state.probe.clone();
+            let disk = &mut probe.disks[0];
+            match change {
+                0 => disk.serial = "other".into(),
+                1 => disk.disk_seq += 1,
+                2 => disk.partitions[4].part_uuid = Some("new partition".into()),
+                _ => disk.partitions[0].fs_uuid = Some("new ESP".into()),
+            }
+            // The same change can happen after the summary, without a rescan.
+            let root = PartitionIdentity::verify(
+                &probe.disks,
+                "/dev/nvme0n1p5",
+                state.plan.root_identity.as_ref(),
+                root_partition_blocker,
+            );
+            let esp = PartitionIdentity::verify(
+                &probe.disks,
+                "/dev/nvme0n1p1",
+                state.plan.esp_identity.as_ref(),
+                esp_partition_blocker,
+            );
+            assert!(root.is_err() || esp.is_err());
+            state.apply_rescan(probe);
+            assert!(state.validate_current_step().is_err());
+            assert_eq!(state.selected_root_path, None);
+            assert_eq!(state.dual_confirm_input.text(), "");
+            assert_eq!(state.plan.replace_nixos_on_esp, None);
+            confirm(&mut state);
+        }
     }
 
     #[test]

@@ -351,7 +351,7 @@ impl InstallerApp {
                     Some(Dialog::Quit) if !self.wizard.installing => self.exit = true,
                     Some(Dialog::ReplaceNixosBoot) => {
                         self.wizard.plan.replace_nixos_on_esp =
-                            self.wizard.selected_esp_path.clone();
+                            self.wizard.plan.esp_identity.clone();
                         self.handle_action(HitAction::StartInstall);
                     }
                     Some(Dialog::CancelInstall) => {

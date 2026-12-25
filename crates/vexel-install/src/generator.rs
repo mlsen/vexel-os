@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::probe::{DiskIdentity, GpuVendor, NvidiaDriver, PrimeOffload};
+use crate::probe::{DiskIdentity, GpuVendor, NvidiaDriver, PartitionIdentity, PrimeOffload};
 
 pub const DEFAULT_STATE_VERSION: &str = "26.11";
 pub const DEFAULT_LUKS_KEYFILE: &str = "/tmp/vexel-luks.key";
@@ -262,6 +262,9 @@ pub struct InstallPlan {
     /// compares it with the kernel's view right before anything is erased.
     pub disk_identity: Option<DiskIdentity>,
     pub partition_mode: PartitionMode,
+    /// What each dual-boot path referred to when the user confirmed it.
+    pub esp_identity: Option<PartitionIdentity>,
+    pub root_identity: Option<PartitionIdentity>,
     pub filesystem: FilesystemChoice,
     pub encrypt_luks: bool,
     pub enable_snapshots: bool,
@@ -281,7 +284,7 @@ pub struct InstallPlan {
     /// The driver the NVIDIA GPU of this machine needs, while `gpu` is NVIDIA.
     pub nvidia_driver: NvidiaDriver,
     /// The EFI partition on which the user agreed to replace another NixOS's boot loader.
-    pub replace_nixos_on_esp: Option<String>,
+    pub replace_nixos_on_esp: Option<PartitionIdentity>,
     pub laptop: bool,
     pub enable_fingerprint: bool,
     pub nixos_hardware_profile: Option<String>,
@@ -326,6 +329,8 @@ impl Default for InstallPlan {
             disk_device: "/dev/nvme0n1".into(),
             disk_identity: None,
             partition_mode: PartitionMode::EraseDisk,
+            esp_identity: None,
+            root_identity: None,
             filesystem: FilesystemChoice::Btrfs,
             encrypt_luks: false,
             enable_snapshots: true,
