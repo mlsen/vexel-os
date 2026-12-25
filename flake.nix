@@ -73,17 +73,24 @@
         </fontconfig>
       '';
 
-      # Only the inputs the Rust build reads: this workspace plus vexel-de's Cargo workspace
-      # next to it (the path dependencies; its root manifest is needed for inherited package
-      # fields) and the themes the shared crates embed (the locale catalogs live inside
-      # crates/vexel-i18n). Edits to modules, ISO configs, docs, mockups or Nix files no
-      # longer rebuild the tools.
-      mkVexelOsSrc = pkgs: pkgs.runCommand "vexel-os-src" { } ''
-        mkdir -p $out/vexel-os $out/vexel-de
-        cp -r ${self}/Cargo.toml ${self}/Cargo.lock ${self}/crates $out/vexel-os/
-        cp -r ${vexel-de}/Cargo.toml ${vexel-de}/Cargo.lock ${vexel-de}/crates \
-          ${vexel-de}/themes $out/vexel-de/
-      '';
+      # Filter before constructing the derivation. Interpolating a whole flake
+      # here would invalidate the tools even when only its README changed.
+      mkVexelOsSrc = pkgs:
+        let
+          os = pkgs.lib.sourceByRegex ./. [ "Cargo[.](toml|lock)" "crates(/.*)?" ];
+          # The three path dependencies inherit fields from the workspace manifest.
+          de = pkgs.lib.sourceByRegex vexel-de [
+            "Cargo[.](toml|lock)"
+            "crates"
+            "crates/vexel-(i18n|protocol|ui)(/.*)?"
+            "themes(/.*)?"
+          ];
+        in
+        pkgs.runCommand "vexel-os-src" { } ''
+          mkdir -p "$out"
+          cp -r ${os} "$out/vexel-os"
+          cp -r ${de} "$out/vexel-de"
+        '';
 
       # What compiling the workspace needs, shared by the tools build and the clippy check.
       mkToolsBuildEnv = pkgs: {
@@ -128,7 +135,13 @@
       mkVexelOsTools = pkgs:
         let
           runtimeLibs = mkRuntimeLibs pkgs;
-          vexelDePkg = vexel-de.packages.${pkgs.stdenv.hostPlatform.system}.vexel-de;
+          # The wrappers need the catalogs and themes, not the entire desktop build.
+          resources = pkgs.lib.sourceByRegex vexel-de [
+            "themes(/.*)?"
+            "crates"
+            "crates/vexel-i18n"
+            "crates/vexel-i18n/locales(/.*)?"
+          ];
           vexelOsSrc = mkVexelOsSrc pkgs;
           env = mkToolsBuildEnv pkgs;
         in
@@ -171,8 +184,8 @@
             for bin in vexel-install vexel-greeter; do
               patchelf --add-rpath "$rpath" "$out/bin/$bin"
               wrapProgram "$out/bin/$bin" \
-                --set-default VEXEL_THEMES_DIR "${vexelDePkg}/share/vexel/themes" \
-                --set-default VEXEL_LOCALES_DIR "${vexelDePkg}/share/vexel/locales"
+                --set-default VEXEL_THEMES_DIR "${resources}/themes" \
+                --set-default VEXEL_LOCALES_DIR "${resources}/crates/vexel-i18n/locales"
             done
           '';
 
