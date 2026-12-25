@@ -44,12 +44,12 @@ impl Drop for ZeroizingString {
 }
 
 /// Private 0700 per-run staging directory removed automatically on drop.
-struct PrivateStagingDir {
+pub(crate) struct PrivateStagingDir {
     path: PathBuf,
 }
 
 impl PrivateStagingDir {
-    fn create() -> Result<Self, String> {
+    pub(crate) fn create() -> Result<Self, String> {
         let base = std::env::var_os("XDG_RUNTIME_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
@@ -77,7 +77,7 @@ impl PrivateStagingDir {
         Err("failed to allocate unique private staging directory".into())
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -255,7 +255,7 @@ const ESP_HAS_NIXOS: &str = "the EFI partition boots another NixOS";
 /// How long a stopped command gets to wind down after SIGTERM before SIGKILL.
 const TERM_GRACE: Duration = Duration::from_secs(8);
 
-/// RAII guard for temporary LUKS passphrase keyfile: written mode 0600, overwritten with zeros
+/// RAII guard for a temporary secret file: written mode 0600, overwritten with zeros
 /// and unlinked automatically on drop (whether install succeeds or fails).
 pub struct SecretKeyFile {
     path: PathBuf,
@@ -268,7 +268,6 @@ impl SecretKeyFile {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::remove_file(&path);
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -276,14 +275,15 @@ impl SecretKeyFile {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| format!("failed to create {}: {e}", path.display()))?;
-        file.write_all(secret.as_bytes())
-            .map_err(|e| format!("failed to write LUKS keyfile: {e}"))?;
-        file.flush()
-            .map_err(|e| format!("failed to flush LUKS keyfile: {e}"))?;
-        Ok(Self {
+        // Even a partial write on a full filesystem must be cleaned up.
+        let guard = Self {
             path,
             len: secret.len().max(64),
-        })
+        };
+        file.write_all(secret.as_bytes())
+            .and_then(|_| file.flush())
+            .map_err(|e| format!("failed to write temporary secret file: {e}"))?;
+        Ok(guard)
     }
 }
 
@@ -1870,11 +1870,12 @@ tmpfs /mnt2 tmpfs rw 0 0
 
     #[test]
     fn secret_key_file_is_removed_on_drop() {
-        let key_path =
-            std::env::temp_dir().join(format!("vexel-luks-key-test-{}", std::process::id()));
+        let staging = PrivateStagingDir::create().unwrap();
+        let key_path = staging.path().join("key");
         {
             let _guard = SecretKeyFile::write_secure(&key_path, "super-secret").unwrap();
             assert!(key_path.exists());
+            assert!(SecretKeyFile::write_secure(&key_path, "unrelated").is_err());
             assert_eq!(fs::read_to_string(&key_path).unwrap(), "super-secret");
         }
         assert!(!key_path.exists());

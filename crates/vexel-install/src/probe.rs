@@ -1663,16 +1663,8 @@ pub fn connect_wifi_network(
         key_mgmt,
     ])?;
 
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir);
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let secret_path = base.join(format!("vexel-wifi-{}-{nonce:x}", std::process::id()));
+    let staging = crate::runner::PrivateStagingDir::create()?;
+    let secret_path = staging.path().join("wifi.passwd");
     let secret = crate::runner::SecretKeyFile::write_secure(
         &secret_path,
         &format!("802-11-wireless-security.psk:{pw}\n"),
