@@ -124,6 +124,8 @@ pub enum HitAction {
     // Step 3: Disk
     SetPartModeErase,
     SetPartModeDualBoot,
+    MoreEsp,
+    MoreRoot,
     SelectDisk(usize),
     SelectEspPart(usize),
     SelectRootPart(usize),
@@ -428,6 +430,11 @@ pub struct WizardState {
     pub disk_scroll: Option<usize>,
     /// What the last frame showed of the disks: the first one and how many.
     pub disk_window: (usize, usize),
+    /// Both dual-boot lists have the same height and scroll independently.
+    esp_scroll: usize,
+    root_scroll: usize,
+    partition_rows: usize,
+    root_column_x: f32,
     pub wifi_scroll: usize,
     pub install_error: Option<String>,
     /// An installation attempt has written to the target disk.
@@ -570,6 +577,10 @@ impl WizardState {
             rescanning: false,
             disk_scroll: None,
             disk_window: (0, 1),
+            esp_scroll: 0,
+            root_scroll: 0,
+            partition_rows: 1,
+            root_column_x: 0.0,
             wifi_scroll: 0,
             disk_written: false,
             validation_error: None,
@@ -597,6 +608,8 @@ impl WizardState {
         self.plan.gpu_prime = self.probe.gpu_prime.clone();
         self.plan.nvidia_driver = self.probe.nvidia_driver;
         self.disk_scroll = None;
+        self.esp_scroll = 0;
+        self.root_scroll = 0;
         let disks = &self.probe.disks;
         self.selected_disk_idx = if before.first_installable_disk().is_none() {
             disks.iter().position(|d| !d.is_boot_medium)
@@ -985,15 +998,23 @@ impl WizardState {
             FocusGroup::PartMode if self.is_dual_boot() => HitAction::SetPartModeDualBoot,
             FocusGroup::PartMode => HitAction::SetPartModeErase,
             FocusGroup::Disks => HitAction::SelectDisk(self.selected_disk_idx?),
+            FocusGroup::Esp => HitAction::SelectEspPart(
+                self.esp_choices()
+                    .iter()
+                    .position(|c| Some(&c.part.path) == self.selected_esp_path.as_ref())?,
+            ),
+            FocusGroup::Root => HitAction::SelectRootPart(
+                self.root_choices()
+                    .iter()
+                    .position(|c| Some(&c.part.path) == self.selected_root_path.as_ref())?,
+            ),
             FocusGroup::Fs => match self.plan.filesystem {
                 FilesystemChoice::Btrfs => HitAction::SetFsBtrfs,
                 FilesystemChoice::Ext4 => HitAction::SetFsExt4,
             },
             FocusGroup::Gpu => HitAction::SetGpu(self.plan.gpu),
             FocusGroup::Welcome => HitAction::WelcomeInstall,
-            FocusGroup::Wifi | FocusGroup::Esp | FocusGroup::Root | FocusGroup::Apps => {
-                return None
-            }
+            FocusGroup::Wifi | FocusGroup::Apps => return None,
         })
     }
 
@@ -1050,7 +1071,7 @@ impl WizardState {
             }
             return true;
         }
-        // Likewise the disks and Wi-Fi networks, when there are more than fit.
+        // Likewise disks, partitions and Wi-Fi networks, when there are more than fit.
         let next = match focus {
             HitAction::SelectDisk(idx) => {
                 let disks = &self.probe.disks;
@@ -1062,16 +1083,28 @@ impl WizardState {
                 })
                 .map(|next| next.map(HitAction::SelectDisk))
             }
-            HitAction::SelectWifi(idx) => {
+            HitAction::SelectWifi(idx)
+            | HitAction::SelectEspPart(idx)
+            | HitAction::SelectRootPart(idx) => {
+                // Both partition lists put every selectable entry first.
+                let usable = |choices: Vec<PartChoice<'_>>| {
+                    choices.iter().take_while(|c| c.blocker.is_none()).count()
+                };
+                let (count, action): (usize, fn(usize) -> HitAction) = match focus {
+                    HitAction::SelectEspPart(_) => {
+                        (usable(self.esp_choices()), HitAction::SelectEspPart)
+                    }
+                    HitAction::SelectRootPart(_) => {
+                        (usable(self.root_choices()), HitAction::SelectRootPart)
+                    }
+                    _ => (self.probe.wifi_networks.len(), HitAction::SelectWifi),
+                };
                 let next = if forward {
                     Some(idx + 1)
                 } else {
                     idx.checked_sub(1)
                 };
-                Some(
-                    next.filter(|next| *next < self.probe.wifi_networks.len())
-                        .map(HitAction::SelectWifi),
-                )
+                Some(next.filter(|next| *next < count).map(action))
             }
             _ => None,
         };
@@ -1113,12 +1146,29 @@ impl WizardState {
             HitAction::SelectWifi(idx) => {
                 self.wifi_scroll = into_view(self.wifi_scroll, WIFI_CHIPS, idx);
             }
+            HitAction::SelectEspPart(idx) => {
+                self.esp_scroll = into_view(self.esp_scroll, self.partition_rows, idx);
+            }
+            HitAction::SelectRootPart(idx) => {
+                self.root_scroll = into_view(self.root_scroll, self.partition_rows, idx);
+            }
             _ => {}
         }
     }
 
     /// Scrolls the disk list by `rows`; the next frame keeps it inside the list.
-    pub fn scroll_disks(&mut self, rows: i32) {
+    pub fn scroll_disks(&mut self, rows: i32, x: f32) {
+        if self.is_dual_boot() {
+            let (total, first) = if x < self.root_column_x {
+                (self.esp_choices().len(), &mut self.esp_scroll)
+            } else {
+                (self.root_choices().len(), &mut self.root_scroll)
+            };
+            *first = first
+                .saturating_add_signed(rows as isize)
+                .min(total.saturating_sub(self.partition_rows));
+            return;
+        }
         let first = self.disk_window.0.saturating_add_signed(rows as isize);
         let last = self.probe.disks.len().saturating_sub(self.disk_window.1);
         self.disk_scroll = Some(first.min(last));
@@ -1141,6 +1191,20 @@ impl WizardState {
             HitAction::MoreWifi => {
                 let total = self.probe.wifi_networks.len();
                 self.wifi_scroll = next_part(self.wifi_scroll, WIFI_CHIPS, total);
+            }
+            HitAction::MoreEsp => {
+                self.esp_scroll = next_part(
+                    self.esp_scroll,
+                    self.partition_rows,
+                    self.esp_choices().len(),
+                );
+            }
+            HitAction::MoreRoot => {
+                self.root_scroll = next_part(
+                    self.root_scroll,
+                    self.partition_rows,
+                    self.root_choices().len(),
+                );
             }
             _ => {}
         }
@@ -2879,7 +2943,6 @@ pub fn render_installer(
                     );
                     y += 32.0 * scale;
                 } else {
-                    const MAX_ROWS: usize = 6;
                     let col_w = (cw - 12.0 * scale) * 0.5;
                     let root_x = cx + col_w + 12.0 * scale;
                     draw_section_label(
@@ -2931,13 +2994,28 @@ pub fn render_installer(
                         }
                         l
                     };
-                    let rows = esp_choices.len().max(root_choices.len()).min(MAX_ROWS);
+                    // Leave room for filesystem and options (214), plus the
+                    // confirmation (54) even before a target has been picked.
+                    let room = content_bottom - y - 268.0 * scale;
+                    let stride = 32.0 * scale;
+                    let total = esp_choices.len().max(root_choices.len());
+                    let page_h = 28.0 * scale;
+                    let paging = total as f32 * stride > room;
+                    let available = if paging { room - page_h } else { room };
+                    let rows = total.min((available / stride).max(1.0) as usize);
+                    let esp_first = state.esp_scroll.min(esp_choices.len().saturating_sub(rows));
+                    let root_first = state
+                        .root_scroll
+                        .min(root_choices.len().saturating_sub(rows));
                     for row in 0..rows {
-                        for (col_x, choice, is_esp) in [
-                            (cx, esp_choices.get(row), true),
-                            (root_x, root_choices.get(row), false),
+                        for (col_x, choices, first, is_esp) in [
+                            (cx, &esp_choices, esp_first, true),
+                            (root_x, &root_choices, root_first, false),
                         ] {
-                            let Some(c) = choice else { continue };
+                            let index = first + row;
+                            let Some(c) = choices.get(index) else {
+                                continue;
+                            };
                             let r = UiRect::new(col_x, y, col_w, 28.0 * scale);
                             let selected = if is_esp {
                                 state.selected_esp_path.as_deref() == Some(c.part.path.as_str())
@@ -2945,9 +3023,9 @@ pub fn render_installer(
                                 state.selected_root_path.as_deref() == Some(c.part.path.as_str())
                             };
                             let action = if is_esp {
-                                HitAction::SelectEspPart(row)
+                                HitAction::SelectEspPart(index)
                             } else {
-                                HitAction::SelectRootPart(row)
+                                HitAction::SelectRootPart(index)
                             };
                             let usable = c.blocker.is_none();
                             let accent = if is_esp { c_accent } else { c_err };
@@ -2974,30 +3052,56 @@ pub fn render_installer(
                                 hits.push((r, action));
                             }
                         }
-                        y += 32.0 * scale;
+                        y += stride;
                     }
-                    let hidden = esp_choices.len().saturating_sub(MAX_ROWS)
-                        + root_choices.len().saturating_sub(MAX_ROWS);
+                    if paging {
+                        for (x, total, first, action) in [
+                            (cx, esp_choices.len(), esp_first, HitAction::MoreEsp),
+                            (root_x, root_choices.len(), root_first, HitAction::MoreRoot),
+                        ] {
+                            if total <= rows {
+                                continue;
+                            }
+                            let next = match (first + rows == total, de) {
+                                (true, true) => "Zum Anfang ↺",
+                                (true, false) => "First page ↺",
+                                (false, true) => "Weitere →",
+                                (false, false) => "More →",
+                            };
+                            let label =
+                                format!("{}–{} / {total}  ·  {next}", first + 1, first + rows);
+                            let rect = UiRect::new(x, y, col_w, 24.0 * scale);
+                            draw_secondary_btn(
+                                canvas,
+                                text_engine,
+                                rect,
+                                &label,
+                                hovered == Some(action),
+                                scale,
+                                ui_font,
+                                c_surface,
+                                c_surface_alt,
+                                c_border,
+                                c_text,
+                            );
+                            hits.push((rect, action));
+                        }
+                        y += page_h;
+                    }
                     let usable_root = root_choices.iter().any(|c| c.blocker.is_none());
-                    let note = if !usable_root {
-                        Some(if de {
-                            "Keine freie Partition ≥ 20 GiB gefunden. Lege sie vorher in Windows (Datenträgerverwaltung → Volume verkleinern) an.".to_string()
+                    state.partition_rows = rows;
+                    state.esp_scroll = esp_first;
+                    state.root_scroll = root_first;
+                    state.root_column_x = root_x;
+                    if !usable_root {
+                        let note = if de {
+                            "Lege zuerst eine freie Partition mit mindestens 20 GiB an."
                         } else {
-                            "No free partition ≥ 20 GiB found. Create one first in Windows (Disk Management → Shrink Volume).".to_string()
-                        })
-                    } else if hidden > 0 {
-                        Some(if de {
-                            format!("{hidden} weitere Partition(en) ausgeblendet.")
-                        } else {
-                            format!("{hidden} more partition(s) hidden.")
-                        })
-                    } else {
-                        None
-                    };
-                    if let Some(note) = note {
+                            "First create a free partition of at least 20 GiB."
+                        };
                         text_engine.draw_text_ellipsized(
                             canvas,
-                            &note,
+                            note,
                             cx as i32,
                             y as i32,
                             cw as i32,
@@ -3368,16 +3472,22 @@ pub fn render_installer(
                     } else {
                         format!("Confirm: type \"{}\"", root.name)
                     };
-                    draw_section_label(
+                    // The device name must match exactly. Section headings
+                    // normally uppercase their text, including that name.
+                    text_engine.draw_text(
                         canvas,
-                        text_engine,
-                        cx,
-                        y,
-                        cw,
-                        scale,
-                        ui_font,
-                        c_err,
                         &confirm_lbl,
+                        cx as i32,
+                        y as i32,
+                        cw as i32,
+                        (16.0 * scale) as i32,
+                        TextStyle {
+                            font_family: ui_font,
+                            size: 11.0 * scale,
+                            bold: true,
+                            color: c_err,
+                            ..Default::default()
+                        },
                     );
                     y += 18.0 * scale;
                     let r = UiRect::new(cx, y, cw, 36.0 * scale);
@@ -6337,6 +6447,76 @@ mod tests {
         assert_eq!(state.selected_root_path, None);
         assert_eq!(state.dual_confirm_input.text(), "");
         assert!(state.validate_current_step().is_err());
+    }
+
+    #[test]
+    fn both_dual_boot_lists_reach_every_partition_and_leave_space_for_confirmation() {
+        let mut probe = windows_probe();
+        for n in 6..=12 {
+            let disk = &mut probe.disks[0];
+            disk.partitions
+                .push(part(&format!("nvme0n1p{n}"), 32, Some("ext4"), None));
+            disk.partitions.push(part(
+                &format!("nvme0n1p{}", n + 7),
+                1,
+                Some("vfat"),
+                Some(crate::probe::GPT_ESP),
+            ));
+        }
+        let mut state = WizardState::new(probe, "catppuccin-frappe".into(), false, false);
+        state.step = WizardStep::Disk;
+        state.sync_dual_boot_partitions();
+        let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
+        let mut text = TextEngine::new();
+        let mut canvas = Canvas::new(MIN_WINDOW.0, MIN_WINDOW.1).unwrap();
+        let mut render = |state: &mut WizardState| {
+            render_installer(
+                &mut canvas,
+                &mut text,
+                &theme,
+                state,
+                None,
+                vexel_ui::ui_layout_scale(1.),
+            )
+            .hits
+        };
+        for (page, select) in [
+            (
+                HitAction::MoreEsp,
+                HitAction::SelectEspPart as fn(usize) -> HitAction,
+            ),
+            (HitAction::MoreRoot, HitAction::SelectRootPart),
+        ] {
+            let visible = |hits: &[(UiRect, HitAction)], idx: usize| {
+                hits.iter().any(|(_, a)| *a == select(idx))
+            };
+            for idx in 0..8 {
+                if !visible(&render(&mut state), idx) {
+                    state.show_more(page);
+                }
+                assert!(visible(&render(&mut state), idx), "{:?}", select(idx));
+            }
+            state.set_keyboard_target(select(7));
+            for idx in (0..7).rev() {
+                let hits = render(&mut state);
+                assert!(state.move_focus_in_group(&hits, false));
+                assert_eq!(state.kbd_focus, Some(select(idx)));
+                assert!(visible(&render(&mut state), idx));
+            }
+        }
+        state.scroll_disks(6, state.root_column_x);
+        assert_eq!((state.esp_scroll, state.root_scroll), (0, 6));
+        state.select_esp_choice(0);
+        state.select_root_choice(7);
+        let hits = render(&mut state);
+        let rect = hits
+            .iter()
+            .find(|(_, a)| *a == HitAction::FocusField(ActiveField::DualConfirm))
+            .unwrap()
+            .0;
+        assert!(rect.y + rect.h <= (MIN_WINDOW.1 - 60) as f32);
+        state.dual_confirm_input.set_text("nvme0n1p12");
+        assert_eq!(state.validate_current_step(), Ok(()));
     }
 
     #[test]

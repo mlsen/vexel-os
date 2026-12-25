@@ -470,7 +470,10 @@ impl InstallerApp {
                     self.dirty = true;
                 }
             }
-            HitAction::MoreWifi | HitAction::MoreDisks => {
+            HitAction::MoreWifi
+            | HitAction::MoreDisks
+            | HitAction::MoreEsp
+            | HitAction::MoreRoot => {
                 self.wizard.show_more(action);
                 self.dirty = true;
             }
@@ -1259,9 +1262,14 @@ impl PointerHandler for InstallerApp {
                     let axis =
                         AxisInput::new(vertical.absolute, vertical.discrete, vertical.stop, source);
                     if self.wizard.open_dropdown.is_none() && self.wizard.step == WizardStep::Disk {
-                        let rows = self.scroll.rows(axis, 62.0, 1.0);
+                        let row_h = if self.wizard.is_dual_boot() {
+                            32.0
+                        } else {
+                            62.0
+                        };
+                        let rows = self.scroll.rows(axis, row_h, 1.0);
                         if rows != 0 {
-                            self.wizard.scroll_disks(rows);
+                            self.wizard.scroll_disks(rows, px);
                             self.dirty = true;
                         }
                         continue;
