@@ -162,6 +162,38 @@ struct GreeterSurface {
     other_user_link_rect: Option<UiRect>,
 }
 
+/// Keep the clock, account switcher and power buttons in separate rows on
+/// short outputs, including a 600-pixel VM display or a scaled laptop panel.
+struct LoginLayout {
+    scale: f32,
+    clock_y: f32,
+    card_y: f32,
+    card_h: f32,
+    power_y: f32,
+}
+
+impl LoginLayout {
+    fn new(width: f32, height: f32, requested_scale: f32) -> Self {
+        let header = 54.0;
+        let clock = 132.0;
+        let card = 312.0;
+        let switcher = 10.0 + 26.0 + 10.0;
+        let power = 30.0 + 18.0;
+        let below_clock = clock + card + switcher + power;
+        let scale = requested_scale
+            .min(height / (header + below_clock))
+            .min(width / 480.0);
+        let clock_y = (height * 0.14).min(height - below_clock * scale);
+        Self {
+            scale,
+            clock_y,
+            card_y: clock_y + clock * scale,
+            card_h: card * scale,
+            power_y: height - power * scale,
+        }
+    }
+}
+
 struct GreeterApp {
     registry_state: RegistryState,
     compositor_state: CompositorState,
@@ -615,7 +647,12 @@ impl GreeterApp {
 
         let phys_w = w_log * buf_scale;
         let phys_h = h_log * buf_scale;
-        let scale = vexel_ui::ui_layout_scale(buf_scale as f32);
+        let layout = LoginLayout::new(
+            phys_w as f32,
+            phys_h as f32,
+            vexel_ui::ui_layout_scale(buf_scale as f32),
+        );
+        let scale = layout.scale;
 
         let need_new = self.surfaces[idx]
             .canvas
@@ -631,7 +668,6 @@ impl GreeterApp {
         };
 
         let w = phys_w as f32;
-        let h = phys_h as f32;
         let de = self.is_german();
 
         let c_bg = Color::from_hex_or(&self.theme.colors.bg, Color::rgba(20, 23, 31, 255));
@@ -812,7 +848,7 @@ impl GreeterApp {
         }
 
         // Hero Clock & Date (all monitors)
-        let clock_y = h * 0.14;
+        let clock_y = layout.clock_y;
         self.text_engine.draw_text(
             &mut canvas,
             &self.clock_hm,
@@ -861,9 +897,9 @@ impl GreeterApp {
                 .unwrap_or(0.0);
 
             let card_w = (396.0 * scale).min(w - 40.0 * scale);
-            let card_h = 312.0 * scale;
+            let card_h = layout.card_h;
             let card_x = (w - card_w) * 0.5 + shake_dx;
-            let card_y = (clock_y + 132.0 * scale).min(h - card_h - 68.0 * scale);
+            let card_y = layout.card_y;
 
             canvas.fill_rounded_rect(
                 card_x,
@@ -1333,7 +1369,7 @@ impl GreeterApp {
 
             // Bottom-right Power Actions bar (Suspend / Reboot / Power Off)
             let p_h = 30.0 * scale;
-            let p_y = h - p_h - 18.0 * scale;
+            let p_y = layout.power_y;
             let mut right_x = w - 20.0 * scale;
 
             let actions = [
@@ -1360,7 +1396,9 @@ impl GreeterApp {
                     .map(|(a, ts)| a == action && ts.elapsed() <= Duration::from_secs(4))
                     .unwrap_or(false);
                 let lbl = if confirming { confirm_lbl } else { normal_lbl };
-                let p_w = ((lbl.chars().count() as f32 * 7.6 + 26.0).max(88.0)) * scale;
+                // The second click must land on the same action as the first.
+                let characters = normal_lbl.chars().count().max(confirm_lbl.chars().count());
+                let p_w = ((characters as f32 * 7.6 + 26.0).max(88.0)) * scale;
                 let p_x = right_x - p_w;
                 let rect = UiRect::new(p_x, p_y, p_w, p_h);
 
@@ -2437,6 +2475,30 @@ fn render_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_rows_do_not_overlap_on_small_or_scaled_outputs() {
+        for density in [1.0, 2.0, 3.0] {
+            for (w, h) in [
+                (640, 480),
+                (800, 600),
+                (1280, 720),
+                (1920, 1080),
+                (480, 800),
+            ] {
+                let layout = LoginLayout::new(
+                    w as f32 * density,
+                    h as f32 * density,
+                    vexel_ui::ui_layout_scale(density),
+                );
+                let scale = layout.scale;
+                assert!(layout.clock_y >= 44.0 * scale);
+                assert!(layout.clock_y + 110.0 * scale < layout.card_y);
+                assert!(layout.card_y + layout.card_h + 36.0 * scale < layout.power_y);
+                assert!(layout.power_y + 30.0 * scale < h as f32 * density);
+            }
+        }
+    }
 
     #[test]
     fn a_revealed_password_is_not_inherited_by_the_next_login() {
