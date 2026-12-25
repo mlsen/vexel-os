@@ -264,6 +264,31 @@ fn clear_password(input: &mut TextInput) {
     input.revealed = false;
 }
 
+/// A slow D-Bus activation can take 25 seconds. Keep one lookup in flight,
+/// even if the user cycles through many accounts before it finishes.
+fn request_fingerprint_hint(
+    pending: &mut Option<Receiver<(String, bool)>>,
+    listed_user: Option<&str>,
+    lookup: fn(&str) -> bool,
+) {
+    let Some(user) = listed_user else { return };
+    if pending.is_some() {
+        return;
+    }
+    let user = user.to_owned();
+    let (tx, rx) = mpsc::channel();
+    if thread::Builder::new()
+        .name("vexel-greeter-fprint".into())
+        .spawn(move || {
+            let has = lookup(&user);
+            let _ = tx.send((user, has));
+        })
+        .is_ok()
+    {
+        *pending = Some(rx);
+    }
+}
+
 /// Keep the login card on the same physical output when an earlier output
 /// disappears. A replacement screen must never inherit a revealed password.
 fn active_after_removal(
@@ -407,23 +432,17 @@ impl GreeterApp {
         }
     }
 
-    /// fprintd may need D-Bus activation (and up to the 25 s D-Bus timeout when it
-    /// hangs), so the lookup never runs on the UI thread.
+    /// Only listed accounts get a hint. Looking up typed names would disclose
+    /// whether a hidden account exists.
     fn refresh_fprint_hint(&mut self) {
         self.user_has_fprint = false;
-        if self.other_user_selected() {
-            // Never looked up for a typed name: the hint would tell which names exist.
-            self.fprint_rx = None;
-            return;
-        }
-        let (uname, _) = self.current_user();
-        let uname = uname.to_string();
-        let (tx, rx) = mpsc::channel();
-        self.fprint_rx = Some(rx);
-        std::thread::spawn(move || {
-            let has = user_has_enrolled_fingerprints(&uname);
-            let _ = tx.send((uname, has));
-        });
+        request_fingerprint_hint(
+            &mut self.fprint_rx,
+            self.users
+                .get(self.selected_user)
+                .map(|u| u.username.as_str()),
+            user_has_enrolled_fingerprints,
+        );
     }
 
     fn cycle_session(&mut self) {
@@ -2286,11 +2305,18 @@ fn main() {
         if let Some(rx) = &app.fprint_rx {
             match rx.try_recv() {
                 Ok((uname, has)) => {
-                    if app.current_user().0 == uname {
+                    app.fprint_rx = None;
+                    if app
+                        .users
+                        .get(app.selected_user)
+                        .is_some_and(|u| u.username == uname)
+                    {
                         app.user_has_fprint = has;
                         app.mark_primary_dirty();
+                    } else {
+                        // Only the most recently selected user still matters.
+                        app.refresh_fprint_hint();
                     }
-                    app.fprint_rx = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
                 Err(mpsc::TryRecvError::Disconnected) => app.fprint_rx = None,
@@ -2480,6 +2506,27 @@ fn render_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_accounts_never_starts_parallel_fingerprint_queries() {
+        let mut pending = None;
+        request_fingerprint_hint(&mut pending, None, |_| true);
+        assert!(pending.is_none());
+        request_fingerprint_hint(&mut pending, Some("alice"), |_| true);
+        for _ in 0..50 {
+            request_fingerprint_hint(&mut pending, Some("bob"), |_| false);
+            request_fingerprint_hint(&mut pending, None, |_| false);
+        }
+        assert_eq!(
+            pending.take().unwrap().recv().unwrap(),
+            ("alice".into(), true)
+        );
+        request_fingerprint_hint(&mut pending, Some("bob"), |_| false);
+        assert_eq!(
+            pending.take().unwrap().recv().unwrap(),
+            ("bob".into(), false)
+        );
+    }
 
     #[test]
     fn login_rows_do_not_overlap_on_small_or_scaled_outputs() {
