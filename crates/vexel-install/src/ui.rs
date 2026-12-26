@@ -268,9 +268,12 @@ pub const KB_PRESETS: &[(&str, &str, &str)] = &[
 /// Wi-Fi networks next to each other on the system page.
 const WIFI_CHIPS: usize = 4;
 
-/// Minimum space needed by the wizard, before applying the desktop's
-/// additional density multiplier. Wayland reports sizes in logical pixels.
-pub const MIN_WINDOW: (u32, u32) = (820, 580);
+/// Wayland minimum in logical pixels. A scaled 720p display can leave just
+/// 403 pixels of height after the title bar and taskbar.
+pub const MIN_WINDOW: (u32, u32) = (600, 400);
+
+/// Space the wizard needs at unit density, before scaling to fit the window.
+const BASE_LAYOUT: (u32, u32) = (820, 580);
 
 /// Logical height of what follows the disks on the storage page: filesystem, options and the
 /// passphrase with its note.
@@ -1768,11 +1771,10 @@ pub fn render_installer(
 ) -> RenderedFrame {
     let w = canvas.width() as f32;
     let h = canvas.height() as f32;
-    // At the minimum window size, applying the full 115% density would put
-    // Wi-Fi and disk passphrase inputs underneath the footer.
+    // Scale down the whole page, including the footer, on small work areas.
     let scale = scale
-        .min(w / MIN_WINDOW.0 as f32)
-        .min(h / MIN_WINDOW.1 as f32);
+        .min(w / BASE_LAYOUT.0 as f32)
+        .min(h / BASE_LAYOUT.1 as f32);
     let de = state.german;
 
     let c_bg = Color::from_hex_or(&theme.colors.bg, Color::rgba(20, 23, 31, 255));
@@ -6614,7 +6616,7 @@ mod tests {
         state.sync_dual_boot_partitions();
         let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
         let mut text = TextEngine::new();
-        let mut canvas = Canvas::new(MIN_WINDOW.0, MIN_WINDOW.1).unwrap();
+        let mut canvas = Canvas::new(BASE_LAYOUT.0, BASE_LAYOUT.1).unwrap();
         let mut render = |state: &mut WizardState| {
             render_installer(
                 &mut canvas,
@@ -6660,7 +6662,7 @@ mod tests {
             .find(|(_, a)| *a == HitAction::FocusField(ActiveField::DualConfirm))
             .unwrap()
             .0;
-        assert!(rect.y + rect.h <= (MIN_WINDOW.1 - 60) as f32);
+        assert!(rect.y + rect.h <= (BASE_LAYOUT.1 - 60) as f32);
         state.dual_confirm_input.set_text("nvme0n1p12");
         assert_eq!(state.validate_current_step(), Ok(()));
     }
@@ -6888,6 +6890,52 @@ mod tests {
     }
 
     #[test]
+    fn scaled_live_desktops_keep_navigation_inside_the_work_area() {
+        let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
+        let mut text = TextEngine::new();
+        let mut state = WizardState::new(sample_probe(), "catppuccin-frappe".into(), false, true);
+        state.german = true;
+        // Content space after title bar, borders and taskbar on 1280x800 at 140%,
+        // 1280x720 at 150% and 800x600 at 125%. Wayland must respect our minimum.
+        for (width, height) in [(912, 494), (851, 403), (638, 403), MIN_WINDOW] {
+            let mut canvas =
+                Canvas::new(width.max(MIN_WINDOW.0), height.max(MIN_WINDOW.1)).unwrap();
+            for step in std::iter::once(WizardStep::Welcome).chain(WizardStep::ORDERED) {
+                state.step = step;
+                let frame = render_installer(
+                    &mut canvas,
+                    &mut text,
+                    &theme,
+                    &mut state,
+                    None,
+                    vexel_ui::ui_layout_scale(1.0),
+                );
+                let primary = match step {
+                    WizardStep::Welcome => HitAction::WelcomeInstall,
+                    WizardStep::Summary => HitAction::StartInstall,
+                    _ => HitAction::Next,
+                };
+                assert!(frame.hits.iter().any(|(_, action)| *action == primary));
+                if !matches!(step, WizardStep::Welcome | WizardStep::Region) {
+                    assert!(frame
+                        .hits
+                        .iter()
+                        .any(|(_, action)| *action == HitAction::Back));
+                }
+                for (rect, action) in frame.hits {
+                    assert!(
+                        rect.x >= 0.0
+                            && rect.y >= 0.0
+                            && rect.x + rect.w <= width as f32
+                            && rect.y + rect.h <= height as f32,
+                        "{width}x{height} {step:?} {action:?} {rect:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn the_minimum_window_keeps_controls_above_the_footer_at_desktop_density() {
         let theme = Theme::from_toml_str(crate::FALLBACK_THEME_TOML).unwrap();
         let mut text = TextEngine::new();
@@ -6903,8 +6951,13 @@ mod tests {
         state.selected_wifi_ssid = Some("Office".into());
         state.plan.encrypt_luks = true;
         state.plan.profile_gaming = true;
-        for density in [1, 2] {
-            let (w, h) = (MIN_WINDOW.0 * density, MIN_WINDOW.1 * density);
+        for (size, density) in [
+            (BASE_LAYOUT, 1),
+            (BASE_LAYOUT, 2),
+            (MIN_WINDOW, 1),
+            (MIN_WINDOW, 2),
+        ] {
+            let (w, h) = (size.0 * density, size.1 * density);
             let mut canvas = Canvas::new(w, h).unwrap();
             for (step, action) in [
                 (WizardStep::SystemCheck, HitAction::ConnectWifi),
@@ -6920,7 +6973,7 @@ mod tests {
                     render_installer(&mut canvas, &mut text, &theme, &mut state, None, scale);
                 let rect = frame.hits.iter().find(|(_, a)| *a == action).unwrap().0;
                 assert!(
-                    rect.y + rect.h <= (h - 60 * density) as f32,
+                    rect.y + rect.h <= h as f32 * (1.0 - 60.0 / BASE_LAYOUT.1 as f32),
                     "{action:?} {rect:?}"
                 );
             }
