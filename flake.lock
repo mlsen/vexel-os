@@ -88,11 +88,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798178635,
-        "narHash": "sha256-fl9vJffsOivNI3e4Vh4gEiJ7CWBdpscshuZWGW2Zqss=",
+        "lastModified": 1798240212,
+        "narHash": "sha256-OMQMjQfV4VweeOt+jbRYTLHoxCGfOECdKSQhG0rm4jw=",
         "owner": "mlsen",
         "repo": "vexel-de",
-        "rev": "cfd1db39742f9de5cfb4c1a79a2f9200b8adbfe8",
+        "rev": "7fd0242514fbf46a6192785e004074cfe8e9b3a4",
         "type": "github"
       },
       "original": {
@@ -108,11 +108,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1798108033,
-        "narHash": "sha256-EzjnTP9u9675w0OZM1O/cRsaIrWKvNFdQk0TmiyI1Rk=",
+        "lastModified": 1798262639,
+        "narHash": "sha256-p6bg/KgNGguInua5PmTTZySs5/w2VsLsKR6gA+dptKA=",
         "owner": "mlsen",
         "repo": "vexel-mail",
-        "rev": "f99bd1585615ff486f401973e00672eef297039d",
+        "rev": "41d13d974220edfecc84bdc54b8582bd85b56292",
         "type": "github"
       },
       "original": {
